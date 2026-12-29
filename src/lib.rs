@@ -17,8 +17,9 @@
 //!   them, and [`monitor`] starts a thread for each.
 //! - [`sample`] and [`event`] carry results from the probing threads to the
 //!   main thread.
-//! - [`statistics`] turns samples into numbers, and [`output`] turns the
-//!   numbers into text.
+//! - [`statistics`] turns the samples of a whole run into numbers, and
+//!   [`output`] turns the numbers into text. [`history`] keeps the samples
+//!   of the last minute, second by second, for a live display.
 //! - [`options`], [`endpoint`] and [`headless`] tie these together for the
 //!   command line.
 
@@ -27,6 +28,7 @@ pub mod endpoint;
 pub mod event;
 pub mod handshake;
 pub mod headless;
+pub mod history;
 pub mod identity;
 pub mod monitor;
 pub mod mount;

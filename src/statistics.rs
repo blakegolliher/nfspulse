@@ -74,7 +74,39 @@ pub struct Layers {
 }
 
 impl Layers {
-    /// Divides the latency into layers.
+    /// Divides the latency into layers. See [`Boundaries::from_medians`] for
+    /// how the edges between them are found.
+    pub fn from_medians(medians: ProbeMedians) -> Self {
+        Self::from_boundaries(Boundaries::from_medians(medians))
+    }
+
+    /// Returns the thickness of each layer between the given edges.
+    pub fn from_boundaries(boundaries: Boundaries) -> Self {
+        Self {
+            network: boundaries.network_top,
+            rpc: thickness(boundaries.network_top, boundaries.rpc_top),
+            metadata: thickness(boundaries.rpc_top, boundaries.metadata_top),
+        }
+    }
+}
+
+/// The upper edge of each layer, measured from zero latency.
+///
+/// [`Layers`] holds how thick each layer is, which is what the summary
+/// prints. The graph stacks the layers on top of each other, so it needs the
+/// edges themselves. An edge is `None` when its probe has no median.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Boundaries {
+    /// Upper edge of the network layer.
+    pub network_top: Option<Duration>,
+    /// Upper edge of the RPC layer.
+    pub rpc_top: Option<Duration>,
+    /// Upper edge of the metadata layer, which is the median of GETATTR.
+    pub metadata_top: Option<Duration>,
+}
+
+impl Boundaries {
+    /// Finds the edges between the layers.
     ///
     /// The upper edge of each layer is the median of its probe, but never
     /// above the edge of the layer over it. Without that limit, noise could
@@ -87,10 +119,16 @@ impl Layers {
         // so that the network layer cannot exceed the whole.
         let network_top = at_most(medians.handshake, rpc_top.or(metadata_top));
         Self {
-            network: network_top,
-            rpc: thickness(network_top, rpc_top),
-            metadata: thickness(rpc_top, metadata_top),
+            network_top,
+            rpc_top,
+            metadata_top,
         }
+    }
+
+    /// Returns the highest edge that is known: the full latency of the
+    /// deepest probe that was answered. `None` if no probe was answered.
+    pub fn top(&self) -> Option<Duration> {
+        self.metadata_top.or(self.rpc_top).or(self.network_top)
     }
 }
 
@@ -606,6 +644,39 @@ mod tests {
             Layers::from_medians(medians(Some(100), None, None)),
             layers(Some(100), None, None)
         );
+    }
+
+    #[test]
+    fn boundaries_are_the_medians_held_in_order() {
+        // NULL at 900 lies above GETATTR at 700 and is lowered to it. The
+        // handshake at 100 is below both and stays.
+        let boundaries = Boundaries::from_medians(medians(Some(100), Some(900), Some(700)));
+        assert_eq!(
+            boundaries,
+            Boundaries {
+                network_top: Some(Duration::from_micros(100)),
+                rpc_top: Some(Duration::from_micros(700)),
+                metadata_top: Some(Duration::from_micros(700)),
+            }
+        );
+    }
+
+    #[test]
+    fn the_top_boundary_is_the_deepest_probe_with_a_median() {
+        let top = |medians: ProbeMedians| Boundaries::from_medians(medians).top();
+        assert_eq!(
+            top(medians(Some(100), Some(300), Some(700))),
+            Some(Duration::from_micros(700))
+        );
+        assert_eq!(
+            top(medians(Some(100), Some(300), None)),
+            Some(Duration::from_micros(300))
+        );
+        assert_eq!(
+            top(medians(Some(100), None, None)),
+            Some(Duration::from_micros(100))
+        );
+        assert_eq!(top(medians(None, None, None)), None);
     }
 
     #[test]

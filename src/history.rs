@@ -1,0 +1,703 @@
+//! The recent past of one endpoint, second by second.
+//!
+//! The summary at the end of a run covers the whole run. The live display
+//! shows what is happening now, so it needs the samples of the last minute,
+//! kept apart by the second they belong to. [`History`] holds them, and turns
+//! each second into the [`Column`] that the graph draws for it.
+//!
+//! A sample belongs to the second in which its probe was scheduled, not the
+//! second in which its outcome became known. A reply that takes three
+//! seconds is a fact about the moment the request was sent.
+//!
+//! Like [`statistics`](crate::statistics), everything here is plain
+//! computation, without a clock or a terminal.
+
+use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
+use std::time::Duration;
+
+use crate::sample::{ProbeKind, ProbeOutcome, Sample};
+use crate::statistics::{Boundaries, Layers, ProbeMedians};
+
+/// Length of the stretch of time that becomes one column of the graph.
+pub const BUCKET_LENGTH: Duration = Duration::from_secs(1);
+
+/// Number of seconds the live display covers at most.
+pub const WINDOW_SECONDS: u64 = 60;
+
+/// The outcomes of the probes of one kind that were scheduled in one second.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProbeSecond {
+    /// Latency of every probe that was answered, in the order the answers
+    /// arrived.
+    latencies: Vec<Duration>,
+    /// Number of probes that were lost.
+    lost: u64,
+    /// Number of probes that the server answered with a refusal or an error.
+    error_replies: u64,
+}
+
+impl ProbeSecond {
+    fn record(&mut self, outcome: ProbeOutcome) {
+        match outcome {
+            ProbeOutcome::Answered { latency } => self.latencies.push(latency),
+            ProbeOutcome::Lost => self.lost += 1,
+            ProbeOutcome::ErrorReply => self.error_replies += 1,
+        }
+    }
+
+    /// Returns the median latency of the answered probes, or `None` if none
+    /// was answered.
+    pub fn median(&self) -> Option<Duration> {
+        let mut sorted = self.latencies.clone();
+        sorted.sort_unstable();
+        nearest_rank(&sorted, MEDIAN_PERCENT)
+    }
+
+    /// Returns the number of probes whose outcome is known.
+    pub fn probes(&self) -> u64 {
+        count(self.latencies.len()) + self.lost + self.error_replies
+    }
+
+    /// Returns true if at least one probe has an outcome and none of them
+    /// was answered.
+    pub fn is_unanswered(&self) -> bool {
+        self.latencies.is_empty() && self.probes() > 0
+    }
+}
+
+/// Everything known about one second of one endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Second {
+    handshake: ProbeSecond,
+    null: ProbeSecond,
+    getattr: ProbeSecond,
+}
+
+impl Second {
+    /// Returns the outcomes of one kind of probe.
+    pub fn probe(&self, kind: ProbeKind) -> &ProbeSecond {
+        match kind {
+            ProbeKind::Handshake => &self.handshake,
+            ProbeKind::Null => &self.null,
+            ProbeKind::Getattr => &self.getattr,
+        }
+    }
+
+    fn probe_mut(&mut self, kind: ProbeKind) -> &mut ProbeSecond {
+        match kind {
+            ProbeKind::Handshake => &mut self.handshake,
+            ProbeKind::Null => &mut self.null,
+            ProbeKind::Getattr => &mut self.getattr,
+        }
+    }
+
+    /// Returns the edges between the layers in this second, from the median
+    /// of each kind of probe.
+    pub fn boundaries(&self) -> Boundaries {
+        Boundaries::from_medians(ProbeMedians {
+            handshake: self.handshake.median(),
+            null: self.null.median(),
+            getattr: self.getattr.median(),
+        })
+    }
+}
+
+/// What a stretch of a column stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Band {
+    /// Time in the network.
+    Network,
+    /// Time in the server's RPC layer.
+    Rpc,
+    /// Time in the server's metadata path.
+    Metadata,
+    /// Time that was measured but cannot be given to one layer, because the
+    /// probe that would mark the edge between two layers has no median in
+    /// this second. A single lost handshake is enough: the NULL probes then
+    /// still say how long network and RPC layer took together, but not how
+    /// much of it was network.
+    Unknown,
+}
+
+/// One band of a column: what it stands for and how much latency it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Segment {
+    /// What the band stands for.
+    pub band: Band,
+    /// The latency the band covers.
+    pub thickness: Duration,
+}
+
+/// What the graph shows for one second of one endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Column {
+    /// The bands of the column, from the bottom up. Empty if no probe was
+    /// answered in this second.
+    pub segments: Vec<Segment>,
+    /// True if the deepest probe of the run was sent in this second and not
+    /// one of them was answered. The column's full height is that probe's
+    /// median, so the height of such a column is not known. Whatever the
+    /// shallower probes measured is still in `segments`, but the column must
+    /// not pass for a fast second.
+    pub is_unanswered: bool,
+}
+
+impl Column {
+    /// Builds the column of a second. `deepest_probe` is the probe that
+    /// reaches furthest into the server in this run: GETATTR, or NULL when
+    /// no export is probed.
+    pub fn from_second(second: &Second, deepest_probe: ProbeKind) -> Self {
+        Self {
+            segments: segments_between(second.boundaries()),
+            is_unanswered: second.probe(deepest_probe).is_unanswered(),
+        }
+    }
+
+    /// Returns the height of the column: the sum of its bands.
+    pub fn height(&self) -> Duration {
+        let mut height = Duration::ZERO;
+        for segment in &self.segments {
+            height += segment.thickness;
+        }
+        height
+    }
+
+    /// Returns true if nothing at all is known about the second, which the
+    /// graph shows as a blank column.
+    pub fn is_blank(&self) -> bool {
+        self.segments.is_empty() && !self.is_unanswered
+    }
+}
+
+/// Turns the edges between layers into the bands of a column.
+///
+/// A band gets its layer's name only if the edge below it is known too.
+/// Above an unknown edge, the stretch up to the next known edge covers two
+/// layers whose shares cannot be told apart, and becomes one
+/// [`Band::Unknown`]. Giving it to either layer would draw a measurement
+/// that was not made.
+fn segments_between(boundaries: Boundaries) -> Vec<Segment> {
+    let edges = [
+        (Band::Network, boundaries.network_top),
+        (Band::Rpc, boundaries.rpc_top),
+        (Band::Metadata, boundaries.metadata_top),
+    ];
+    let mut segments = Vec::new();
+    let mut floor = Duration::ZERO;
+    // Zero latency is the lower edge of the network layer, and it is always
+    // known.
+    let mut floor_is_an_edge = true;
+    for (band, top) in edges {
+        let Some(top) = top else {
+            floor_is_an_edge = false;
+            continue;
+        };
+        let thickness = top.saturating_sub(floor);
+        if !thickness.is_zero() {
+            segments.push(Segment {
+                band: if floor_is_an_edge {
+                    band
+                } else {
+                    Band::Unknown
+                },
+                thickness,
+            });
+        }
+        floor = top;
+        floor_is_an_edge = true;
+    }
+    segments
+}
+
+/// Numbers that describe a stretch of several seconds of one endpoint, for
+/// the title and the foot of its panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowSummary {
+    /// Median latency of the deepest probe.
+    pub median: Option<Duration>,
+    /// 99th percentile of the latency of the deepest probe.
+    pub percentile_99: Option<Duration>,
+    /// The layers, from the median of each kind of probe over the stretch.
+    pub layers: Layers,
+    /// Number of probes of any kind whose outcome is known.
+    pub probes: u64,
+    /// Number of those probes that were lost.
+    pub lost: u64,
+    /// Number of those probes that the server answered with an error.
+    pub error_replies: u64,
+}
+
+impl WindowSummary {
+    /// Returns the share of the probes that were lost, in percent, or `None`
+    /// if no probe has an outcome yet.
+    pub fn loss_percent(&self) -> Option<f64> {
+        if self.probes == 0 {
+            return None;
+        }
+        // Counts of probes in a minute are far below the 2^53 up to which a
+        // floating-point number holds whole numbers exactly.
+        Some(self.lost as f64 * 100.0 / self.probes as f64)
+    }
+}
+
+/// The percentile that is the median.
+const MEDIAN_PERCENT: u64 = 50;
+
+/// The high percentile shown on screen.
+const HIGH_PERCENT: u64 = 99;
+
+/// The samples of one endpoint for the last [`WINDOW_SECONDS`] seconds.
+#[derive(Debug, Clone)]
+pub struct History {
+    /// The probe that reaches furthest into the server in this run.
+    deepest_probe: ProbeKind,
+    /// The seconds that have at least one sample, by their number: second
+    /// `n` begins `n` seconds after the start of the run.
+    seconds: BTreeMap<u64, Second>,
+    /// Number of the oldest second still kept. Samples for seconds before it
+    /// would never be shown, so they are not stored.
+    oldest_kept: u64,
+}
+
+impl History {
+    /// Creates an empty history. `deepest_probe` is GETATTR if the run
+    /// probes an export and NULL otherwise.
+    pub fn new(deepest_probe: ProbeKind) -> Self {
+        Self {
+            deepest_probe,
+            seconds: BTreeMap::new(),
+            oldest_kept: 0,
+        }
+    }
+
+    /// Adds a sample to the second in which its probe was scheduled.
+    ///
+    /// A sample for a second that [`History::discard_before`] has already
+    /// dropped is ignored. That can only happen to a probe whose outcome
+    /// took longer to arrive than the window is long, and its second has
+    /// left the display by then. The statistics of the whole run still
+    /// count it.
+    pub fn record(&mut self, sample: &Sample) {
+        let second = second_of(sample.scheduled_at);
+        if second < self.oldest_kept {
+            return;
+        }
+        self.seconds
+            .entry(second)
+            .or_default()
+            .probe_mut(sample.kind)
+            .record(sample.outcome);
+    }
+
+    /// Forgets every second before the given one.
+    pub fn discard_before(&mut self, second: u64) {
+        if second <= self.oldest_kept {
+            return;
+        }
+        self.oldest_kept = second;
+        self.seconds = self.seconds.split_off(&second);
+    }
+
+    /// Returns one column for every second of `seconds`, oldest first.
+    pub fn columns(&self, seconds: RangeInclusive<u64>) -> Vec<Column> {
+        let mut columns = Vec::new();
+        for number in seconds {
+            let column = match self.seconds.get(&number) {
+                Some(second) => Column::from_second(second, self.deepest_probe),
+                None => Column::default(),
+            };
+            columns.push(column);
+        }
+        columns
+    }
+
+    /// Summarizes the given seconds in a few numbers.
+    ///
+    /// The percentiles come from the raw latencies of those seconds, sorted,
+    /// so they are exact.
+    pub fn summarize(&self, seconds: RangeInclusive<u64>) -> WindowSummary {
+        let mut handshake = Vec::new();
+        let mut null = Vec::new();
+        let mut getattr = Vec::new();
+        let mut probes = 0;
+        let mut lost = 0;
+        let mut error_replies = 0;
+        for (_, second) in self.seconds.range(seconds) {
+            handshake.extend_from_slice(&second.handshake.latencies);
+            null.extend_from_slice(&second.null.latencies);
+            getattr.extend_from_slice(&second.getattr.latencies);
+            for kind in ProbeKind::ALL {
+                let probe = second.probe(kind);
+                probes += probe.probes();
+                lost += probe.lost;
+                error_replies += probe.error_replies;
+            }
+        }
+        handshake.sort_unstable();
+        null.sort_unstable();
+        getattr.sort_unstable();
+
+        let deepest = match self.deepest_probe {
+            ProbeKind::Handshake => &handshake,
+            ProbeKind::Null => &null,
+            ProbeKind::Getattr => &getattr,
+        };
+        WindowSummary {
+            median: nearest_rank(deepest, MEDIAN_PERCENT),
+            percentile_99: nearest_rank(deepest, HIGH_PERCENT),
+            layers: Layers::from_medians(ProbeMedians {
+                handshake: nearest_rank(&handshake, MEDIAN_PERCENT),
+                null: nearest_rank(&null, MEDIAN_PERCENT),
+                getattr: nearest_rank(&getattr, MEDIAN_PERCENT),
+            }),
+            probes,
+            lost,
+            error_replies,
+        }
+    }
+}
+
+/// Returns the number of the second that `since_start` falls in.
+pub fn second_of(since_start: Duration) -> u64 {
+    let seconds = since_start.as_nanos() / BUCKET_LENGTH.as_nanos();
+    // A run does not last the 584 billion years this could hold.
+    u64::try_from(seconds).unwrap_or(u64::MAX)
+}
+
+/// Returns the given percentile of latencies sorted in ascending order, or
+/// `None` if there are none.
+///
+/// This is the nearest-rank method, the same one the summary uses: the
+/// result is the smallest latency such that at least `percent` percent of
+/// the latencies are no larger. It is always a latency that was observed,
+/// never an average of two.
+fn nearest_rank(sorted: &[Duration], percent: u64) -> Option<Duration> {
+    let rank = (count(sorted.len()) * percent).div_ceil(100).max(1);
+    let index = usize::try_from(rank - 1).ok()?;
+    sorted.get(index).copied()
+}
+
+/// Converts a length to the type the counters use.
+fn count(length: usize) -> u64 {
+    u64::try_from(length).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::endpoint::EndpointId;
+
+    /// Builds a sample scheduled `scheduled_ms` after the start of the run.
+    fn sample(kind: ProbeKind, scheduled_ms: u64, outcome: ProbeOutcome) -> Sample {
+        Sample {
+            endpoint: EndpointId(0),
+            kind,
+            scheduled_at: Duration::from_millis(scheduled_ms),
+            sent_late: false,
+            outcome,
+        }
+    }
+
+    fn answered(micros: u64) -> ProbeOutcome {
+        ProbeOutcome::Answered {
+            latency: Duration::from_micros(micros),
+        }
+    }
+
+    fn micros(value: u64) -> Duration {
+        Duration::from_micros(value)
+    }
+
+    fn segment(band: Band, thickness_micros: u64) -> Segment {
+        Segment {
+            band,
+            thickness: micros(thickness_micros),
+        }
+    }
+
+    /// A history with one second of all three probes: handshake 100, NULL
+    /// 300 and GETATTR 700 microseconds.
+    fn one_healthy_second() -> History {
+        let mut history = History::new(ProbeKind::Getattr);
+        history.record(&sample(ProbeKind::Handshake, 10, answered(100)));
+        history.record(&sample(ProbeKind::Null, 20, answered(300)));
+        history.record(&sample(ProbeKind::Getattr, 70, answered(700)));
+        history
+    }
+
+    #[test]
+    fn the_nearest_rank_percentile_is_an_observed_latency() {
+        let sorted: Vec<Duration> = (1..=10).map(micros).collect();
+        // Half of ten latencies is five, so the median is the fifth.
+        assert_eq!(nearest_rank(&sorted, 50), Some(micros(5)));
+        // 99% of ten is 9.9, and only all ten latencies reach that.
+        assert_eq!(nearest_rank(&sorted, 99), Some(micros(10)));
+        assert_eq!(nearest_rank(&sorted[..1], 50), Some(micros(1)));
+        // With two latencies the median is the lower one, not their average.
+        assert_eq!(nearest_rank(&sorted[..2], 50), Some(micros(1)));
+        assert_eq!(nearest_rank(&[], 50), None);
+    }
+
+    #[test]
+    fn a_sample_belongs_to_the_second_it_was_scheduled_in() {
+        let mut history = History::new(ProbeKind::Null);
+        history.record(&sample(ProbeKind::Null, 999, answered(100)));
+        history.record(&sample(ProbeKind::Null, 1000, answered(500)));
+        history.record(&sample(ProbeKind::Null, 1999, answered(700)));
+
+        let columns = history.columns(0..=2);
+        assert_eq!(columns[0].height(), micros(100));
+        // The median of 500 and 700 is the lower of the two.
+        assert_eq!(columns[1].height(), micros(500));
+        assert!(columns[2].is_blank());
+    }
+
+    #[test]
+    fn a_healthy_second_is_three_bands_that_add_up_to_getattr() {
+        let columns = one_healthy_second().columns(0..=0);
+        assert_eq!(
+            columns[0].segments,
+            [
+                segment(Band::Network, 100),
+                segment(Band::Rpc, 200),
+                segment(Band::Metadata, 400),
+            ]
+        );
+        assert_eq!(columns[0].height(), micros(700));
+        assert!(!columns[0].is_unanswered);
+        assert!(!columns[0].is_blank());
+    }
+
+    #[test]
+    fn without_an_export_a_second_has_two_bands() {
+        let mut history = History::new(ProbeKind::Null);
+        history.record(&sample(ProbeKind::Handshake, 0, answered(100)));
+        history.record(&sample(ProbeKind::Null, 0, answered(300)));
+        let columns = history.columns(0..=0);
+        assert_eq!(
+            columns[0].segments,
+            [segment(Band::Network, 100), segment(Band::Rpc, 200)]
+        );
+        assert!(!columns[0].is_unanswered);
+    }
+
+    #[test]
+    fn a_second_without_a_handshake_does_not_guess_the_network_share() {
+        let mut history = History::new(ProbeKind::Getattr);
+        history.record(&sample(ProbeKind::Handshake, 0, ProbeOutcome::Lost));
+        history.record(&sample(ProbeKind::Null, 0, answered(300)));
+        history.record(&sample(ProbeKind::Getattr, 50, answered(700)));
+        let columns = history.columns(0..=0);
+        // Network and RPC layer together took 300, in unknown shares.
+        assert_eq!(
+            columns[0].segments,
+            [segment(Band::Unknown, 300), segment(Band::Metadata, 400)]
+        );
+        assert!(!columns[0].is_unanswered);
+    }
+
+    #[test]
+    fn a_second_without_null_does_not_guess_the_rpc_share() {
+        let mut history = History::new(ProbeKind::Getattr);
+        history.record(&sample(ProbeKind::Handshake, 0, answered(100)));
+        history.record(&sample(ProbeKind::Null, 0, ProbeOutcome::Lost));
+        history.record(&sample(ProbeKind::Getattr, 50, answered(700)));
+        let columns = history.columns(0..=0);
+        // RPC layer and metadata path together took 600, in unknown shares.
+        assert_eq!(
+            columns[0].segments,
+            [segment(Band::Network, 100), segment(Band::Unknown, 600)]
+        );
+    }
+
+    #[test]
+    fn a_second_with_every_probe_lost_has_no_bands_and_is_not_blank() {
+        let mut history = History::new(ProbeKind::Getattr);
+        history.record(&sample(ProbeKind::Handshake, 0, ProbeOutcome::Lost));
+        history.record(&sample(ProbeKind::Null, 0, ProbeOutcome::Lost));
+        history.record(&sample(ProbeKind::Getattr, 50, ProbeOutcome::Lost));
+        let columns = history.columns(0..=1);
+        assert!(columns[0].segments.is_empty());
+        assert!(columns[0].is_unanswered);
+        assert!(!columns[0].is_blank());
+        assert_eq!(columns[0].height(), Duration::ZERO);
+        // The next second has no samples at all, which is a different thing.
+        assert!(columns[1].is_blank());
+        assert!(!columns[1].is_unanswered);
+    }
+
+    #[test]
+    fn a_dead_rpc_service_behind_a_live_kernel_is_marked_unanswered() {
+        // The server's kernel still completes handshakes, but its NFS
+        // service answers nothing. The second must not look like a fast one
+        // just because the handshake was quick.
+        let mut history = History::new(ProbeKind::Getattr);
+        history.record(&sample(ProbeKind::Handshake, 0, answered(100)));
+        history.record(&sample(ProbeKind::Null, 0, ProbeOutcome::Lost));
+        history.record(&sample(ProbeKind::Getattr, 50, ProbeOutcome::Lost));
+        let columns = history.columns(0..=0);
+        assert_eq!(columns[0].segments, [segment(Band::Network, 100)]);
+        assert!(columns[0].is_unanswered);
+    }
+
+    #[test]
+    fn error_replies_leave_the_deepest_probe_unanswered() {
+        let mut history = History::new(ProbeKind::Getattr);
+        history.record(&sample(ProbeKind::Null, 0, answered(300)));
+        history.record(&sample(ProbeKind::Getattr, 50, ProbeOutcome::ErrorReply));
+        let columns = history.columns(0..=0);
+        assert!(columns[0].is_unanswered);
+        assert_eq!(columns[0].segments, [segment(Band::Unknown, 300)]);
+    }
+
+    #[test]
+    fn a_second_whose_deepest_probe_has_no_outcome_yet_is_not_unanswered() {
+        // Early in a second, NULL has been answered and GETATTR is still on
+        // its way. Nothing has failed.
+        let mut history = History::new(ProbeKind::Getattr);
+        history.record(&sample(ProbeKind::Handshake, 0, answered(100)));
+        history.record(&sample(ProbeKind::Null, 0, answered(300)));
+        let columns = history.columns(0..=0);
+        assert!(!columns[0].is_unanswered);
+        assert_eq!(columns[0].height(), micros(300));
+    }
+
+    #[test]
+    fn medians_out_of_order_never_make_a_negative_band() {
+        // Noise put the handshake above NULL. The network band is held to
+        // the NULL median and the RPC band has no thickness left.
+        let mut history = History::new(ProbeKind::Getattr);
+        history.record(&sample(ProbeKind::Handshake, 0, answered(500)));
+        history.record(&sample(ProbeKind::Null, 0, answered(300)));
+        history.record(&sample(ProbeKind::Getattr, 50, answered(700)));
+        let columns = history.columns(0..=0);
+        assert_eq!(
+            columns[0].segments,
+            [segment(Band::Network, 300), segment(Band::Metadata, 400)]
+        );
+        assert_eq!(columns[0].height(), micros(700));
+    }
+
+    #[test]
+    fn the_summary_takes_percentiles_from_the_raw_samples_of_the_window() {
+        let mut history = History::new(ProbeKind::Null);
+        // 100 NULL probes over ten seconds with latencies 1 to 100 ms, in an
+        // order that is not sorted.
+        for index in 0..100u64 {
+            let latency_ms = (index * 37) % 100 + 1;
+            history.record(&sample(
+                ProbeKind::Null,
+                index * 100,
+                answered(latency_ms * 1000),
+            ));
+        }
+        let summary = history.summarize(0..=9);
+        assert_eq!(summary.median, Some(Duration::from_millis(50)));
+        assert_eq!(summary.percentile_99, Some(Duration::from_millis(99)));
+        assert_eq!(summary.probes, 100);
+        assert_eq!(summary.lost, 0);
+        assert_eq!(summary.loss_percent(), Some(0.0));
+    }
+
+    #[test]
+    fn the_summary_covers_only_the_seconds_asked_for() {
+        let mut history = History::new(ProbeKind::Null);
+        history.record(&sample(ProbeKind::Null, 500, answered(100)));
+        history.record(&sample(ProbeKind::Null, 1500, answered(900)));
+        history.record(&sample(ProbeKind::Null, 2500, ProbeOutcome::Lost));
+
+        let first_second = history.summarize(0..=0);
+        assert_eq!(first_second.median, Some(micros(100)));
+        assert_eq!(first_second.probes, 1);
+
+        let all = history.summarize(0..=2);
+        assert_eq!(all.probes, 3);
+        assert_eq!(all.lost, 1);
+        // One of three probes is 33.3%.
+        let loss = all.loss_percent().unwrap();
+        assert!((loss - 100.0 / 3.0).abs() < 1e-9, "{loss}");
+    }
+
+    #[test]
+    fn the_summary_computes_layers_from_the_medians_of_the_window() {
+        let summary = one_healthy_second().summarize(0..=0);
+        assert_eq!(summary.median, Some(micros(700)));
+        assert_eq!(
+            summary.layers,
+            Layers {
+                network: Some(micros(100)),
+                rpc: Some(micros(200)),
+                metadata: Some(micros(400)),
+            }
+        );
+    }
+
+    #[test]
+    fn the_summary_counts_losses_and_errors_of_every_kind_of_probe() {
+        let mut history = History::new(ProbeKind::Getattr);
+        history.record(&sample(ProbeKind::Handshake, 0, ProbeOutcome::Lost));
+        history.record(&sample(ProbeKind::Null, 0, answered(300)));
+        history.record(&sample(ProbeKind::Getattr, 50, ProbeOutcome::ErrorReply));
+        history.record(&sample(ProbeKind::Getattr, 150, ProbeOutcome::Lost));
+        let summary = history.summarize(0..=0);
+        assert_eq!(summary.probes, 4);
+        assert_eq!(summary.lost, 2);
+        assert_eq!(summary.error_replies, 1);
+        assert_eq!(summary.loss_percent(), Some(50.0));
+        // GETATTR was never answered, so there is no latency to report.
+        assert_eq!(summary.median, None);
+        assert_eq!(summary.percentile_99, None);
+    }
+
+    #[test]
+    fn an_empty_window_has_no_numbers() {
+        let summary = History::new(ProbeKind::Getattr).summarize(0..=59);
+        assert_eq!(summary.median, None);
+        assert_eq!(summary.loss_percent(), None);
+        assert_eq!(
+            summary.layers,
+            Layers {
+                network: None,
+                rpc: None,
+                metadata: None,
+            }
+        );
+    }
+
+    #[test]
+    fn discarded_seconds_are_gone_and_stay_gone() {
+        let mut history = History::new(ProbeKind::Null);
+        history.record(&sample(ProbeKind::Null, 500, answered(100)));
+        history.record(&sample(ProbeKind::Null, 1500, answered(200)));
+        history.discard_before(1);
+        // A late outcome for the discarded second is not stored again.
+        history.record(&sample(ProbeKind::Null, 900, ProbeOutcome::Lost));
+
+        let columns = history.columns(0..=1);
+        assert!(columns[0].is_blank());
+        assert_eq!(columns[1].height(), micros(200));
+        assert_eq!(history.summarize(0..=1).probes, 1);
+    }
+
+    #[test]
+    fn samples_may_arrive_in_any_order() {
+        // A lost probe is reported a timeout after it was sent, long after
+        // the answers to later probes.
+        let mut history = History::new(ProbeKind::Null);
+        history.record(&sample(ProbeKind::Null, 2500, answered(200)));
+        history.record(&sample(ProbeKind::Null, 500, ProbeOutcome::Lost));
+        let columns = history.columns(0..=2);
+        assert!(columns[0].is_unanswered);
+        assert!(columns[1].is_blank());
+        assert_eq!(columns[2].height(), micros(200));
+    }
+
+    #[test]
+    fn seconds_are_counted_from_the_start_of_the_run() {
+        assert_eq!(second_of(Duration::ZERO), 0);
+        assert_eq!(second_of(Duration::from_millis(999)), 0);
+        assert_eq!(second_of(Duration::from_secs(1)), 1);
+        assert_eq!(second_of(Duration::from_millis(61_500)), 61);
+    }
+}

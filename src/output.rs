@@ -8,14 +8,14 @@ use std::time::Duration;
 
 use crate::endpoint::Endpoint;
 use crate::sample::ProbeKind;
-use crate::statistics::{ProbeStatistics, RunStatistics};
+use crate::statistics::{EndpointStatistics, ProbeStatistics, RunStatistics};
 
 /// The text shown in place of a number that does not exist, such as the
 /// median of a probe that was never answered.
 const NOT_AVAILABLE: &str = "n/a";
 
 /// The summary printed at the end of a run: one table per endpoint with one
-/// row per kind of probe.
+/// row per kind of probe, followed by the layers computed from them.
 ///
 /// Its `Display` implementation produces the text.
 #[derive(Debug, Clone, Copy)]
@@ -50,12 +50,18 @@ impl fmt::Display for Summary<'_> {
                     write_probe_row(formatter, kind, probe)?;
                 }
             }
+            write_layers_row(formatter, statistics)?;
         }
         writeln!(formatter)?;
         writeln!(
             formatter,
             "Latencies are in milliseconds and cover answered probes only. 'late' counts probes \
              sent more than 1 ms behind schedule, which means the client was short of CPU."
+        )?;
+        writeln!(
+            formatter,
+            "Layers are estimates: network is the handshake's median (p50), rpc is what the \
+             null median adds to it, and metadata is what the getattr median adds to that."
         )
     }
 }
@@ -90,6 +96,30 @@ fn write_probe_row(
     )
 }
 
+/// Writes the layers of one endpoint. The metadata layer is listed only if
+/// GETATTR probes were part of the run.
+fn write_layers_row(
+    formatter: &mut fmt::Formatter<'_>,
+    statistics: &EndpointStatistics,
+) -> fmt::Result {
+    let layers = statistics.layers();
+    write!(
+        formatter,
+        "  {:<10}network {}   rpc {}",
+        "layers",
+        format_milliseconds(layers.network),
+        format_milliseconds(layers.rpc)
+    )?;
+    if statistics.probe(ProbeKind::Getattr).probes() > 0 {
+        write!(
+            formatter,
+            "   metadata {}",
+            format_milliseconds(layers.metadata)
+        )?;
+    }
+    writeln!(formatter)
+}
+
 /// Formats a latency in milliseconds with microsecond resolution, or as
 /// [`NOT_AVAILABLE`] if there is none.
 pub fn format_milliseconds(latency: Option<Duration>) -> String {
@@ -109,14 +139,88 @@ mod tests {
     const INTERVAL: Duration = Duration::from_millis(100);
     const TIMEOUT: Duration = Duration::from_secs(2);
 
-    fn null_sample(outcome: ProbeOutcome) -> Sample {
+    fn sample(kind: ProbeKind, outcome: ProbeOutcome) -> Sample {
         Sample {
             endpoint: EndpointId(0),
-            kind: ProbeKind::Null,
+            kind,
             scheduled_at: Duration::ZERO,
             sent_late: false,
             outcome,
         }
+    }
+
+    fn null_sample(outcome: ProbeOutcome) -> Sample {
+        sample(ProbeKind::Null, outcome)
+    }
+
+    fn answered(kind: ProbeKind, milliseconds: u64) -> Sample {
+        let latency = Duration::from_millis(milliseconds);
+        sample(kind, ProbeOutcome::Answered { latency })
+    }
+
+    /// Returns the words of the summary row that starts with `label`, for a
+    /// run against one endpoint with the given samples.
+    fn summary_row(samples: &[Sample], label: &str) -> Option<Vec<String>> {
+        let endpoints = endpoint::resolve_targets(&["127.0.0.1".to_string()]).unwrap();
+        let mut statistics = RunStatistics::new(1, TIMEOUT);
+        for sample in samples {
+            statistics.record(sample);
+        }
+        let summary = Summary {
+            endpoints: &endpoints,
+            statistics: &statistics,
+            interval: INTERVAL,
+            timeout: TIMEOUT,
+        };
+        let text = summary.to_string();
+        let row = text
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(label))?;
+        Some(row.split_whitespace().map(str::to_string).collect())
+    }
+
+    #[test]
+    fn prints_three_layers_when_getattr_was_probed() {
+        let samples = [
+            answered(ProbeKind::Handshake, 1),
+            answered(ProbeKind::Null, 3),
+            answered(ProbeKind::Getattr, 7),
+        ];
+        // The steps between the medians 1, 3 and 7 ms are 1, 2 and 4 ms.
+        assert_eq!(
+            summary_row(&samples, "layers").unwrap(),
+            [
+                "layers", "network", "1.000", "rpc", "2.000", "metadata", "4.000"
+            ]
+        );
+    }
+
+    #[test]
+    fn prints_two_layers_when_getattr_was_not_probed() {
+        let samples = [
+            answered(ProbeKind::Handshake, 1),
+            answered(ProbeKind::Null, 3),
+        ];
+        assert_eq!(
+            summary_row(&samples, "layers").unwrap(),
+            ["layers", "network", "1.000", "rpc", "2.000"]
+        );
+        assert_eq!(summary_row(&samples, "getattr"), None);
+    }
+
+    #[test]
+    fn a_layer_without_a_measurement_is_not_printed_as_zero() {
+        let samples = [
+            answered(ProbeKind::Handshake, 1),
+            answered(ProbeKind::Null, 3),
+            sample(ProbeKind::Getattr, ProbeOutcome::Lost),
+        ];
+        assert_eq!(
+            summary_row(&samples, "layers").unwrap(),
+            [
+                "layers", "network", "1.000", "rpc", "2.000", "metadata", "n/a"
+            ]
+        );
     }
 
     #[test]
@@ -174,8 +278,11 @@ mod tests {
             ]
         );
         // Handshake and GETATTR did not run, so they have no row.
-        assert!(!text.contains("handshake"));
-        assert!(!text.contains("getattr"));
+        for line in &lines {
+            let label = line.split_whitespace().next();
+            assert_ne!(label, Some("handshake"));
+            assert_ne!(label, Some("getattr"));
+        }
     }
 
     #[test]

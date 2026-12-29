@@ -28,6 +28,90 @@ const HISTOGRAM_SIGNIFICANT_DIGITS: u8 = 3;
 /// few would mostly be noise.
 pub const MIN_SAMPLES_FOR_P999: u64 = 10_000;
 
+/// The median latency of each kind of probe over one stretch of time: the
+/// whole run in the summary, or one second on the graph.
+///
+/// `None` stands for a probe without a single answer in that time, either
+/// because it is not part of the run or because every probe was lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeMedians {
+    /// Median time of a TCP handshake with the NFS port.
+    pub handshake: Option<Duration>,
+    /// Median latency of the NULL probes.
+    pub null: Option<Duration>,
+    /// Median latency of the GETATTR probes.
+    pub getattr: Option<Duration>,
+}
+
+/// An estimate of where the latency of an endpoint goes.
+///
+/// The three probes reach successively deeper into the server. A handshake
+/// is answered by the server's kernel, so it costs a network round trip and
+/// little else. A NULL call also passes through the server's RPC layer. A
+/// GETATTR call also passes through its metadata path. Each layer is what
+/// one probe takes beyond the probe before it.
+///
+/// The layers are stacked, so they always add up to the median of the
+/// deepest probe that was answered: GETATTR, or NULL when no export is
+/// probed.
+///
+/// These are estimates. Each is a difference between the medians of
+/// separate probes sent at different moments, and the handshake travels on
+/// a connection of its own, which may take a different path through the
+/// network than the RPC connection does.
+///
+/// A layer is `None` when a probe it rests on has no median. It is never
+/// reported as zero in that case, and its share is never added to another
+/// layer, because either would show a measurement that was not made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layers {
+    /// Time in the network: the handshake's median.
+    pub network: Option<Duration>,
+    /// Time in the server's RPC layer: what NULL takes beyond the handshake.
+    pub rpc: Option<Duration>,
+    /// Time in the server's metadata path: what GETATTR takes beyond NULL.
+    pub metadata: Option<Duration>,
+}
+
+impl Layers {
+    /// Divides the latency into layers.
+    ///
+    /// The upper edge of each layer is the median of its probe, but never
+    /// above the edge of the layer over it. Without that limit, noise could
+    /// put the median of a shallower probe above that of a deeper one, and
+    /// the layer between them would come out negative.
+    pub fn from_medians(medians: ProbeMedians) -> Self {
+        let metadata_top = medians.getattr;
+        let rpc_top = at_most(medians.null, metadata_top);
+        // If NULL has no median, the handshake is still held below GETATTR,
+        // so that the network layer cannot exceed the whole.
+        let network_top = at_most(medians.handshake, rpc_top.or(metadata_top));
+        Self {
+            network: network_top,
+            rpc: thickness(network_top, rpc_top),
+            metadata: thickness(rpc_top, metadata_top),
+        }
+    }
+}
+
+/// Returns `median`, lowered to `ceiling` if it lies above. A ceiling of
+/// `None` means there is no deeper probe to stay below.
+fn at_most(median: Option<Duration>, ceiling: Option<Duration>) -> Option<Duration> {
+    match (median, ceiling) {
+        (Some(median), Some(ceiling)) => Some(median.min(ceiling)),
+        (median, None) => median,
+        (None, Some(_)) => None,
+    }
+}
+
+/// Returns the distance between the two edges of a layer, or `None` if
+/// either edge is unknown.
+fn thickness(bottom: Option<Duration>, top: Option<Duration>) -> Option<Duration> {
+    // `at_most` has made sure that the top is not below the bottom, so the
+    // subtraction cannot go below zero.
+    Some(top?.saturating_sub(bottom?))
+}
+
 /// Statistics of one kind of probe on one endpoint, over the whole run.
 #[derive(Debug, Clone)]
 pub struct ProbeStatistics {
@@ -186,6 +270,16 @@ impl EndpointStatistics {
             ProbeKind::Null => &self.null,
             ProbeKind::Getattr => &self.getattr,
         }
+    }
+
+    /// Returns the layers of this endpoint over the whole run, computed from
+    /// the median of each kind of probe.
+    pub fn layers(&self) -> Layers {
+        Layers::from_medians(ProbeMedians {
+            handshake: self.handshake.median(),
+            null: self.null.median(),
+            getattr: self.getattr.median(),
+        })
     }
 
     fn probe_mut(&mut self, kind: ProbeKind) -> &mut ProbeStatistics {
@@ -408,5 +502,130 @@ mod tests {
             second.probe(ProbeKind::Getattr).median(),
             Duration::from_millis(7),
         );
+    }
+
+    /// Builds medians from microseconds. `None` is a probe without answers.
+    fn medians(handshake: Option<u64>, null: Option<u64>, getattr: Option<u64>) -> ProbeMedians {
+        ProbeMedians {
+            handshake: handshake.map(Duration::from_micros),
+            null: null.map(Duration::from_micros),
+            getattr: getattr.map(Duration::from_micros),
+        }
+    }
+
+    /// Builds the expected layers from microseconds.
+    fn layers(network: Option<u64>, rpc: Option<u64>, metadata: Option<u64>) -> Layers {
+        Layers {
+            network: network.map(Duration::from_micros),
+            rpc: rpc.map(Duration::from_micros),
+            metadata: metadata.map(Duration::from_micros),
+        }
+    }
+
+    #[test]
+    fn layers_are_the_steps_between_the_medians() {
+        // Handshake 100, NULL 300, GETATTR 700: the steps are 100, 200, 400,
+        // and they add up to the GETATTR median.
+        assert_eq!(
+            Layers::from_medians(medians(Some(100), Some(300), Some(700))),
+            layers(Some(100), Some(200), Some(400))
+        );
+    }
+
+    #[test]
+    fn a_null_median_above_getattr_leaves_no_metadata_layer() {
+        // NULL 900 is held down to GETATTR 700, so RPC is 700 - 100 and the
+        // layers still add up to 700.
+        assert_eq!(
+            Layers::from_medians(medians(Some(100), Some(900), Some(700))),
+            layers(Some(100), Some(600), Some(0))
+        );
+    }
+
+    #[test]
+    fn a_handshake_median_above_null_leaves_no_rpc_layer() {
+        // The handshake's 500 is held down to NULL 300.
+        assert_eq!(
+            Layers::from_medians(medians(Some(500), Some(300), Some(700))),
+            layers(Some(300), Some(0), Some(400))
+        );
+    }
+
+    #[test]
+    fn medians_in_reverse_order_put_everything_in_the_network_layer() {
+        // Both shallower probes are held down to GETATTR 1000.
+        assert_eq!(
+            Layers::from_medians(medians(Some(2000), Some(1500), Some(1000))),
+            layers(Some(1000), Some(0), Some(0))
+        );
+    }
+
+    #[test]
+    fn without_getattr_there_are_two_layers() {
+        assert_eq!(
+            Layers::from_medians(medians(Some(100), Some(300), None)),
+            layers(Some(100), Some(200), None)
+        );
+        // The handshake's 500 is held down to NULL 300.
+        assert_eq!(
+            Layers::from_medians(medians(Some(500), Some(300), None)),
+            layers(Some(300), Some(0), None)
+        );
+    }
+
+    #[test]
+    fn a_missing_handshake_median_leaves_network_and_rpc_unknown() {
+        // Where the network ends and RPC begins is unknown, so neither has a
+        // size. Metadata rests on NULL and GETATTR only.
+        assert_eq!(
+            Layers::from_medians(medians(None, Some(300), Some(700))),
+            layers(None, None, Some(400))
+        );
+    }
+
+    #[test]
+    fn a_missing_null_median_leaves_rpc_and_metadata_unknown() {
+        assert_eq!(
+            Layers::from_medians(medians(Some(100), None, Some(700))),
+            layers(Some(100), None, None)
+        );
+        // Even without NULL, the network layer cannot exceed the whole.
+        assert_eq!(
+            Layers::from_medians(medians(Some(900), None, Some(700))),
+            layers(Some(700), None, None)
+        );
+    }
+
+    #[test]
+    fn no_medians_mean_no_layers() {
+        assert_eq!(
+            Layers::from_medians(medians(None, None, None)),
+            layers(None, None, None)
+        );
+        assert_eq!(
+            Layers::from_medians(medians(Some(100), None, None)),
+            layers(Some(100), None, None)
+        );
+    }
+
+    #[test]
+    fn an_endpoint_computes_its_layers_from_the_medians_of_the_run() {
+        let mut statistics = RunStatistics::new(1, TIMEOUT);
+        let latencies = [
+            (ProbeKind::Handshake, 1),
+            (ProbeKind::Null, 3),
+            (ProbeKind::Getattr, 7),
+        ];
+        for (kind, milliseconds) in latencies {
+            let latency = Duration::from_millis(milliseconds);
+            statistics.record(&sample(kind, ProbeOutcome::Answered { latency }));
+        }
+        // A lost probe has no latency and must not pull a median down.
+        statistics.record(&sample(ProbeKind::Getattr, ProbeOutcome::Lost));
+
+        let layers = statistics.endpoint(EndpointId(0)).layers();
+        assert_close(layers.network, Duration::from_millis(1));
+        assert_close(layers.rpc, Duration::from_millis(2));
+        assert_close(layers.metadata, Duration::from_millis(4));
     }
 }

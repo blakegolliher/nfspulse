@@ -1,0 +1,28 @@
+[package]
+name = "nfspulse"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A live NFS latency monitor for the terminal"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+ctrlc = { version = "3.5", features = ["termination"] }
+# The default features add file serialization and a concurrent recorder, and
+# with them several crates. This tool only records and reads percentiles.
+hdrhistogram = { version = "7.6", default-features = false }
+# `event` provides `poll` with a nanosecond timeout. See `src/prober.rs` for
+# the measurement that made it necessary.
+rustix = { version = "1.1", features = ["event"] }
+# `all` provides `TCP_USER_TIMEOUT`.
+socket2 = { version = "0.6", features = ["all"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+# Tests may still call `unwrap`; see `clippy.toml`.
+unwrap_used = "warn"
+wildcard_imports = "warn"

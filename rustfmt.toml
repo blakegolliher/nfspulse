@@ -1,0 +1,4 @@
+# The Google Rust Style Guide asks for 100 columns. Its other rustfmt settings,
+# such as `imports_granularity = "Module"`, need a nightly toolchain, so the
+# code follows them by hand.
+max_width = 100

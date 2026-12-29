@@ -1,0 +1,29 @@
+# Configuration for `cargo about`, which writes THIRD_PARTY_NOTICES.md:
+#
+#     cargo about generate --offline about.hbs --output-file THIRD_PARTY_NOTICES.md
+#
+# `--offline` reads the license texts from the crates as downloaded and asks no
+# web service.
+#
+# Run it again whenever a dependency is added, removed, or updated.
+
+# The same licenses as `deny.toml`. For a crate offered under several
+# licenses, the one listed first here is used.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+]
+
+# nfspulse runs only on Linux; see `deny.toml`.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+]

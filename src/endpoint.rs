@@ -52,8 +52,9 @@ impl Endpoint {
     }
 }
 
-/// Resolves every target and returns one endpoint per distinct address, in
-/// the order the addresses first appear.
+/// Resolves every target and returns one endpoint per distinct address.
+/// Targets keep the order they were given in, and the addresses of one name
+/// are in numeric order.
 ///
 /// # Errors
 ///
@@ -108,7 +109,13 @@ fn resolve_target(target: &str) -> Result<Vec<SocketAddr>, ResolveError> {
 fn build_endpoints(resolved_targets: Vec<ResolvedTarget>) -> Vec<Endpoint> {
     let mut endpoints: Vec<Endpoint> = Vec::new();
     for resolved_target in resolved_targets {
-        for address in resolved_target.addresses {
+        // A name server that balances load hands out a name's addresses in a
+        // different order every time. Sorting them keeps each endpoint in the
+        // same place from one run to the next, so two runs can be compared
+        // line by line.
+        let mut addresses = resolved_target.addresses;
+        addresses.sort_unstable();
+        for address in addresses {
             let is_duplicate = endpoints.iter().any(|endpoint| endpoint.address == address);
             if is_duplicate {
                 continue;
@@ -199,6 +206,28 @@ mod tests {
         );
         let ids: Vec<EndpointId> = endpoints.iter().map(|endpoint| endpoint.id).collect();
         assert_eq!(ids, [EndpointId(0), EndpointId(1), EndpointId(2)]);
+    }
+
+    #[test]
+    fn the_addresses_of_one_name_are_put_in_numeric_order() {
+        let endpoints = build_endpoints(vec![
+            resolved("vip9", &["10.0.0.9"]),
+            resolved("cluster", &["10.0.0.6", "fd00::2", "10.0.0.10", "10.0.0.4"]),
+        ]);
+        let labels: Vec<String> = endpoints.iter().map(Endpoint::label).collect();
+        // The targets stay in the order they were given. Within "cluster",
+        // 10.0.0.10 follows 10.0.0.6 because the order is numeric, not
+        // alphabetical, and IPv4 comes before IPv6.
+        assert_eq!(
+            labels,
+            [
+                "vip9 (10.0.0.9)",
+                "cluster (10.0.0.4)",
+                "cluster (10.0.0.6)",
+                "cluster (10.0.0.10)",
+                "cluster (fd00::2)"
+            ]
+        );
     }
 
     #[test]

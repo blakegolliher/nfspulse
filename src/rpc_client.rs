@@ -12,7 +12,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use crate::connection;
-use crate::connection::ConnectError;
+use crate::connection::{ConnectError, SourcePort};
 use crate::rpc;
 use crate::rpc::{Credential, Procedure, RecordAssembler, Rejection, RpcError, XidSequence};
 
@@ -30,14 +30,19 @@ pub struct RpcClient {
 }
 
 impl RpcClient {
-    /// Connects to the RPC service at `address`. Each later call may take up
-    /// to `timeout`, and so may the connection attempt.
+    /// Connects to the RPC service at `address`, from the kind of local port
+    /// that `source_port` names. Each later call may take up to `timeout`,
+    /// and so may the connection attempt.
     ///
     /// # Errors
     ///
     /// Returns a [`ConnectError`] if the connection cannot be opened.
-    pub fn try_new(address: SocketAddr, timeout: Duration) -> Result<Self, ConnectError> {
-        let stream = connection::connect(address, timeout)?;
+    pub fn try_new(
+        address: SocketAddr,
+        timeout: Duration,
+        source_port: SourcePort,
+    ) -> Result<Self, ConnectError> {
+        let stream = connection::connect(address, timeout, source_port)?;
         Ok(Self {
             stream,
             assembler: RecordAssembler::new(),

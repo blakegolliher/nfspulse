@@ -1,9 +1,10 @@
 //! Starts the probing threads of a run.
 //!
-//! A run has two phases. In the setup phase the main thread opens the RPC
-//! connection to every endpoint, one after another. Only then does the
-//! probing phase begin: the start of the run is fixed, and each endpoint gets
-//! a thread for its RPC probes and a thread for its handshake probes.
+//! A run has two phases. In the setup phase the main thread prepares every
+//! endpoint, one after another: it opens the RPC connection and, if GETATTR
+//! probes are wanted, fetches the file handle they ask about. Only then does
+//! the probing phase begin: the start of the run is fixed, and each endpoint
+//! gets a thread for its RPC probes and a thread for its handshake probes.
 //!
 //! Doing the setup first means that no endpoint loses its first probes just
 //! because its connection was still being opened when the timetable began.
@@ -17,13 +18,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::connection;
+use crate::connection::{ConnectError, ConnectStep, SourcePort};
 use crate::endpoint::Endpoint;
 use crate::event;
 use crate::event::Event;
 use crate::handshake;
 use crate::handshake::HandshakeSettings;
+use crate::nfs3::FileHandle;
 use crate::prober;
 use crate::prober::ProberSettings;
+use crate::root_handle;
+use crate::root_handle::{ExportSettings, FetchError};
 
 /// Time between the end of the setup phase and the first probe. It lets every
 /// thread start and reach its first wait before the first probe is due.
@@ -42,65 +47,116 @@ pub struct ProbePlan {
     pub timeout: Duration,
     /// Number of probes of each RPC type to send, or `None` for no limit.
     pub count: Option<u64>,
+    /// The kind of local port the RPC connections are made from.
+    pub source_port: SourcePort,
+    /// The export whose root the GETATTR probes read, or `None` to leave
+    /// GETATTR out.
+    pub export: Option<ExportSettings>,
 }
 
-/// Connects to every endpoint and starts its probing threads. The threads
+/// What the setup phase obtained for one endpoint.
+struct Preparation {
+    /// The RPC connection, or `None` if the endpoint is out of reach.
+    connection: Option<TcpStream>,
+    /// The file handle of the export's root, if the plan names an export and
+    /// the endpoint is in reach.
+    root_handle: Option<FileHandle>,
+}
+
+/// Prepares every endpoint and starts its probing threads. The threads
 /// report to `events`.
 ///
 /// Returns the number of threads started. With a `count` in the plan, each
 /// thread sends one [`Event::Finished`] when it is done.
 ///
-/// An endpoint that cannot be reached is not an error: a note says why, and
+/// An endpoint that is out of reach is not an error: a note says why, and
 /// its prober starts in the down state and keeps trying.
 ///
 /// # Errors
 ///
-/// Returns [`StartError`] if the operating system refuses to start a thread.
+/// Returns a [`StartError`] if something is wrong that waiting will not
+/// cure: a socket or a thread cannot be had on this machine, or a server
+/// that is in reach will not hand out the export's file handle.
 pub fn start(
     endpoints: &[Endpoint],
     plan: &ProbePlan,
     events: &Sender<Event>,
 ) -> Result<usize, StartError> {
-    let mut connections = Vec::with_capacity(endpoints.len());
+    let mut preparations = Vec::with_capacity(endpoints.len());
     for endpoint in endpoints {
-        connections.push(connect_or_note(endpoint, plan, events));
+        preparations.push(prepare(endpoint, plan, events)?);
     }
 
     let start = Instant::now() + START_DELAY;
     let mut thread_count = 0;
-    for (endpoint, connection) in endpoints.iter().zip(connections) {
-        start_prober(endpoint, connection, plan, start, events)?;
+    for (endpoint, preparation) in endpoints.iter().zip(preparations) {
+        start_prober(endpoint, preparation, plan, start, events)?;
         start_handshake_probe(endpoint, plan, start, events)?;
         thread_count += 2;
     }
     Ok(thread_count)
 }
 
-fn connect_or_note(
+fn prepare(
     endpoint: &Endpoint,
     plan: &ProbePlan,
     events: &Sender<Event>,
-) -> Option<TcpStream> {
-    match connection::connect(endpoint.socket_address(plan.port), plan.timeout) {
-        Ok(stream) => Some(stream),
-        Err(error) => {
-            let text = format!("{error}; the endpoint starts as down");
-            // The caller holds the receiving end, so this cannot fail.
-            let _ = event::send(
-                events,
-                Event::Note {
-                    endpoint: endpoint.id,
-                    text,
-                },
-            );
-            None
+) -> Result<Preparation, StartError> {
+    let address = endpoint.socket_address(plan.port);
+    let stream = match connection::connect(address, plan.timeout, plan.source_port) {
+        Ok(stream) => stream,
+        Err(error) if error.step == ConnectStep::PrepareSocket => {
+            return Err(StartError::Socket(error));
         }
+        Err(error) => {
+            send_note(
+                endpoint,
+                events,
+                format!("{error}; the endpoint starts as down"),
+            );
+            return Ok(Preparation {
+                connection: None,
+                root_handle: None,
+            });
+        }
+    };
+
+    let Some(export) = &plan.export else {
+        return Ok(Preparation {
+            connection: Some(stream),
+            root_handle: None,
+        });
+    };
+    // The NFS port answers, so the server is up. If it will not hand out the
+    // file handle now, the cause is the export's settings or the options
+    // given, and trying again would not change the answer.
+    let fetched = root_handle::fetch(endpoint.ip(), export, plan.timeout).map_err(|source| {
+        StartError::Export {
+            endpoint: endpoint.label(),
+            source,
+        }
+    })?;
+    if let Some(failure) = fetched.unmount_failure {
+        send_note(endpoint, events, failure);
     }
+    Ok(Preparation {
+        connection: Some(stream),
+        root_handle: Some(fetched.handle),
+    })
+}
+
+fn send_note(endpoint: &Endpoint, events: &Sender<Event>, text: String) {
+    let note = Event::Note {
+        endpoint: endpoint.id,
+        text,
+    };
+    // The caller of `start` holds the receiving end, so this cannot fail.
+    let _ = event::send(events, note);
 }
 
 fn start_prober(
     endpoint: &Endpoint,
-    connection: Option<TcpStream>,
+    preparation: Preparation,
     plan: &ProbePlan,
     start: Instant,
     events: &Sender<Event>,
@@ -112,12 +168,21 @@ fn start_prober(
         interval: plan.interval,
         timeout: plan.timeout,
         count: plan.count,
+        source_port: plan.source_port,
+        export: plan.export.clone(),
     };
     let events = events.clone();
     thread::Builder::new()
         .name(format!("rpc {}", endpoint.ip()))
-        .spawn(move || prober::run(settings, connection, events))
-        .map_err(StartError)?;
+        .spawn(move || {
+            prober::run(
+                settings,
+                preparation.connection,
+                preparation.root_handle,
+                events,
+            );
+        })
+        .map_err(StartError::Thread)?;
     Ok(())
 }
 
@@ -127,44 +192,70 @@ fn start_handshake_probe(
     start: Instant,
     events: &Sender<Event>,
 ) -> Result<(), StartError> {
-    // With a limit on the RPC probes, the handshakes cover the same stretch
-    // of time at their own, slower rate.
-    let count = plan.count.map(|count| {
-        let probes = u32::try_from(count).unwrap_or(u32::MAX);
-        handshake::probes_during(plan.interval.saturating_mul(probes))
-    });
     let settings = HandshakeSettings {
         endpoint: endpoint.id,
         address: endpoint.socket_address(plan.port),
         start,
         timeout: plan.timeout,
-        count,
+        count: plan.count.map(|count| handshake_count(plan, count)),
     };
     let events = events.clone();
     thread::Builder::new()
         .name(format!("handshake {}", endpoint.ip()))
         .spawn(move || handshake::run(&settings, &events))
-        .map_err(StartError)?;
+        .map_err(StartError::Thread)?;
     Ok(())
 }
 
-/// The error returned when a probing thread cannot be started.
+/// Returns how many handshakes go with `count` probes of each RPC type: the
+/// handshakes cover the same stretch of time at their own, slower rate.
+fn handshake_count(plan: &ProbePlan, count: u64) -> u64 {
+    let probes = u32::try_from(count).unwrap_or(u32::MAX);
+    let mut run_length = plan.interval.saturating_mul(probes);
+    if plan.export.is_some() {
+        // The GETATTR probes start half an interval after the NULL probes,
+        // so the last of them is sent that much later.
+        run_length = run_length.saturating_add(plan.interval / 2);
+    }
+    handshake::probes_during(run_length)
+}
+
+/// Why the probing threads could not be started.
 #[derive(Debug)]
-pub struct StartError(pub io::Error);
+pub enum StartError {
+    /// The operating system refused to start a thread.
+    Thread(io::Error),
+    /// A socket could not be set up on this machine.
+    Socket(ConnectError),
+    /// A server is in reach but did not hand out the export's file handle.
+    Export {
+        /// The endpoint's label, as shown to the user.
+        endpoint: String,
+        /// What went wrong.
+        source: FetchError,
+    },
+}
 
 impl fmt::Display for StartError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "cannot start a probing thread: {}; try fewer targets, or raise the process limit \
-             with 'ulimit -u'",
-            self.0
-        )
+        match self {
+            StartError::Thread(error) => write!(
+                formatter,
+                "cannot start a probing thread: {error}; try fewer targets, or raise the \
+                 process limit with 'ulimit -u'"
+            ),
+            StartError::Socket(error) => write!(formatter, "{error}"),
+            StartError::Export { endpoint, source } => write!(formatter, "{endpoint}: {source}"),
+        }
     }
 }
 
 impl Error for StartError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.0)
+        match self {
+            StartError::Thread(error) => Some(error),
+            StartError::Socket(error) => Some(error),
+            StartError::Export { source, .. } => Some(source),
+        }
     }
 }

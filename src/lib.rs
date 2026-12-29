@@ -11,7 +11,8 @@
 //!   called, one module per protocol.
 //! - [`connection`] opens sockets, and [`rpc_client`] makes simple blocking
 //!   calls over them.
-//! - [`identity`] reads the credential that MOUNT and GETATTR calls carry.
+//! - [`identity`] and [`root_handle`] get what a GETATTR probe needs before
+//!   it can be sent: a credential and a file handle.
 //! - [`schedule`], [`prober`] and [`handshake`] send the probes and time
 //!   them, and [`monitor`] starts a thread for each.
 //! - [`sample`] and [`event`] carry results from the probing threads to the
@@ -34,6 +35,7 @@ pub mod options;
 pub mod output;
 pub mod portmap;
 pub mod prober;
+pub mod root_handle;
 pub mod rpc;
 pub mod rpc_client;
 pub mod sample;

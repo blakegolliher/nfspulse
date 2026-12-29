@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use clap::Parser;
 
+use crate::mount::ExportPath;
 use crate::nfs3;
 
 /// Shortest accepted `--interval`. One probe per millisecond is already a
@@ -21,10 +22,27 @@ const MIN_TIMEOUT: Duration = Duration::from_millis(1);
 /// any standard, and the bound keeps the latency histograms small.
 const MAX_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Printed below the list of options by `--help`.
+const HELP_FOOTER: &str = "\
+Each endpoint is probed in up to three ways, and the latency is divided into
+layers by comparing them:
+
+  network   a TCP handshake with the NFS port
+  rpc       what an NFS NULL call takes beyond the handshake
+  metadata  what an NFS GETATTR call takes beyond NULL (needs --export)
+
+The layers are differences between the medians of separate probes, so they
+are estimates. nfspulse reads only: it mounts nothing and writes nothing.";
+
 /// Probes NFS servers with harmless requests and reports the latency of each.
 #[derive(Debug, Clone, Parser)]
-#[command(name = "nfspulse", version)]
+#[command(name = "nfspulse", version, after_help = HELP_FOOTER)]
 pub struct Options {
+    /// Export whose root directory the GETATTR probe reads; adds the
+    /// metadata layer
+    #[arg(long, value_name = "PATH", value_parser = parse_export_path)]
+    pub export: Option<ExportPath>,
+
     /// Time between probes of each RPC type, per endpoint, in milliseconds
     #[arg(long, value_name = "MS", default_value = "100", value_parser = parse_interval)]
     pub interval: Duration,
@@ -41,9 +59,27 @@ pub struct Options {
     #[arg(long, value_name = "PORT", default_value_t = nfs3::DEFAULT_PORT)]
     pub port: u16,
 
+    /// TCP port of the MOUNT service [default: ask the server's port mapper]
+    #[arg(
+        long,
+        value_name = "PORT",
+        requires = "export",
+        value_parser = clap::value_parser!(u16).range(1..)
+    )]
+    pub mount_port: Option<u16>,
+
+    /// Send NFS and MOUNT requests from a source port below 1024, which many
+    /// exports require; needs root
+    #[arg(long)]
+    pub reserved_port: bool,
+
     /// Host names or IP addresses of the NFS servers to probe
     #[arg(required = true, value_name = "TARGET")]
     pub targets: Vec<String>,
+}
+
+fn parse_export_path(text: &str) -> Result<ExportPath, String> {
+    ExportPath::try_new(text).map_err(|error| error.to_string())
 }
 
 fn parse_interval(text: &str) -> Result<Duration, String> {
@@ -93,6 +129,9 @@ mod tests {
         assert_eq!(options.timeout, Duration::from_millis(2000));
         assert_eq!(options.count, None);
         assert_eq!(options.port, 2049);
+        assert_eq!(options.export, None);
+        assert_eq!(options.mount_port, None);
+        assert!(!options.reserved_port);
         assert_eq!(options.targets, ["vip1"]);
     }
 
@@ -107,6 +146,11 @@ mod tests {
             "100",
             "--port",
             "12049",
+            "--export",
+            "/data",
+            "--mount-port",
+            "20048",
+            "--reserved-port",
             "vip1",
             "vip2",
         ])
@@ -115,7 +159,31 @@ mod tests {
         assert_eq!(options.timeout, Duration::from_millis(500));
         assert_eq!(options.count, Some(100));
         assert_eq!(options.port, 12049);
+        assert_eq!(options.export, Some(ExportPath::try_new("/data").unwrap()));
+        assert_eq!(options.mount_port, Some(20048));
+        assert!(options.reserved_port);
         assert_eq!(options.targets, ["vip1", "vip2"]);
+    }
+
+    #[test]
+    fn rejects_an_empty_or_oversized_export_path() {
+        assert!(parse(&["--export", "", "vip1"]).is_err());
+        assert!(parse(&["--export", &"a".repeat(1025), "vip1"]).is_err());
+    }
+
+    #[test]
+    fn the_mount_port_needs_an_export_and_cannot_be_zero() {
+        assert!(parse(&["--mount-port", "20048", "vip1"]).is_err());
+        assert!(parse(&["--export", "/data", "--mount-port", "0", "vip1"]).is_err());
+        assert!(parse(&["--export", "/data", "--mount-port", "20048", "vip1"]).is_ok());
+    }
+
+    #[test]
+    fn the_help_text_says_that_layers_are_estimates() {
+        use clap::CommandFactory;
+
+        let help = Options::command().render_help().to_string();
+        assert!(help.contains("estimates"), "{help}");
     }
 
     #[test]

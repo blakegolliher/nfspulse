@@ -7,22 +7,32 @@
 mod support;
 
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use nfspulse::connection;
+use nfspulse::connection::SourcePort;
 use nfspulse::endpoint::EndpointId;
 use nfspulse::event::{Event, LinkState};
 use nfspulse::handshake;
 use nfspulse::handshake::HandshakeSettings;
+use nfspulse::mount::ExportPath;
+use nfspulse::nfs3::FileHandle;
 use nfspulse::prober;
 use nfspulse::prober::ProberSettings;
+use nfspulse::root_handle;
+use nfspulse::root_handle::{ExportSettings, FetchError, MountPort};
+use nfspulse::rpc::{AuthSys, Credential};
 use nfspulse::sample::{ProbeKind, ProbeOutcome, Sample};
+use nfspulse::statistics::{Layers, RunStatistics};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use support::fake_nfs_server::{
-    AUTH_FLAVOR_NONE, Behavior, FakeNfsServer, NFS_PROCEDURE_NULL, NFS_PROGRAM, Stall,
+    AUTH_FLAVOR_NONE, AUTH_FLAVOR_SYS, Behavior, EXPORT_PATH, FakeNfsServer, MOUNT_PROCEDURE_MNT,
+    MOUNT_PROCEDURE_UMNT, MOUNT_PROGRAM, NFS_PROCEDURE_GETATTR, NFS_PROCEDURE_NULL, NFS_PROGRAM,
+    PORTMAP_PROCEDURE_GETPORT, PORTMAP_PROGRAM, ROOT_HANDLE, ReceivedCall, Stall,
 };
 
 /// The longest any single test waits for the next event before it gives up.
@@ -33,6 +43,17 @@ const LATENCY_MARGIN: Duration = Duration::from_millis(500);
 
 /// How far behind its scheduled time a probe may be sent on a busy machine.
 const LATENESS_MARGIN: Duration = Duration::from_millis(250);
+
+/// How far a layer may lie from the delay that the server was told to add,
+/// and how thick a layer without any added delay may be. On an idle machine
+/// such a layer is a fraction of a millisecond.
+const LAYER_MARGIN: Duration = Duration::from_millis(50);
+
+/// The user that the tests' AUTH_SYS credential states.
+const TEST_UID: u32 = 1234;
+
+/// The group that the tests' AUTH_SYS credential states.
+const TEST_GID: u32 = 5678;
 
 /// A timeout that no probe of a healthy test reaches.
 const LONG_TIMEOUT: Duration = Duration::from_secs(5);
@@ -49,22 +70,48 @@ fn settings(address: SocketAddr) -> ProberSettings {
         interval: Duration::from_millis(10),
         timeout: LONG_TIMEOUT,
         count: Some(5),
+        source_port: SourcePort::Ephemeral,
+        export: None,
     }
 }
 
+/// Settings for the fake server's one export, with its MOUNT service found
+/// in the way `mount_port` says.
+fn export_settings(mount_port: MountPort) -> ExportSettings {
+    let auth_sys = AuthSys::try_new(1, "test-client".to_string(), TEST_UID, TEST_GID)
+        .expect("the machine name is short");
+    ExportSettings {
+        path: ExportPath::try_new(EXPORT_PATH).expect("the export path is valid"),
+        mount_port,
+        credential: Credential::Sys(auth_sys),
+        source_port: SourcePort::Ephemeral,
+    }
+}
+
+fn root_handle_of_the_export() -> Option<FileHandle> {
+    Some(FileHandle::try_new(&ROOT_HANDLE).expect("the root handle is short"))
+}
+
 fn connect(address: SocketAddr) -> Option<TcpStream> {
-    Some(connection::connect(address, LONG_TIMEOUT).expect("the fake server accepts connections"))
+    let stream = connection::connect(address, LONG_TIMEOUT, SourcePort::Ephemeral)
+        .expect("the fake server accepts connections");
+    Some(stream)
 }
 
 /// Starts a prober on a connection that is already open, as `monitor` does.
+/// If the settings name an export, the prober is given its root handle.
 fn start_prober(settings: ProberSettings) -> Receiver<Event> {
     let connection = connect(settings.address);
     start_prober_with(settings, connection)
 }
 
 fn start_prober_with(settings: ProberSettings, connection: Option<TcpStream>) -> Receiver<Event> {
+    let root_handle = match (&settings.export, &connection) {
+        (Some(_), Some(_)) => root_handle_of_the_export(),
+        _ => None,
+    };
     let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || prober::run(settings, connection, sender));
+    thread::spawn(move || prober::run(settings, connection, root_handle, sender));
     receiver
 }
 
@@ -124,12 +171,84 @@ fn is_answered(sample: &Sample) -> bool {
     matches!(sample.outcome, ProbeOutcome::Answered { .. })
 }
 
-/// Returns the address of a loopback port on which nothing listens.
-fn closed_port() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port is free");
-    listener
-        .local_addr()
-        .expect("a bound socket has an address")
+/// Runs a prober and the handshake probe side by side, as a real run does,
+/// until both are finished.
+fn run_all_probes(prober_settings: ProberSettings, handshake_count: u64) -> Vec<Event> {
+    let handshake_settings = HandshakeSettings {
+        endpoint: prober_settings.endpoint,
+        address: prober_settings.address,
+        start: prober_settings.start,
+        timeout: LONG_TIMEOUT,
+        count: Some(handshake_count),
+    };
+    let connection = connect(prober_settings.address);
+    let root_handle = match prober_settings.export {
+        Some(_) => root_handle_of_the_export(),
+        None => None,
+    };
+    let (sender, receiver) = mpsc::channel();
+    let prober_events = sender.clone();
+    thread::spawn(move || prober::run(prober_settings, connection, root_handle, prober_events));
+    thread::spawn(move || handshake::run(&handshake_settings, &sender));
+    collect_events(&receiver, 2)
+}
+
+/// Returns the calls of one NFS procedure among `calls`, in the order they
+/// arrived.
+fn nfs_calls(calls: &[ReceivedCall], procedure: u32) -> Vec<ReceivedCall> {
+    let mut selected = Vec::new();
+    for call in calls {
+        if call.program == NFS_PROGRAM && call.procedure == procedure {
+            selected.push(*call);
+        }
+    }
+    selected
+}
+
+/// Returns the program and procedure of every call, in the order they
+/// arrived.
+fn procedures_of(calls: &[ReceivedCall]) -> Vec<(u32, u32)> {
+    let mut procedures = Vec::new();
+    for call in calls {
+        procedures.push((call.program, call.procedure));
+    }
+    procedures
+}
+
+/// A loopback port that refuses connections for as long as this value
+/// lives.
+///
+/// Its socket is bound but does not listen. Holding the socket keeps the
+/// kernel from giving the port to another test in the meantime.
+struct ClosedPort {
+    socket: Socket,
+    address: SocketAddr,
+}
+
+impl ClosedPort {
+    fn reserve() -> Self {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
+            .expect("a TCP socket can be created");
+        let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
+        socket
+            .bind(&SockAddr::from(any_port))
+            .expect("a loopback port is free");
+        let address = socket
+            .local_addr()
+            .expect("a bound socket has an address")
+            .as_socket()
+            .expect("an IPv4 socket has an IP address");
+        Self { socket, address }
+    }
+
+    /// Starts a fake server on the port, which opens it.
+    fn open(self, behavior: Behavior) -> FakeNfsServer {
+        const BACKLOG: i32 = 128;
+        self.socket
+            .listen(BACKLOG)
+            .expect("a bound socket can listen");
+        FakeNfsServer::start_on(TcpListener::from(self.socket), behavior)
+    }
 }
 
 #[test]
@@ -240,26 +359,13 @@ fn a_stalled_server_delays_many_probes_and_none_is_sent_late() {
         ..Behavior::default()
     });
 
-    // The handshake probe runs alongside, as it does in a real run.
-    let (sender, receiver) = mpsc::channel();
     let prober_settings = ProberSettings {
         start,
         interval,
         count: Some(40),
         ..settings(server.address())
     };
-    let handshake_settings = HandshakeSettings {
-        endpoint: EndpointId(0),
-        address: server.address(),
-        start,
-        timeout: LONG_TIMEOUT,
-        count: Some(2),
-    };
-    let connection = connect(server.address());
-    let prober_events = sender.clone();
-    thread::spawn(move || prober::run(prober_settings, connection, prober_events));
-    thread::spawn(move || handshake::run(&handshake_settings, &sender));
-    let events = collect_events(&receiver, 2);
+    let events = run_all_probes(prober_settings, 2);
 
     let samples = samples_of(&events, ProbeKind::Null);
     assert_eq!(samples.len(), 40);
@@ -411,7 +517,8 @@ fn a_closed_connection_loses_its_probes_and_is_reopened() {
 
 #[test]
 fn an_unreachable_endpoint_loses_every_probe_and_still_finishes() {
-    let address = closed_port();
+    let closed_port = ClosedPort::reserve();
+    let address = closed_port.address;
     let run_started = Instant::now();
     let events = collect_events(
         &start_prober_with(
@@ -492,8 +599,308 @@ fn the_handshake_probe_connects_once_a_second() {
     }
     // Each handshake is a connection of its own, and none of them sends a
     // request.
-    assert_eq!(server.take_accepted_connection_count(), 2);
+    assert_eq!(server.wait_for_accepted_connections(2, EVENT_WAIT_LIMIT), 2);
+    assert_eq!(server.take_accepted_connection_count(), 0);
     assert!(server.take_received_calls().is_empty());
+}
+
+/// Probes the fake server with all three kinds of probe for a little over
+/// two seconds, and returns the layers that the summary would print.
+fn measure_layers(behavior: Behavior) -> Layers {
+    let server = FakeNfsServer::start(behavior);
+    let mount_port = MountPort::Fixed(server.address().port());
+    // 70 probes of each type at 30 ms take 2.1 s, which leaves room for
+    // three handshakes, one a second.
+    let prober_settings = ProberSettings {
+        interval: Duration::from_millis(30),
+        count: Some(70),
+        export: Some(export_settings(mount_port)),
+        ..settings(server.address())
+    };
+    let events = run_all_probes(prober_settings, 3);
+
+    let mut statistics = RunStatistics::new(1, LONG_TIMEOUT);
+    for event in &events {
+        if let Event::Sample(sample) = event {
+            statistics.record(sample);
+        }
+    }
+    let endpoint = statistics.endpoint(EndpointId(0));
+    assert_eq!(endpoint.probe(ProbeKind::Handshake).answered(), 3);
+    assert_eq!(endpoint.probe(ProbeKind::Null).answered(), 70);
+    assert_eq!(endpoint.probe(ProbeKind::Getattr).answered(), 70);
+    endpoint.layers()
+}
+
+/// Returns the three layers as plain durations.
+fn sizes_of(layers: Layers) -> (Duration, Duration, Duration) {
+    let network = layers.network.expect("handshakes were answered");
+    let rpc = layers.rpc.expect("NULL probes were answered");
+    let metadata = layers.metadata.expect("GETATTR probes were answered");
+    (network, rpc, metadata)
+}
+
+#[test]
+fn a_delay_in_null_and_getattr_appears_in_the_rpc_layer() {
+    // A server whose RPC layer is slow is slow for every call, so both NULL
+    // and GETATTR take longer. Its kernel still answers handshakes at once.
+    let delay = Duration::from_millis(100);
+    let layers = measure_layers(Behavior {
+        null_delay: delay,
+        getattr_delay: delay,
+        ..Behavior::default()
+    });
+    let (network, rpc, metadata) = sizes_of(layers);
+
+    assert!(
+        network < LAYER_MARGIN,
+        "the delay leaked into the network layer: {layers:?}"
+    );
+    assert!(
+        rpc > delay - LAYER_MARGIN && rpc < delay + LAYER_MARGIN,
+        "the RPC layer does not show the delay: {layers:?}"
+    );
+    assert!(
+        metadata < LAYER_MARGIN,
+        "the delay leaked into the metadata layer: {layers:?}"
+    );
+}
+
+#[test]
+fn a_delay_only_in_getattr_appears_in_the_metadata_layer() {
+    let delay = Duration::from_millis(100);
+    let layers = measure_layers(Behavior {
+        getattr_delay: delay,
+        ..Behavior::default()
+    });
+    let (network, rpc, metadata) = sizes_of(layers);
+
+    assert!(
+        network < LAYER_MARGIN,
+        "the delay leaked into the network layer: {layers:?}"
+    );
+    assert!(
+        rpc < LAYER_MARGIN,
+        "the delay leaked into the RPC layer: {layers:?}"
+    );
+    assert!(
+        metadata > delay - LAYER_MARGIN && metadata < delay + LAYER_MARGIN,
+        "the metadata layer does not show the delay: {layers:?}"
+    );
+}
+
+#[test]
+fn getattr_shares_the_connection_and_is_sent_half_an_interval_after_null() {
+    let server = FakeNfsServer::start(Behavior::default());
+    let interval = Duration::from_millis(40);
+    let start = Instant::now() + START_DELAY;
+    let mount_port = MountPort::Fixed(server.address().port());
+    let events = collect_events(
+        &start_prober(ProberSettings {
+            start,
+            interval,
+            count: Some(10),
+            export: Some(export_settings(mount_port)),
+            ..settings(server.address())
+        }),
+        1,
+    );
+
+    let getattr_samples = samples_of(&events, ProbeKind::Getattr);
+    assert_eq!(getattr_samples.len(), 10);
+    for (index, sample) in getattr_samples.iter().enumerate() {
+        assert_eq!(sample.scheduled_at, interval / 2 + interval * index as u32);
+        assert!(latency_of(sample) < LATENCY_MARGIN);
+    }
+    assert_eq!(samples_of(&events, ProbeKind::Null).len(), 10);
+
+    let calls = server.take_received_calls();
+    let null_calls = nfs_calls(&calls, NFS_PROCEDURE_NULL);
+    let getattr_calls = nfs_calls(&calls, NFS_PROCEDURE_GETATTR);
+    assert_eq!(null_calls.len(), 10);
+    assert_eq!(getattr_calls.len(), 10);
+    for (index, call) in getattr_calls.iter().enumerate() {
+        // A call cannot arrive before it is sent, so this bound is exact: no
+        // GETATTR leaves before the middle of its interval.
+        let due = start + interval / 2 + interval * index as u32;
+        assert!(
+            call.received_at >= due,
+            "GETATTR {index} was sent before its time"
+        );
+        let lateness = call.received_at - due;
+        assert!(
+            lateness < LATENESS_MARGIN,
+            "GETATTR {index} was {lateness:?} late"
+        );
+        // GETATTR states who is asking. NULL does not.
+        assert_eq!(call.credential_flavor, AUTH_FLAVOR_SYS);
+        assert_eq!(call.user_and_group, Some((TEST_UID, TEST_GID)));
+        assert_eq!(call.connection, null_calls[0].connection);
+    }
+    for call in &null_calls {
+        assert_eq!(call.credential_flavor, AUTH_FLAVOR_NONE);
+        assert_eq!(call.connection, null_calls[0].connection);
+    }
+}
+
+#[test]
+fn a_failed_getattr_is_an_error_reply_and_has_no_latency() {
+    const NFS3ERR_STALE: u32 = 70;
+    let server = FakeNfsServer::start(Behavior {
+        getattr_failure: Some(NFS3ERR_STALE),
+        ..Behavior::default()
+    });
+    let mount_port = MountPort::Fixed(server.address().port());
+    let events = collect_events(
+        &start_prober(ProberSettings {
+            export: Some(export_settings(mount_port)),
+            ..settings(server.address())
+        }),
+        1,
+    );
+
+    let getattr_samples = samples_of(&events, ProbeKind::Getattr);
+    assert_eq!(getattr_samples.len(), 5);
+    for sample in &getattr_samples {
+        assert_eq!(sample.outcome, ProbeOutcome::ErrorReply);
+    }
+    // The server is up and its RPC layer answers, so NULL is not affected.
+    assert!(samples_of(&events, ProbeKind::Null).iter().all(is_answered));
+    assert_eq!(link_states_of(&events), [LinkState::Up]);
+    let explained = events.iter().any(|event| match event {
+        Event::Note { text, .. } => text.contains("NFS3ERR_STALE"),
+        _ => false,
+    });
+    assert!(explained, "the user is told why GETATTR fails");
+}
+
+#[test]
+fn the_root_handle_is_fetched_through_the_port_mapper_and_the_mount_is_undone() {
+    let server = FakeNfsServer::start(Behavior::default());
+    let export = export_settings(MountPort::AskPortMapper {
+        port: server.address().port(),
+    });
+    let fetched = root_handle::fetch(server.address().ip(), &export, LONG_TIMEOUT)
+        .expect("the fake server hands out its export");
+
+    assert_eq!(fetched.handle.as_bytes(), ROOT_HANDLE);
+    assert_eq!(fetched.unmount_failure, None);
+
+    let calls = server.take_received_calls();
+    assert_eq!(
+        procedures_of(&calls),
+        [
+            (PORTMAP_PROGRAM, PORTMAP_PROCEDURE_GETPORT),
+            (MOUNT_PROGRAM, MOUNT_PROCEDURE_MNT),
+            (MOUNT_PROGRAM, MOUNT_PROCEDURE_UMNT),
+        ]
+    );
+    assert_eq!(calls[0].credential_flavor, AUTH_FLAVOR_NONE);
+    assert_eq!(calls[1].user_and_group, Some((TEST_UID, TEST_GID)));
+    assert_eq!(calls[2].user_and_group, Some((TEST_UID, TEST_GID)));
+}
+
+#[test]
+fn a_refused_mount_suggests_a_reserved_port_and_is_not_followed_by_umnt() {
+    const MNT3ERR_ACCES: u32 = 13;
+    let server = FakeNfsServer::start(Behavior {
+        mount_refusal: Some(MNT3ERR_ACCES),
+        ..Behavior::default()
+    });
+    let export = export_settings(MountPort::Fixed(server.address().port()));
+    let error = root_handle::fetch(server.address().ip(), &export, LONG_TIMEOUT)
+        .expect_err("the server refuses the mount");
+
+    assert!(matches!(error, FetchError::Refused { .. }), "{error:?}");
+    let message = error.to_string();
+    assert!(message.contains("MNT3ERR_ACCES"), "{message}");
+    assert!(message.contains("--reserved-port"), "{message}");
+    // Nothing was mounted, so there is nothing to undo.
+    let calls = server.take_received_calls();
+    assert_eq!(
+        procedures_of(&calls),
+        [(MOUNT_PROGRAM, MOUNT_PROCEDURE_MNT)]
+    );
+}
+
+#[test]
+fn an_export_the_server_does_not_have_is_reported_by_name() {
+    let server = FakeNfsServer::start(Behavior::default());
+    let export = ExportSettings {
+        path: ExportPath::try_new("/no/such/export").expect("the export path is valid"),
+        ..export_settings(MountPort::Fixed(server.address().port()))
+    };
+    let error = root_handle::fetch(server.address().ip(), &export, LONG_TIMEOUT)
+        .expect_err("the server has no such export");
+
+    let message = error.to_string();
+    assert!(message.contains("'/no/such/export'"), "{message}");
+    assert!(message.contains("MNT3ERR_NOENT"), "{message}");
+    assert!(message.contains("showmount -e"), "{message}");
+}
+
+#[test]
+fn a_port_mapper_without_a_mount_service_is_reported() {
+    let server = FakeNfsServer::start(Behavior {
+        mount_service_unregistered: true,
+        ..Behavior::default()
+    });
+    let export = export_settings(MountPort::AskPortMapper {
+        port: server.address().port(),
+    });
+    let error = root_handle::fetch(server.address().ip(), &export, LONG_TIMEOUT)
+        .expect_err("the port mapper knows no MOUNT service");
+
+    assert!(
+        matches!(error, FetchError::MountNotRegistered { .. }),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("--mount-port"));
+}
+
+#[test]
+fn an_endpoint_that_comes_up_later_is_asked_for_its_root_handle_then() {
+    // Nothing listens when the prober starts, so it has neither a connection
+    // nor a file handle. The server appears 400 ms later.
+    let closed_port = ClosedPort::reserve();
+    let address = closed_port.address;
+    let receiver = start_prober_with(
+        ProberSettings {
+            interval: Duration::from_millis(20),
+            count: Some(100),
+            export: Some(export_settings(MountPort::Fixed(address.port()))),
+            ..settings(address)
+        },
+        None,
+    );
+    thread::sleep(Duration::from_millis(400));
+    let server = closed_port.open(Behavior::default());
+    let events = collect_events(&receiver, 1);
+
+    for kind in [ProbeKind::Null, ProbeKind::Getattr] {
+        let samples = samples_of(&events, kind);
+        assert_eq!(samples.len(), 100, "every {kind:?} probe is reported");
+        assert_eq!(samples[0].outcome, ProbeOutcome::Lost);
+        assert!(
+            is_answered(&samples[99]),
+            "{kind:?} probes are answered once the server is up"
+        );
+    }
+    assert_eq!(link_states_of(&events), [LinkState::Down, LinkState::Up]);
+    // The prober mounted the export once, and cleaned up after itself.
+    let calls = server.take_received_calls();
+    let mount_calls: Vec<ReceivedCall> = calls
+        .iter()
+        .copied()
+        .filter(|call| call.program == MOUNT_PROGRAM)
+        .collect();
+    assert_eq!(
+        procedures_of(&mount_calls),
+        [
+            (MOUNT_PROGRAM, MOUNT_PROCEDURE_MNT),
+            (MOUNT_PROGRAM, MOUNT_PROCEDURE_UMNT),
+        ]
+    );
 }
 
 /// Returns the columns of the summary row for one kind of probe.
@@ -542,6 +949,111 @@ fn the_command_prints_a_summary_of_both_probes() {
         "in: {handshake_row:?}"
     );
     assert_ne!(handshake_row[6], "n/a", "the median in: {handshake_row:?}");
+
+    // Without an export there is no GETATTR probe and no metadata layer.
+    let has_getattr_row = stdout
+        .lines()
+        .any(|line| line.trim_start().starts_with("getattr"));
+    assert!(!has_getattr_row, "{stdout}");
+    let layers_row = summary_row(&stdout, "layers");
+    assert_eq!(layers_row[1], "network", "in: {layers_row:?}");
+    assert_eq!(layers_row[3], "rpc", "in: {layers_row:?}");
+    assert_eq!(layers_row.len(), 5, "in: {layers_row:?}");
+    assert!(!layers_row.contains(&"n/a"), "in: {layers_row:?}");
+}
+
+/// Returns the effective user or group of this process, as `id -u` or
+/// `id -g` prints it.
+fn current_id(flag: &str) -> u32 {
+    let output = Command::new("id")
+        .arg(flag)
+        .output()
+        .expect("the id command runs");
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.trim().parse().expect("id prints a number")
+}
+
+/// Runs nfspulse against the fake server's export with 20 probes of each
+/// type, 10 ms apart.
+fn run_command_with_export(server: &FakeNfsServer) -> Output {
+    let port = server.address().port().to_string();
+    Command::new(env!("CARGO_BIN_EXE_nfspulse"))
+        .args([
+            "--export",
+            EXPORT_PATH,
+            "--mount-port",
+            &port,
+            "--port",
+            &port,
+        ])
+        .args(["--count", "20", "--interval", "10", "127.0.0.1"])
+        .output()
+        .expect("the nfspulse binary runs")
+}
+
+#[test]
+fn the_command_probes_an_export_and_prints_three_layers() {
+    let server = FakeNfsServer::start(Behavior::default());
+    let output = run_command_with_export(&server);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "nfspulse failed: {stderr}");
+
+    for probe in ["null", "getattr"] {
+        let row = summary_row(&stdout, probe);
+        assert_eq!(
+            row[1..4],
+            ["20", "0", "0"],
+            "probes, lost, errors in: {row:?}"
+        );
+        assert_ne!(row[6], "n/a", "the median in: {row:?}");
+    }
+    let layers_row = summary_row(&stdout, "layers");
+    assert_eq!(layers_row[1], "network", "in: {layers_row:?}");
+    assert_eq!(layers_row[3], "rpc", "in: {layers_row:?}");
+    assert_eq!(layers_row[5], "metadata", "in: {layers_row:?}");
+    assert!(!layers_row.contains(&"n/a"), "in: {layers_row:?}");
+    assert!(stdout.contains("Layers are estimates"), "{stdout}");
+
+    // The export is mounted and unmounted before the first probe, and the
+    // probes that name a user name the one running the command.
+    let calls = server.take_received_calls();
+    assert_eq!(
+        procedures_of(&calls[..2]),
+        [
+            (MOUNT_PROGRAM, MOUNT_PROCEDURE_MNT),
+            (MOUNT_PROGRAM, MOUNT_PROCEDURE_UMNT),
+        ]
+    );
+    let current_user_and_group = Some((current_id("-u"), current_id("-g")));
+    assert_eq!(calls[0].user_and_group, current_user_and_group);
+    let getattr_calls = nfs_calls(&calls, NFS_PROCEDURE_GETATTR);
+    assert_eq!(getattr_calls.len(), 20);
+    for call in &getattr_calls {
+        assert_eq!(call.user_and_group, current_user_and_group);
+    }
+    assert_eq!(nfs_calls(&calls, NFS_PROCEDURE_NULL).len(), 20);
+}
+
+#[test]
+fn the_command_fails_with_advice_when_the_export_is_refused() {
+    const MNT3ERR_ACCES: u32 = 13;
+    let server = FakeNfsServer::start(Behavior {
+        mount_refusal: Some(MNT3ERR_ACCES),
+        ..Behavior::default()
+    });
+    let output = run_command_with_export(&server);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "a refused export is an error");
+    assert!(stdout.is_empty(), "no summary without a run: {stdout}");
+    assert!(stderr.contains("127.0.0.1"), "{stderr}");
+    assert!(stderr.contains("'/export'"), "{stderr}");
+    assert!(stderr.contains("--reserved-port"), "{stderr}");
+    // The refusal came before any probe was sent.
+    assert!(nfs_calls(&server.take_received_calls(), NFS_PROCEDURE_NULL).is_empty());
 }
 
 #[test]
@@ -590,7 +1102,8 @@ fn the_command_probes_several_endpoints_at_once() {
 
 #[test]
 fn the_command_reports_a_dead_endpoint_as_lost_probes() {
-    let port = closed_port().port().to_string();
+    let closed_port = ClosedPort::reserve();
+    let port = closed_port.address.port().to_string();
     let output = Command::new(env!("CARGO_BIN_EXE_nfspulse"))
         .args([
             "--count",

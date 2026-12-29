@@ -4,6 +4,10 @@
 //! calls. A test chooses how long each procedure takes, and afterwards reads
 //! the log of the calls that arrived.
 //!
+//! The one port serves all three RPC programs that nfspulse talks to: the
+//! port mapper, the MOUNT service, and NFS. Every call names its program, so
+//! they do not need a port each.
+//!
 //! Each connection is served by two threads. The reader decodes calls and
 //! decides when each reply is due. The writer sends each reply when its time
 //! has come. Because a reply's time depends only on its own call, a slow
@@ -24,23 +28,54 @@ use std::time::{Duration, Instant};
 use nfspulse::rpc::RecordAssembler;
 use nfspulse::xdr::{XdrError, XdrReader, XdrWriter};
 
+/// RPC program number of the port mapper.
+pub const PORTMAP_PROGRAM: u32 = 100_000;
+/// RPC program number of the MOUNT service.
+pub const MOUNT_PROGRAM: u32 = 100_005;
 /// RPC program number of NFS.
 pub const NFS_PROGRAM: u32 = 100_003;
+/// Procedure number of port mapper GETPORT.
+pub const PORTMAP_PROCEDURE_GETPORT: u32 = 3;
+/// Procedure number of MOUNT MNT.
+pub const MOUNT_PROCEDURE_MNT: u32 = 1;
+/// Procedure number of MOUNT UMNT.
+pub const MOUNT_PROCEDURE_UMNT: u32 = 3;
 /// Procedure number of NFS NULL.
 pub const NFS_PROCEDURE_NULL: u32 = 0;
+/// Procedure number of NFS GETATTR.
+pub const NFS_PROCEDURE_GETATTR: u32 = 1;
 /// `auth_flavor` value of AUTH_NONE.
 pub const AUTH_FLAVOR_NONE: u32 = 0;
+/// `auth_flavor` value of AUTH_SYS.
+pub const AUTH_FLAVOR_SYS: u32 = 1;
 
+/// The one export the server has.
+pub const EXPORT_PATH: &str = "/export";
+/// The file handle of the export's root directory. Its length is not a
+/// multiple of four, so that it travels with padding.
+pub const ROOT_HANDLE: [u8; 10] = [0xfa, 0xce, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+
+const PORTMAP_VERSION: u32 = 2;
+const MOUNT_VERSION: u32 = 3;
 const NFS_VERSION: u32 = 3;
+const PROTOCOL_TCP: u32 = 6;
 const RPC_VERSION: u32 = 2;
 const MESSAGE_TYPE_CALL: u32 = 0;
 const MESSAGE_TYPE_REPLY: u32 = 1;
 const REPLY_STATUS_ACCEPTED: u32 = 0;
 const ACCEPT_STATUS_SUCCESS: u32 = 0;
-const ACCEPT_STATUS_PROGRAM_UNAVAILABLE: u32 = 1;
 const ACCEPT_STATUS_PROCEDURE_UNAVAILABLE: u32 = 3;
+const ACCEPT_STATUS_GARBAGE_ARGUMENTS: u32 = 4;
 const MAX_AUTH_BODY_LENGTH: usize = 400;
+const MAX_MACHINE_NAME_LENGTH: usize = 255;
+const MAX_PATH_LENGTH: usize = 1024;
+const MAX_FILE_HANDLE_SIZE: usize = 64;
 const LAST_FRAGMENT_FLAG: u32 = 0x8000_0000;
+const MOUNT_STATUS_OK: u32 = 0;
+const MOUNT_STATUS_NO_SUCH_PATH: u32 = 2;
+const NFS_STATUS_OK: u32 = 0;
+const NFS_STATUS_BAD_HANDLE: u32 = 10_001;
+const FILE_TYPE_DIRECTORY: u32 = 2;
 
 /// How the fake server behaves. `Behavior::default()` answers everything at
 /// once.
@@ -62,6 +97,14 @@ pub struct Behavior {
     /// If true, every reply is sent as two record fragments in three separate
     /// writes, one of which ends in the middle of a record mark.
     pub fragment_replies: bool,
+    /// Time the server waits before it answers a GETATTR call.
+    pub getattr_delay: Duration,
+    /// If set, GETATTR fails with this `nfsstat3` value.
+    pub getattr_failure: Option<u32>,
+    /// If set, MNT is refused with this `mountstat3` value.
+    pub mount_refusal: Option<u32>,
+    /// If true, the port mapper says that no MOUNT service is registered.
+    pub mount_service_unregistered: bool,
 }
 
 /// A window of time during which the server sends nothing.
@@ -84,6 +127,11 @@ pub struct ReceivedCall {
     pub procedure: u32,
     /// The `auth_flavor` of the call's credential.
     pub credential_flavor: u32,
+    /// The user and group that an AUTH_SYS credential states.
+    pub user_and_group: Option<(u32, u32)>,
+    /// Which connection the call arrived on, counting accepted connections
+    /// from zero.
+    pub connection: usize,
 }
 
 /// A running fake server. Its threads live until the test process exits.
@@ -104,12 +152,19 @@ impl FakeNfsServer {
     /// port.
     pub fn start_at(address: SocketAddr, behavior: Behavior) -> Self {
         let listener = TcpListener::bind(address).expect("the loopback address is free");
+        Self::start_on(listener, behavior)
+    }
+
+    /// Starts a server on a socket that already listens.
+    pub fn start_on(listener: TcpListener, behavior: Behavior) -> Self {
         let address = listener
             .local_addr()
             .expect("a bound socket has an address");
         let (call_log, calls) = mpsc::channel();
         let (accept_log, accepted_connections) = mpsc::channel();
-        thread::spawn(move || accept_connections(&listener, &behavior, &call_log, &accept_log));
+        thread::spawn(move || {
+            accept_connections(&listener, address.port(), &behavior, &call_log, &accept_log);
+        });
         Self {
             address,
             calls,
@@ -132,15 +187,47 @@ impl FakeNfsServer {
     pub fn take_accepted_connection_count(&self) -> usize {
         self.accepted_connections.try_iter().count()
     }
+
+    /// Waits until `count` more connections have been accepted, for at most
+    /// `limit`. Returns how many were.
+    ///
+    /// The kernel completes a TCP handshake by itself, so a client can see
+    /// its connection open a moment before the server gets to accept it. A
+    /// test that has only just made a connection must therefore wait for it
+    /// to show up here.
+    pub fn wait_for_accepted_connections(&self, count: usize, limit: Duration) -> usize {
+        let deadline = Instant::now() + limit;
+        let mut accepted = 0;
+        while accepted < count {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if self.accepted_connections.recv_timeout(remaining).is_err() {
+                break;
+            }
+            accepted += 1;
+        }
+        accepted
+    }
+}
+
+/// What the thread that reads one connection needs to know.
+struct ConnectionContext {
+    /// Counts accepted connections from zero.
+    connection: usize,
+    /// The port the server listens on, which is where the port mapper says
+    /// the MOUNT service is.
+    server_port: u16,
+    behavior: Behavior,
+    call_log: Sender<ReceivedCall>,
 }
 
 fn accept_connections(
     listener: &TcpListener,
+    server_port: u16,
     behavior: &Behavior,
     call_log: &Sender<ReceivedCall>,
     accept_log: &Sender<Instant>,
 ) {
-    for stream in listener.incoming() {
+    for (connection, stream) in listener.incoming().enumerate() {
         let Ok(stream) = stream else {
             return;
         };
@@ -157,10 +244,14 @@ fn accept_connections(
             return;
         };
         let (reply_queue, due_replies) = mpsc::channel();
-        let reader_behavior = behavior.clone();
-        let reader_log = call_log.clone();
+        let context = ConnectionContext {
+            connection,
+            server_port,
+            behavior: behavior.clone(),
+            call_log: call_log.clone(),
+        };
         let fragment_replies = behavior.fragment_replies;
-        thread::spawn(move || read_calls(stream, &reader_behavior, &reader_log, &reply_queue));
+        thread::spawn(move || read_calls(stream, &context, &reply_queue));
         thread::spawn(move || write_replies(writer_stream, &due_replies, fragment_replies));
     }
 }
@@ -177,12 +268,12 @@ struct PendingReply {
 /// that is not a call.
 fn read_calls(
     mut stream: TcpStream,
-    behavior: &Behavior,
-    call_log: &Sender<ReceivedCall>,
+    context: &ConnectionContext,
     reply_queue: &Sender<PendingReply>,
 ) {
     use std::io::Read;
 
+    let behavior = &context.behavior;
     let mut assembler = RecordAssembler::new();
     let mut buffer = [0u8; 4096];
     let mut calls_on_this_connection = 0u64;
@@ -198,18 +289,20 @@ fn read_calls(
             let Ok(call) = decode_call(&record) else {
                 return;
             };
-            let _ = call_log.send(ReceivedCall {
+            let _ = context.call_log.send(ReceivedCall {
                 received_at,
                 program: call.program,
                 procedure: call.procedure,
                 credential_flavor: call.credential_flavor,
+                user_and_group: call.user_and_group,
+                connection: context.connection,
             });
             calls_on_this_connection += 1;
             if call.program == NFS_PROGRAM && call.procedure == NFS_PROCEDURE_NULL {
                 null_calls_on_this_connection += 1;
             }
 
-            let answer = answer(&call, behavior, null_calls_on_this_connection);
+            let answer = answer(&call, context, null_calls_on_this_connection);
             let pending = PendingReply {
                 due: departure_time(received_at + answer.delay, behavior.stall),
                 message: answer.message,
@@ -232,16 +325,18 @@ fn departure_time(ready_at: Instant, stall: Option<Stall>) -> Instant {
 }
 
 /// The fields of a call message that the server looks at.
-struct Call {
+struct Call<'record> {
     xid: u32,
     program: u32,
     version: u32,
     procedure: u32,
     credential_flavor: u32,
+    user_and_group: Option<(u32, u32)>,
+    arguments: &'record [u8],
 }
 
 /// Decodes a call message (RFC 5531 section 9).
-fn decode_call(record: &[u8]) -> Result<Call, XdrError> {
+fn decode_call(record: &[u8]) -> Result<Call<'_>, XdrError> {
     let mut reader = XdrReader::new(record);
     let xid = reader.read_u32()?;
     let message_type = reader.read_u32()?;
@@ -258,16 +353,34 @@ fn decode_call(record: &[u8]) -> Result<Call, XdrError> {
     let version = reader.read_u32()?;
     let procedure = reader.read_u32()?;
     let credential_flavor = reader.read_u32()?;
-    let _credential_body = reader.read_opaque(MAX_AUTH_BODY_LENGTH)?;
+    let credential_body = reader.read_opaque(MAX_AUTH_BODY_LENGTH)?;
     let _verifier_flavor = reader.read_u32()?;
     let _verifier_body = reader.read_opaque(MAX_AUTH_BODY_LENGTH)?;
+    let user_and_group = if credential_flavor == AUTH_FLAVOR_SYS {
+        Some(decode_user_and_group(credential_body)?)
+    } else {
+        None
+    };
     Ok(Call {
         xid,
         program,
         version,
         procedure,
         credential_flavor,
+        user_and_group,
+        arguments: reader.remaining(),
     })
+}
+
+/// Decodes the user and group from the body of an AUTH_SYS credential (RFC
+/// 5531 appendix A).
+fn decode_user_and_group(credential_body: &[u8]) -> Result<(u32, u32), XdrError> {
+    let mut reader = XdrReader::new(credential_body);
+    let _stamp = reader.read_u32()?;
+    let _machine_name = reader.read_opaque(MAX_MACHINE_NAME_LENGTH)?;
+    let uid = reader.read_u32()?;
+    let gid = reader.read_u32()?;
+    Ok((uid, gid))
 }
 
 /// A reply message and how long the server sits on it.
@@ -278,29 +391,127 @@ struct Answer {
 
 /// Builds the reply to `call`. `null_call_number` counts the NULL calls on
 /// this connection so far, including this one.
-fn answer(call: &Call, behavior: &Behavior, null_call_number: u64) -> Answer {
-    if call.program != NFS_PROGRAM || call.version != NFS_VERSION {
-        let message = encode_accepted_reply(call.xid, ACCEPT_STATUS_PROGRAM_UNAVAILABLE, &[]);
-        return Answer {
-            delay: Duration::ZERO,
-            message,
-        };
-    }
-    match call.procedure {
-        NFS_PROCEDURE_NULL => {
+fn answer(call: &Call, context: &ConnectionContext, null_call_number: u64) -> Answer {
+    let behavior = &context.behavior;
+    let no_delay = Duration::ZERO;
+    let (delay, results) = match (call.program, call.version, call.procedure) {
+        (PORTMAP_PROGRAM, PORTMAP_VERSION, PORTMAP_PROCEDURE_GETPORT) => {
+            (no_delay, getport_results(call.arguments, context))
+        }
+        (MOUNT_PROGRAM, MOUNT_VERSION, MOUNT_PROCEDURE_MNT) => {
+            (no_delay, mnt_results(call.arguments, behavior))
+        }
+        (MOUNT_PROGRAM, MOUNT_VERSION, MOUNT_PROCEDURE_UMNT) => (no_delay, Ok(Vec::new())),
+        (NFS_PROGRAM, NFS_VERSION, NFS_PROCEDURE_NULL) => {
             let delay = match behavior.slow_null_delay {
                 Some(slow_delay) if null_call_number.is_multiple_of(2) => slow_delay,
                 _ => behavior.null_delay,
             };
-            Answer {
-                delay,
-                message: encode_accepted_reply(call.xid, ACCEPT_STATUS_SUCCESS, &[]),
-            }
+            (delay, Ok(Vec::new()))
         }
-        _ => Answer {
-            delay: Duration::ZERO,
-            message: encode_accepted_reply(call.xid, ACCEPT_STATUS_PROCEDURE_UNAVAILABLE, &[]),
-        },
+        (NFS_PROGRAM, NFS_VERSION, NFS_PROCEDURE_GETATTR) => (
+            behavior.getattr_delay,
+            getattr_results(call.arguments, behavior),
+        ),
+        _ => {
+            let message = encode_accepted_reply(call.xid, ACCEPT_STATUS_PROCEDURE_UNAVAILABLE, &[]);
+            return Answer {
+                delay: no_delay,
+                message,
+            };
+        }
+    };
+    let message = match results {
+        Ok(results) => encode_accepted_reply(call.xid, ACCEPT_STATUS_SUCCESS, &results),
+        Err(_) => encode_accepted_reply(call.xid, ACCEPT_STATUS_GARBAGE_ARGUMENTS, &[]),
+    };
+    Answer { delay, message }
+}
+
+/// Answers GETPORT (RFC 1833 section 3): the port of the MOUNT service over
+/// TCP is the server's own port, and nothing else is registered.
+fn getport_results(arguments: &[u8], context: &ConnectionContext) -> Result<Vec<u8>, XdrError> {
+    let mut reader = XdrReader::new(arguments);
+    let program = reader.read_u32()?;
+    let version = reader.read_u32()?;
+    let protocol = reader.read_u32()?;
+    let _port = reader.read_u32()?;
+    reader.finish()?;
+
+    let asks_for_mount =
+        (program, version, protocol) == (MOUNT_PROGRAM, MOUNT_VERSION, PROTOCOL_TCP);
+    let port = if asks_for_mount && !context.behavior.mount_service_unregistered {
+        u32::from(context.server_port)
+    } else {
+        0
+    };
+    let mut results = XdrWriter::new();
+    results.write_u32(port);
+    Ok(results.into_bytes())
+}
+
+/// Answers MNT (RFC 1813 section 5.2.1) with the root handle of the one
+/// export, or with a refusal.
+fn mnt_results(arguments: &[u8], behavior: &Behavior) -> Result<Vec<u8>, XdrError> {
+    let mut reader = XdrReader::new(arguments);
+    let path = reader.read_opaque(MAX_PATH_LENGTH)?;
+    reader.finish()?;
+
+    let mut results = XdrWriter::new();
+    if let Some(status) = behavior.mount_refusal {
+        results.write_u32(status);
+    } else if path != EXPORT_PATH.as_bytes() {
+        results.write_u32(MOUNT_STATUS_NO_SUCH_PATH);
+    } else {
+        results.write_u32(MOUNT_STATUS_OK);
+        results.write_opaque(&ROOT_HANDLE);
+        // The list of accepted authentication flavors has one entry.
+        results.write_u32(1);
+        results.write_u32(AUTH_FLAVOR_SYS);
+    }
+    Ok(results.into_bytes())
+}
+
+/// Answers GETATTR (RFC 1813 section 3.3.1) with the attributes of a
+/// directory if the handle is the export's root, or with a failure.
+fn getattr_results(arguments: &[u8], behavior: &Behavior) -> Result<Vec<u8>, XdrError> {
+    let mut reader = XdrReader::new(arguments);
+    let handle = reader.read_opaque(MAX_FILE_HANDLE_SIZE)?;
+    reader.finish()?;
+
+    let mut results = XdrWriter::new();
+    if let Some(status) = behavior.getattr_failure {
+        results.write_u32(status);
+    } else if handle != ROOT_HANDLE {
+        results.write_u32(NFS_STATUS_BAD_HANDLE);
+    } else {
+        results.write_u32(NFS_STATUS_OK);
+        write_directory_attributes(&mut results);
+    }
+    Ok(results.into_bytes())
+}
+
+/// Writes the `fattr3` of a directory (RFC 1813 section 2.6). The 64-bit
+/// fields are written as two 32-bit halves, high half first.
+fn write_directory_attributes(results: &mut XdrWriter) {
+    results.write_u32(FILE_TYPE_DIRECTORY);
+    results.write_u32(0o755); // mode
+    results.write_u32(2); // nlink
+    results.write_u32(0); // uid
+    results.write_u32(0); // gid
+    results.write_u32(0); // size, high half
+    results.write_u32(4096); // size, low half
+    results.write_u32(0); // used, high half
+    results.write_u32(4096); // used, low half
+    results.write_u32(0); // rdev.specdata1
+    results.write_u32(0); // rdev.specdata2
+    results.write_u32(0); // fsid, high half
+    results.write_u32(1); // fsid, low half
+    results.write_u32(0); // fileid, high half
+    results.write_u32(2); // fileid, low half
+    for _time in ["atime", "mtime", "ctime"] {
+        results.write_u32(1_700_000_000); // seconds
+        results.write_u32(0); // nseconds
     }
 }
 

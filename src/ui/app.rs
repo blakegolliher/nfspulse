@@ -3,7 +3,8 @@
 //! The main thread owns one [`App`]. It feeds it every event from the
 //! probing threads and every key the user presses, and asks it for a
 //! [`Screen`] to draw. Nothing here touches the terminal or reads the clock:
-//! the caller passes the time in, so every behavior can be tested.
+//! the caller passes the time and the size of the terminal in, so every
+//! behavior can be tested.
 
 use std::time::{Duration, Instant};
 
@@ -12,10 +13,17 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::endpoint::Endpoint;
 use crate::event::{Event, LinkState};
 use crate::history;
-use crate::history::{History, WINDOW_SECONDS};
+use crate::history::{Band, History, WINDOW_SECONDS};
 use crate::sample::ProbeKind;
+use crate::slowness;
+use crate::slowness::SLOW_SECONDS;
 use crate::statistics::RunStatistics;
-use crate::ui::screen::{EndpointView, Screen};
+use crate::ui::axis::ScaleKind;
+use crate::ui::help;
+use crate::ui::order;
+use crate::ui::order::SortOrder;
+use crate::ui::screen;
+use crate::ui::screen::{EndpointView, Focus, Layout, Screen};
 
 /// How long a note about an endpoint stays on screen. A note about an
 /// endpoint that is down stays for as long as it is down.
@@ -36,18 +44,52 @@ struct EndpointState {
     history: History,
     link: Option<LinkState>,
     note: Option<Note>,
+    /// The layers that stand out from those of the other endpoints.
+    slow_layers: Vec<Band>,
+}
+
+/// A step of the selection through the list of endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Up,
+    Down,
 }
 
 /// The state of the live display.
 #[derive(Debug, Clone)]
 pub struct App {
+    /// The endpoints, in the order they were given in.
     endpoints: Vec<EndpointState>,
     /// The statistics of the whole run, for the summary printed at the end.
     statistics: RunStatistics,
     /// The moment from which the probes' scheduled times are counted.
     start: Instant,
+    /// The time after which a probe counts as lost.
+    timeout: Duration,
     has_metadata_layer: bool,
     quit_requested: bool,
+
+    /// The size of the terminal at the latest [`App::tick`].
+    width: u16,
+    height: u16,
+    /// The position in `endpoints` of the endpoint the user selected.
+    /// `None` until the user moves the selection, which means the endpoint
+    /// that is shown first. In a list that starts with the worst endpoint,
+    /// the graph below it then shows the worst one without a key pressed.
+    chosen: Option<usize>,
+    focus: Focus,
+    /// The first line of the help text in sight, if the help is open.
+    help_first_line: Option<usize>,
+    /// The order the user asked for with the sort key. `None` until then,
+    /// which means the order that suits the layout.
+    sort_choice: Option<SortOrder>,
+    scale_kind: ScaleKind,
+    /// The positions in `endpoints`, worst first.
+    worst_first: Vec<usize>,
+    /// The second in which `worst_first` and the slow layers were last
+    /// worked out. Both are refreshed once a second and not for every
+    /// frame, so that the list does not reshuffle ten times a second.
+    refreshed_in: Option<u64>,
 }
 
 impl App {
@@ -70,14 +112,25 @@ impl App {
                 history: History::new(deepest_probe),
                 link: None,
                 note: None,
+                slow_layers: Vec::new(),
             });
         }
         Self {
             endpoints: states,
             statistics: RunStatistics::new(endpoints.len(), timeout),
             start,
+            timeout,
             has_metadata_layer: deepest_probe == ProbeKind::Getattr,
             quit_requested: false,
+            width: 0,
+            height: 0,
+            chosen: None,
+            focus: Focus::AllEndpoints,
+            help_first_line: None,
+            sort_choice: None,
+            scale_kind: ScaleKind::Linear,
+            worst_first: (0..endpoints.len()).collect(),
+            refreshed_in: None,
         }
     }
 
@@ -110,6 +163,34 @@ impl App {
         }
     }
 
+    /// Brings the state up to date with the clock and with the size of the
+    /// terminal. The caller does this before it asks for a [`Screen`].
+    pub fn tick(&mut self, now: Instant, width: u16, height: u16) {
+        self.width = width;
+        self.height = height;
+        self.clamp_help();
+
+        let newest_second = self.newest_second(now);
+        if self.refreshed_in == Some(newest_second) {
+            return;
+        }
+        self.refreshed_in = Some(newest_second);
+
+        let settled_seconds = self.settled_seconds(now);
+        self.refresh_slow_layers(settled_seconds);
+        self.refresh_worst_first(newest_second);
+
+        // The graphs need the last minute. The slow layers need the seconds
+        // they are judged by, which lie further back if the timeout is long.
+        let oldest_shown = newest_second.saturating_sub(WINDOW_SECONDS - 1);
+        let oldest_judged = settled_seconds.saturating_sub(SLOW_SECONDS as u64);
+        for endpoint in &mut self.endpoints {
+            endpoint
+                .history
+                .discard_before(oldest_shown.min(oldest_judged));
+        }
+    }
+
     /// Reacts to a key.
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.kind != KeyEventKind::Press {
@@ -121,7 +202,88 @@ impl App {
             key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == KeyCode::Char('q') || is_ctrl_c {
             self.quit_requested = true;
+            return;
         }
+        if self.help_first_line.is_some() {
+            self.handle_key_in_help(key.code);
+            return;
+        }
+        match key.code {
+            KeyCode::Char('?') => self.help_first_line = Some(0),
+            KeyCode::Up | KeyCode::Char('k') => self.move_selection(Step::Up),
+            KeyCode::Down | KeyCode::Char('j') => self.move_selection(Step::Down),
+            KeyCode::Enter => {
+                self.focus = match self.focus {
+                    Focus::AllEndpoints => Focus::SelectedEndpoint,
+                    Focus::SelectedEndpoint => Focus::AllEndpoints,
+                };
+            }
+            KeyCode::Esc => self.focus = Focus::AllEndpoints,
+            KeyCode::Char('s') => {
+                self.sort_choice = Some(self.sort_order().toggled());
+            }
+            KeyCode::Char('l') => {
+                self.scale_kind = match self.scale_kind {
+                    ScaleKind::Linear => ScaleKind::Logarithmic,
+                    ScaleKind::Logarithmic => ScaleKind::Linear,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    /// Reacts to a key while the help is open: the arrows scroll the text,
+    /// and the keys that mean "back" close it.
+    fn handle_key_in_help(&mut self, code: KeyCode) {
+        let Some(first_line) = self.help_first_line else {
+            return;
+        };
+        let page = usize::from(screen::help_height(self.height)).max(1);
+        self.help_first_line = match code {
+            KeyCode::Char('?') | KeyCode::Esc | KeyCode::Enter => None,
+            KeyCode::Up | KeyCode::Char('k') => Some(first_line.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => Some(first_line + 1),
+            KeyCode::PageUp => Some(first_line.saturating_sub(page)),
+            KeyCode::PageDown => Some(first_line + page),
+            _ => Some(first_line),
+        };
+        self.clamp_help();
+    }
+
+    /// Keeps the help text from being scrolled past its end.
+    fn clamp_help(&mut self) {
+        if let Some(first_line) = self.help_first_line {
+            let height = screen::help_height(self.height);
+            self.help_first_line = Some(help::clamp_first_line(
+                first_line,
+                help::line_count(),
+                height,
+            ));
+        }
+    }
+
+    /// Moves the selection one endpoint up or down in the order the
+    /// endpoints are shown in. At either end it stays where it is.
+    fn move_selection(&mut self, step: Step) {
+        let order = self.display_order();
+        if order.is_empty() {
+            return;
+        }
+        let position = self.selected_position(&order);
+        let moved_to = match step {
+            Step::Up => position.saturating_sub(1),
+            Step::Down => (position + 1).min(order.len() - 1),
+        };
+        self.chosen = Some(order[moved_to]);
+    }
+
+    /// Returns the place in `order` of the selected endpoint: the one the
+    /// user chose, or the first as long as the user has not chosen.
+    fn selected_position(&self, order: &[usize]) -> usize {
+        let Some(chosen) = self.chosen else {
+            return 0;
+        };
+        order.iter().position(|&index| index == chosen).unwrap_or(0)
     }
 
     /// Returns true once the user has asked to leave the display.
@@ -129,30 +291,31 @@ impl App {
         self.quit_requested
     }
 
-    /// Forgets the samples of seconds that have left the window by `now`.
-    pub fn discard_old_seconds(&mut self, now: Instant) {
-        let oldest_shown = self.newest_second(now).saturating_sub(WINDOW_SECONDS - 1);
-        for endpoint in &mut self.endpoints {
-            endpoint.history.discard_before(oldest_shown);
-        }
-    }
-
     /// Returns what the display shows at `now`.
     pub fn screen(&self, now: Instant) -> Screen<'_> {
-        let mut views = Vec::with_capacity(self.endpoints.len());
-        for endpoint in &self.endpoints {
+        let order = self.display_order();
+        let mut views = Vec::with_capacity(order.len());
+        for &index in &order {
+            let endpoint = &self.endpoints[index];
             views.push(EndpointView {
                 label: &endpoint.label,
                 address: &endpoint.address,
                 link: endpoint.link,
                 note: note_to_show(endpoint, now),
                 history: &endpoint.history,
+                slow_layers: &endpoint.slow_layers,
             });
         }
+        let selected = self.selected_position(&order);
         Screen {
             endpoints: views,
+            selected,
             newest_second: self.newest_second(now),
             has_metadata_layer: self.has_metadata_layer,
+            focus: self.focus,
+            help_first_line: self.help_first_line,
+            scale_kind: self.scale_kind,
+            sort_order: self.sort_order(),
         }
     }
 
@@ -164,6 +327,86 @@ impl App {
     /// Returns the number of the second that is in progress at `now`.
     fn newest_second(&self, now: Instant) -> u64 {
         history::second_of(now.saturating_duration_since(self.start))
+    }
+
+    /// Returns how many seconds of the run are settled at `now`: over, and
+    /// over for long enough that each of their probes has been answered or
+    /// given up as lost. The settled seconds are those numbered below the
+    /// result.
+    fn settled_seconds(&self, now: Instant) -> u64 {
+        let elapsed = now.saturating_duration_since(self.start);
+        history::second_of(elapsed.saturating_sub(self.timeout))
+    }
+
+    /// Works out which layers of which endpoints are slow, from the latest
+    /// settled seconds.
+    ///
+    /// A second that is not settled can still gain samples: the answers to
+    /// its last probes may be on their way. An endpoint whose answers take
+    /// more than a second has no median at all in the newest seconds, and
+    /// judged by those it would never be called slow. The settled seconds
+    /// do not change any more, at the price that the label follows the
+    /// graph by the length of the timeout.
+    fn refresh_slow_layers(&mut self, settled_seconds: u64) {
+        let judged_seconds = SLOW_SECONDS as u64;
+        if settled_seconds < judged_seconds {
+            return;
+        }
+        let mut recent = Vec::with_capacity(self.endpoints.len());
+        for endpoint in &self.endpoints {
+            let mut layers = Vec::with_capacity(SLOW_SECONDS);
+            for second in settled_seconds - judged_seconds..settled_seconds {
+                layers.push(endpoint.history.layers_of(second));
+            }
+            recent.push(layers);
+        }
+        let slow = slowness::slow_layers(&recent);
+        for (endpoint, slow_layers) in self.endpoints.iter_mut().zip(slow) {
+            endpoint.slow_layers = slow_layers;
+        }
+    }
+
+    /// Works out the order of the endpoints from worst to best, from the
+    /// seconds that the graphs show.
+    fn refresh_worst_first(&mut self, newest_second: u64) {
+        let seconds = screen::visible_seconds(newest_second, self.width);
+        let mut summaries = Vec::with_capacity(self.endpoints.len());
+        for endpoint in &self.endpoints {
+            summaries.push(endpoint.history.summarize(seconds.clone()));
+        }
+        self.worst_first = order::worst_first(&summaries);
+    }
+
+    /// Returns the order the endpoints are shown in.
+    ///
+    /// Until the user chooses, panels are in the order the endpoints were
+    /// given in, which is the order the user expects to find them in. The
+    /// compact list is for runs with many endpoints, where the one that
+    /// needs a look would be hard to find, so it starts with the worst.
+    fn sort_order(&self) -> SortOrder {
+        if let Some(chosen) = self.sort_choice {
+            return chosen;
+        }
+        // The order should not change when the user zooms into an endpoint
+        // and back, so the layout asked about is the one that shows all.
+        let layout = screen::layout_for(
+            self.width,
+            self.height,
+            self.endpoints.len(),
+            Focus::AllEndpoints,
+        );
+        match layout {
+            Layout::Compact { .. } => SortOrder::WorstFirst,
+            Layout::Panels { .. } | Layout::Single | Layout::TooSmall => SortOrder::AsGiven,
+        }
+    }
+
+    /// Returns the positions in `endpoints` in the order they are shown in.
+    fn display_order(&self) -> Vec<usize> {
+        match self.sort_order() {
+            SortOrder::AsGiven => (0..self.endpoints.len()).collect(),
+            SortOrder::WorstFirst => self.worst_first.clone(),
+        }
     }
 }
 
@@ -212,6 +455,82 @@ mod tests {
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
+    }
+
+    /// Presses a key without a modifier.
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(key(code, KeyModifiers::NONE));
+    }
+
+    /// Creates the state for a run with `count` endpoints, 127.0.0.1 and
+    /// up, that started at the returned instant.
+    fn app_with(count: usize) -> (App, Instant) {
+        let mut targets = Vec::new();
+        for last in 1..=count {
+            targets.push(format!("127.0.0.{last}"));
+        }
+        let endpoints = endpoint::resolve_targets(&targets).unwrap();
+        let start = Instant::now();
+        let app = App::new(&endpoints, start, ProbeKind::Getattr, TIMEOUT);
+        (app, start)
+    }
+
+    /// Records one second of probes for an endpoint: one handshake, one
+    /// NULL and one GETATTR with the given latencies in microseconds.
+    fn record_second(
+        app: &mut App,
+        start: Instant,
+        endpoint: usize,
+        second: u64,
+        latencies: (u64, u64, u64),
+    ) {
+        let scheduled_ms = second * 1000;
+        let (handshake, null, getattr) = latencies;
+        app.handle_event(
+            sample(endpoint, ProbeKind::Handshake, scheduled_ms, handshake),
+            start,
+        );
+        app.handle_event(sample(endpoint, ProbeKind::Null, scheduled_ms, null), start);
+        app.handle_event(
+            sample(endpoint, ProbeKind::Getattr, scheduled_ms, getattr),
+            start,
+        );
+    }
+
+    const HEALTHY: (u64, u64, u64) = (90, 140, 310);
+    const SLOW_RPC: (u64, u64, u64) = (90, 920, 1_100);
+
+    /// The addresses of the endpoints on a screen, in the order shown.
+    fn addresses<'run>(screen: &Screen<'run>) -> Vec<&'run str> {
+        let mut addresses = Vec::new();
+        for endpoint in &screen.endpoints {
+            addresses.push(endpoint.address);
+        }
+        addresses
+    }
+
+    /// Draws the screen of `app` at `now` on a test terminal.
+    fn draw(app: &App, now: Instant, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        use crate::ui::theme::{ColorMode, Theme};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut terminal =
+            Terminal::new(TestBackend::new(width, height)).expect("a test terminal has no errors");
+        let theme = Theme::new(ColorMode::TrueColor);
+        let screen = app.screen(now);
+        terminal
+            .draw(|frame| screen::render(frame.area(), frame.buffer_mut(), &screen, &theme))
+            .expect("a test terminal has no errors");
+        terminal.backend().buffer().clone()
+    }
+
+    fn row_of(buffer: &ratatui::buffer::Buffer, y: u16) -> String {
+        let mut row = String::new();
+        for x in 0..buffer.area().width {
+            row.push_str(buffer[(x, y)].symbol());
+        }
+        row
     }
 
     #[test]
@@ -342,7 +661,7 @@ mod tests {
         app.handle_event(sample(0, ProbeKind::Getattr, 30_500, 700), start);
 
         // At second 60 the window is the seconds 1 to 60.
-        app.discard_old_seconds(start + Duration::from_secs(60));
+        app.tick(start + Duration::from_secs(60), 80, 24);
         let screen = app.screen(start + Duration::from_secs(60));
         let columns = screen.endpoints[0].history.columns(0..=30);
         assert!(columns[0].is_blank());
@@ -380,5 +699,385 @@ mod tests {
         let (mut app, start) = app();
         app.handle_event(Event::Interrupted, start);
         assert!(app.should_quit());
+    }
+
+    #[test]
+    fn a_slow_rpc_layer_shows_in_the_graph_and_in_the_label() {
+        // Two healthy endpoints and one whose RPC layer turns slow after
+        // twenty seconds: NULL goes from 0.14 ms to 0.92 ms and GETATTR
+        // with it.
+        let (mut app, start) = app_with(3);
+        for second in 0..30 {
+            record_second(&mut app, start, 0, second, HEALTHY);
+            record_second(&mut app, start, 1, second, HEALTHY);
+            let third = if second < 20 { HEALTHY } else { SLOW_RPC };
+            record_second(&mut app, start, 2, second, third);
+        }
+        let now = start + Duration::from_millis(29_900);
+        app.tick(now, 80, 21);
+        let buffer = draw(&app, now, 80, 21);
+
+        // The label names the layer, and the figures agree with it.
+        assert_eq!(
+            row_of(&buffer, 14),
+            "┌ 127.0.0.3 ▲ rpc slow ───────────────────────────────── p50 0.31  p99 1.10 ms ┐"
+        );
+        assert!(
+            row_of(&buffer, 2).starts_with("┌ ▶ 127.0.0.1 ────"),
+            "a healthy endpoint has no label"
+        );
+        assert!(row_of(&buffer, 8).starts_with("┌ 127.0.0.2 ────"));
+
+        // The graph shows it: the slow seconds stand three rows high next
+        // to healthy seconds that stay in the lowest row, and what makes
+        // them high has the color of the RPC layer.
+        assert_eq!(
+            row_of(&buffer, 16),
+            "│  1.00 ┤                    ▂▂▂▂▂▂▂▂▂▂                                        │"
+        );
+        assert_eq!(
+            row_of(&buffer, 17),
+            "│  0.50 ┤                    ▇▇▇▇▇▇▇▇▇▇                                        │"
+        );
+        assert_eq!(
+            row_of(&buffer, 18),
+            "│  0.00 ┤▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▁▁▁▁▁▁▁▁▁▁                                        │"
+        );
+        let theme = crate::ui::theme::Theme::new(crate::ui::theme::ColorMode::TrueColor);
+        let rpc = theme.band_color(Band::Rpc);
+        assert_eq!(buffer[(9 + 25, 17)].fg, rpc);
+        assert_eq!(buffer[(9 + 25, 18)].bg, rpc);
+        // The frame of the slow endpoint has the color of a warning.
+        assert_eq!(Some(buffer[(0, 14)].fg), theme.warning_style().fg);
+        assert_eq!(Some(buffer[(0, 8)].fg), theme.muted_style().fg);
+    }
+
+    #[test]
+    fn a_layer_is_called_slow_after_five_settled_seconds_and_no_sooner() {
+        let (mut app, start) = app_with(3);
+        let slow_layers_at = |app: &mut App, elapsed_ms: u64| -> Vec<Band> {
+            let now = start + Duration::from_millis(elapsed_ms);
+            app.tick(now, 80, 24);
+            app.screen(now).endpoints[2].slow_layers.to_vec()
+        };
+        // The third endpoint is slow from the tenth second on.
+        for second in 0..40 {
+            record_second(&mut app, start, 0, second, HEALTHY);
+            record_second(&mut app, start, 1, second, HEALTHY);
+            let third = if second < 10 { HEALTHY } else { SLOW_RPC };
+            record_second(&mut app, start, 2, second, third);
+        }
+        // With a timeout of two seconds, the seconds 10 to 14 are settled
+        // when second 17 begins. Until then only four slow seconds count.
+        assert_eq!(slow_layers_at(&mut app, 16_900), []);
+        assert_eq!(slow_layers_at(&mut app, 17_000), [Band::Rpc]);
+        assert_eq!(slow_layers_at(&mut app, 39_000), [Band::Rpc]);
+    }
+
+    #[test]
+    fn the_slow_label_goes_when_the_layer_is_normal_for_a_second() {
+        let (mut app, start) = app_with(3);
+        for second in 0..40 {
+            record_second(&mut app, start, 0, second, HEALTHY);
+            record_second(&mut app, start, 1, second, HEALTHY);
+            let third = if second < 20 { SLOW_RPC } else { HEALTHY };
+            record_second(&mut app, start, 2, second, third);
+        }
+        let slow_layers_at = |app: &mut App, elapsed_ms: u64| -> Vec<Band> {
+            let now = start + Duration::from_millis(elapsed_ms);
+            app.tick(now, 80, 24);
+            app.screen(now).endpoints[2].slow_layers.to_vec()
+        };
+        // Second 20 is the first normal one. It is settled, and one of the
+        // five that are judged, when second 23 begins.
+        assert_eq!(slow_layers_at(&mut app, 22_900), [Band::Rpc]);
+        assert_eq!(slow_layers_at(&mut app, 23_000), []);
+    }
+
+    #[test]
+    fn two_endpoints_are_never_called_slow() {
+        let (mut app, start) = app();
+        for second in 0..30 {
+            record_second(&mut app, start, 0, second, HEALTHY);
+            record_second(&mut app, start, 1, second, SLOW_RPC);
+        }
+        let now = start + Duration::from_secs(29);
+        app.tick(now, 80, 24);
+        assert!(app.screen(now).endpoints[1].slow_layers.is_empty());
+    }
+
+    #[test]
+    fn the_arrows_move_the_selection_and_stop_at_the_ends() {
+        let (mut app, start) = app_with(3);
+        app.tick(start, 80, 24);
+        assert_eq!(app.screen(start).selected, 0);
+
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.screen(start).selected, 0);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.screen(start).selected, 1);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.screen(start).selected, 2);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.screen(start).selected, 2);
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.screen(start).selected, 1);
+    }
+
+    #[test]
+    fn enter_zooms_into_the_selected_endpoint_and_back() {
+        let (mut app, start) = app_with(3);
+        app.tick(start, 80, 24);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.screen(start).focus, Focus::AllEndpoints);
+
+        press(&mut app, KeyCode::Enter);
+        let screen = app.screen(start);
+        assert_eq!(screen.focus, Focus::SelectedEndpoint);
+        assert_eq!(screen.endpoints[screen.selected].address, "127.0.0.2");
+        // The arrows still change the endpoint.
+        press(&mut app, KeyCode::Down);
+        let screen = app.screen(start);
+        assert_eq!(screen.endpoints[screen.selected].address, "127.0.0.3");
+
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen(start).focus, Focus::AllEndpoints);
+        // Escape goes back as well, and does nothing when there is nothing
+        // to go back from.
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.screen(start).focus, Focus::AllEndpoints);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.screen(start).focus, Focus::AllEndpoints);
+        assert!(!app.should_quit());
+    }
+
+    #[test]
+    fn sorting_puts_the_worst_endpoint_first_and_the_selection_stays_with_its_endpoint() {
+        let (mut app, start) = app_with(3);
+        for second in 0..10 {
+            record_second(&mut app, start, 0, second, HEALTHY);
+            record_second(&mut app, start, 1, second, HEALTHY);
+            record_second(&mut app, start, 2, second, SLOW_RPC);
+        }
+        let now = start + Duration::from_secs(10);
+        // 24 rows have room for three panels, which are in the order given.
+        app.tick(now, 80, 24);
+        let screen = app.screen(now);
+        assert_eq!(screen.sort_order, SortOrder::AsGiven);
+        assert_eq!(addresses(&screen), ["127.0.0.1", "127.0.0.2", "127.0.0.3"]);
+        assert_eq!(screen.selected, 0);
+
+        // The user picks the first endpoint by going down and up again.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Up);
+
+        press(&mut app, KeyCode::Char('s'));
+        let screen = app.screen(now);
+        assert_eq!(screen.sort_order, SortOrder::WorstFirst);
+        assert_eq!(addresses(&screen), ["127.0.0.3", "127.0.0.1", "127.0.0.2"]);
+        // The first endpoint is still the selected one, now in second place.
+        assert_eq!(screen.selected, 1);
+        // The arrows follow the order on screen.
+        press(&mut app, KeyCode::Up);
+        let screen = app.screen(now);
+        assert_eq!(screen.endpoints[screen.selected].address, "127.0.0.3");
+
+        press(&mut app, KeyCode::Char('s'));
+        let screen = app.screen(now);
+        assert_eq!(screen.sort_order, SortOrder::AsGiven);
+        assert_eq!(screen.selected, 2);
+    }
+
+    #[test]
+    fn until_the_user_chooses_the_first_endpoint_shown_is_the_selected_one() {
+        let (mut app, start) = app_with(5);
+        for second in 0..10 {
+            for endpoint in 0..5 {
+                let latencies = if endpoint == 3 { SLOW_RPC } else { HEALTHY };
+                record_second(&mut app, start, endpoint, second, latencies);
+            }
+        }
+        // The compact list starts with the worst endpoint, and the graph
+        // below it is that endpoint's.
+        let now = start + Duration::from_secs(10);
+        app.tick(now, 80, 24);
+        let screen = app.screen(now);
+        assert_eq!(screen.selected, 0);
+        assert_eq!(screen.endpoints[0].address, "127.0.0.4");
+
+        // Another endpoint becomes the worst, and the selection goes with
+        // the top of the list.
+        for second in 10..80 {
+            for endpoint in 0..5 {
+                let latencies = if endpoint == 1 { SLOW_RPC } else { HEALTHY };
+                record_second(&mut app, start, endpoint, second, latencies);
+            }
+        }
+        let later = start + Duration::from_secs(80);
+        app.tick(later, 80, 24);
+        let screen = app.screen(later);
+        assert_eq!(screen.selected, 0);
+        assert_eq!(screen.endpoints[0].address, "127.0.0.2");
+
+        // Once the user has moved the selection, it stays with its
+        // endpoint wherever that is in the list.
+        press(&mut app, KeyCode::Down);
+        let screen = app.screen(later);
+        let chosen = screen.endpoints[screen.selected].address.to_string();
+        assert_eq!(screen.selected, 1);
+        press(&mut app, KeyCode::Char('s'));
+        let screen = app.screen(later);
+        assert_eq!(screen.endpoints[screen.selected].address, chosen);
+    }
+
+    #[test]
+    fn the_compact_list_starts_worst_first_until_the_user_chooses() {
+        let (mut app, start) = app_with(5);
+        for second in 0..10 {
+            for endpoint in 0..5 {
+                let latencies = if endpoint == 3 { SLOW_RPC } else { HEALTHY };
+                record_second(&mut app, start, endpoint, second, latencies);
+            }
+        }
+        let now = start + Duration::from_secs(10);
+        // 24 rows have no room for five panels.
+        app.tick(now, 80, 24);
+        let screen = app.screen(now);
+        assert_eq!(screen.sort_order, SortOrder::WorstFirst);
+        assert_eq!(screen.endpoints[0].address, "127.0.0.4");
+        // Zooming into an endpoint and back does not reorder the list.
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen(now).sort_order, SortOrder::WorstFirst);
+        press(&mut app, KeyCode::Enter);
+
+        press(&mut app, KeyCode::Char('s'));
+        let screen = app.screen(now);
+        assert_eq!(screen.sort_order, SortOrder::AsGiven);
+        assert_eq!(screen.endpoints[0].address, "127.0.0.1");
+        // A terminal tall enough for panels keeps what the user chose.
+        press(&mut app, KeyCode::Char('s'));
+        app.tick(now, 80, 60);
+        assert_eq!(app.screen(now).sort_order, SortOrder::WorstFirst);
+    }
+
+    #[test]
+    fn the_order_changes_once_a_second_and_not_with_every_frame() {
+        let (mut app, start) = app_with(3);
+        press(&mut app, KeyCode::Char('s'));
+        record_second(&mut app, start, 0, 0, HEALTHY);
+        record_second(&mut app, start, 1, 0, HEALTHY);
+        record_second(&mut app, start, 2, 0, HEALTHY);
+        let first_frame = start + Duration::from_millis(1_000);
+        app.tick(first_frame, 80, 24);
+        assert_eq!(app.screen(first_frame).endpoints[0].address, "127.0.0.1");
+
+        // The second endpoint turns slow: two slow probes against the one
+        // healthy probe before them move its median. A frame later in the
+        // same second still shows the old order.
+        record_second(&mut app, start, 1, 1, SLOW_RPC);
+        record_second(&mut app, start, 1, 1, SLOW_RPC);
+        let next_frame = start + Duration::from_millis(1_100);
+        app.tick(next_frame, 80, 24);
+        assert_eq!(app.screen(next_frame).endpoints[0].address, "127.0.0.1");
+
+        let next_second = start + Duration::from_millis(2_000);
+        app.tick(next_second, 80, 24);
+        assert_eq!(app.screen(next_second).endpoints[0].address, "127.0.0.2");
+    }
+
+    #[test]
+    fn l_switches_between_the_linear_and_the_logarithmic_scale() {
+        let (mut app, start) = app();
+        assert_eq!(app.screen(start).scale_kind, ScaleKind::Linear);
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(app.screen(start).scale_kind, ScaleKind::Logarithmic);
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(app.screen(start).scale_kind, ScaleKind::Linear);
+    }
+
+    #[test]
+    fn the_help_opens_scrolls_and_closes() {
+        let (mut app, start) = app();
+        app.tick(start, 80, 12);
+        assert_eq!(app.screen(start).help_first_line, None);
+        press(&mut app, KeyCode::Char('?'));
+        assert_eq!(app.screen(start).help_first_line, Some(0));
+
+        // While the help is open the arrows scroll it and select nothing.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Up);
+        let screen = app.screen(start);
+        assert_eq!(screen.help_first_line, Some(1));
+        assert_eq!(screen.selected, 0);
+        // Other keys of the display do nothing here.
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(app.screen(start).scale_kind, ScaleKind::Linear);
+
+        // Ten of the text's lines fit in twelve rows. A page down goes to
+        // the end and not past it.
+        let last_first_line = help::line_count() - 10;
+        press(&mut app, KeyCode::PageDown);
+        press(&mut app, KeyCode::PageDown);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.screen(start).help_first_line, Some(last_first_line));
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(
+            app.screen(start).help_first_line,
+            Some(last_first_line - 10)
+        );
+
+        press(&mut app, KeyCode::Char('?'));
+        assert_eq!(app.screen(start).help_first_line, None);
+        press(&mut app, KeyCode::Char('?'));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.screen(start).help_first_line, None);
+        assert!(!app.should_quit());
+    }
+
+    #[test]
+    fn a_taller_terminal_pulls_the_scrolled_help_back_into_sight() {
+        let (mut app, start) = app();
+        app.tick(start, 80, 12);
+        press(&mut app, KeyCode::Char('?'));
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.screen(start).help_first_line, Some(10));
+        // In 60 rows the whole text fits, so nothing is scrolled away.
+        app.tick(start, 80, 60);
+        assert_eq!(app.screen(start).help_first_line, Some(0));
+    }
+
+    #[test]
+    fn q_quits_from_the_help_as_from_anywhere() {
+        let (mut app, start) = app();
+        app.tick(start, 80, 24);
+        press(&mut app, KeyCode::Char('?'));
+        press(&mut app, KeyCode::Char('q'));
+        assert!(app.should_quit());
+    }
+
+    #[test]
+    fn a_long_timeout_keeps_the_seconds_that_the_slow_rule_still_needs() {
+        // With a timeout of 30 seconds, the seconds judged at second 100
+        // are 65 to 69, which the graphs no longer show.
+        let targets: Vec<String> = (1..=3).map(|last| format!("127.0.0.{last}")).collect();
+        let endpoints = endpoint::resolve_targets(&targets).unwrap();
+        let start = Instant::now();
+        let mut app = App::new(
+            &endpoints,
+            start,
+            ProbeKind::Getattr,
+            Duration::from_secs(30),
+        );
+        for second in 0..100 {
+            record_second(&mut app, start, 0, second, HEALTHY);
+            record_second(&mut app, start, 1, second, HEALTHY);
+            record_second(&mut app, start, 2, second, SLOW_RPC);
+            let now = start + Duration::from_secs(second + 1);
+            app.tick(now, 80, 24);
+        }
+        let now = start + Duration::from_secs(100);
+        assert_eq!(app.screen(now).endpoints[2].slow_layers, [Band::Rpc]);
     }
 }

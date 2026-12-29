@@ -22,6 +22,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 
 use crate::history::{Band, Column};
+use crate::ui::axis::Scale;
 use crate::ui::theme::Theme;
 
 /// The characters that fill a cell from the bottom, by the number of eighths
@@ -97,6 +98,11 @@ pub enum CellFill {
 ///   column never grows, so the column keeps its height, which is the
 ///   latency the graph is there to show.
 ///
+/// The background can be the layer that is left out: two bands fill most
+/// of the cell in which the column ends. The upper band then fills the
+/// cell to its top, and the column is drawn too high by what was empty,
+/// which is less than a third of a cell.
+///
 /// The edge between the two drawn layers is then rounded to the nearest
 /// eighth of the cell. If that puts it at the bottom or the top of the
 /// cell, the cell shows one layer only.
@@ -162,27 +168,30 @@ fn split_at_positions(
 /// Returns how much of the cell in row `row`, counted from the bottom, each
 /// layer of `column` covers. The layers are in stacking order, bottom first.
 ///
-/// The graph is `rows` cells high and its top stands for `scale_top`.
-pub fn cell_coverage(column: &Column, row: u16, rows: u16, scale_top: Duration) -> Vec<Coverage> {
-    let cell_height = scale_top.as_secs_f64() / f64::from(rows);
-    let cell_bottom = cell_height * f64::from(row);
-    let cell_top = cell_bottom + cell_height;
+/// The graph is `rows` cells high, and `scale` says where in that height a
+/// latency lies.
+pub fn cell_coverage(column: &Column, row: u16, rows: u16, scale: Scale) -> Vec<Coverage> {
+    // Everything here is counted in rows, so a cell is one unit high.
+    let cell_bottom = f64::from(row);
+    let cell_top = cell_bottom + 1.0;
 
     let mut layers = Vec::new();
     let mut covered = 0.0;
-    let mut segment_bottom = 0.0;
+    let mut segment_bottom: f64 = 0.0;
+    let mut latency_below = Duration::ZERO;
     for segment in &column.segments {
-        let segment_top = segment_bottom + segment.thickness.as_secs_f64();
+        let latency_at_top = latency_below + segment.thickness;
+        let segment_top = scale.position(latency_at_top) * f64::from(rows);
         let overlap = segment_top.min(cell_top) - segment_bottom.max(cell_bottom);
         if overlap > 0.0 {
-            let share = overlap / cell_height;
-            covered += share;
+            covered += overlap;
             layers.push(Coverage {
                 layer: Layer::Band(segment.band),
-                share,
+                share: overlap,
             });
         }
         segment_bottom = segment_top;
+        latency_below = latency_at_top;
     }
     layers.push(Coverage {
         layer: Layer::Background,
@@ -192,22 +201,17 @@ pub fn cell_coverage(column: &Column, row: u16, rows: u16, scale_top: Duration) 
 }
 
 /// Draws the columns into `area`, the oldest at the left edge, one cell wide
-/// each. The top of the area stands for a latency of `scale_top`.
+/// each. `scale` says which latencies the bottom and the top of the area
+/// stand for.
 ///
 /// Columns that do not fit in the width of the area are not drawn, so the
 /// caller passes as many as it has room for.
-pub fn render(
-    area: Rect,
-    buffer: &mut Buffer,
-    columns: &[Column],
-    scale_top: Duration,
-    theme: &Theme,
-) {
-    if area.height == 0 || scale_top.is_zero() {
+pub fn render(area: Rect, buffer: &mut Buffer, columns: &[Column], scale: Scale, theme: &Theme) {
+    if area.height == 0 {
         return;
     }
     for (x, column) in (area.x..area.right()).zip(columns) {
-        render_column(area, x, buffer, column, scale_top, theme);
+        render_column(area, x, buffer, column, scale, theme);
     }
 }
 
@@ -216,18 +220,18 @@ fn render_column(
     x: u16,
     buffer: &mut Buffer,
     column: &Column,
-    scale_top: Duration,
+    scale: Scale,
     theme: &Theme,
 ) {
     for row in 0..area.height {
-        let coverage = cell_coverage(column, row, area.height, scale_top);
+        let coverage = cell_coverage(column, row, area.height, scale);
         let fill = choose_fill(&coverage);
         let y = area.bottom() - 1 - row;
         paint_fill(buffer, x, y, fill, theme);
     }
 
     let lowest_cell_is_empty =
-        lowest_row_fill(column, area.height, scale_top) == CellFill::Whole(Layer::Background);
+        lowest_row_fill(column, area.height, scale) == CellFill::Whole(Layer::Background);
     if let (Some(lowest_segment), true) = (column.segments.first(), lowest_cell_is_empty) {
         // The column has a latency, but one too small for the scale to
         // show. An empty column would say that there is no data, so the
@@ -236,14 +240,14 @@ fn render_column(
     }
 
     if column.is_unanswered {
-        let row = unanswered_mark_row(column, area.height, scale_top);
+        let row = unanswered_mark_row(column, area.height, scale);
         let y = area.bottom() - 1 - row;
         set_cell(buffer, x, y, UNANSWERED_MARK, theme.lost_style());
     }
 }
 
-fn lowest_row_fill(column: &Column, rows: u16, scale_top: Duration) -> CellFill {
-    choose_fill(&cell_coverage(column, 0, rows, scale_top))
+fn lowest_row_fill(column: &Column, rows: u16, scale: Scale) -> CellFill {
+    choose_fill(&cell_coverage(column, 0, rows, scale))
 }
 
 /// Returns the row, counted from the bottom, for the mark of an unanswered
@@ -253,11 +257,11 @@ fn lowest_row_fill(column: &Column, rows: u16, scale_top: Duration) -> CellFill 
 /// In a graph too low to have a row free, the mark replaces the top of the
 /// column. That the deepest probe went unanswered matters more than the
 /// exact height of what the shallower probes measured.
-fn unanswered_mark_row(column: &Column, rows: u16, scale_top: Duration) -> u16 {
+fn unanswered_mark_row(column: &Column, rows: u16, scale: Scale) -> u16 {
     if column.segments.is_empty() {
         return 0;
     }
-    let height_in_rows = column.height().as_secs_f64() / scale_top.as_secs_f64() * f64::from(rows);
+    let height_in_rows = scale.position(column.height()) * f64::from(rows);
     // Even the smallest latency occupies the lowest row, by the smallest
     // mark. The value is at most `rows`, so the conversion cannot truncate.
     let occupied_rows = height_in_rows.ceil().max(1.0) as u16;
@@ -367,8 +371,15 @@ mod tests {
         column
     }
 
+    /// Returns the linear scale that tops out at `top_micros`.
+    fn linear(top_micros: u64) -> Scale {
+        Scale::Linear {
+            top: Duration::from_micros(top_micros),
+        }
+    }
+
     /// Draws the columns into a buffer of their number by `rows` cells with
-    /// a scale that tops out at `scale_top_micros`.
+    /// a linear scale that tops out at `scale_top_micros`.
     fn draw(columns: &[Column], rows: u16, scale_top_micros: u64, mode: ColorMode) -> Buffer {
         let area = Rect::new(0, 0, columns.len() as u16, rows);
         let mut buffer = Buffer::empty(area);
@@ -376,7 +387,7 @@ mod tests {
             area,
             &mut buffer,
             columns,
-            Duration::from_micros(scale_top_micros),
+            linear(scale_top_micros),
             &Theme::new(mode),
         );
         buffer
@@ -574,9 +585,8 @@ mod tests {
             (Band::Rpc, 500),
             (Band::Metadata, 500),
         ]);
-        let scale_top = Duration::from_micros(2000);
         let shares = |row: u16| -> Vec<(Layer, f64)> {
-            cell_coverage(&column, row, 4, scale_top)
+            cell_coverage(&column, row, 4, linear(2000))
                 .iter()
                 .map(|coverage| (coverage.layer, (coverage.share * 1000.0).round() / 1000.0))
                 .collect()
@@ -769,23 +779,69 @@ mod tests {
     }
 
     #[test]
+    fn on_a_logarithmic_scale_coverage_follows_the_ratios() {
+        // Four rows from 0.01 ms to 100 ms: each row is one power of ten.
+        // The column is network 0.1 ms, RPC up to 1 ms, metadata up to
+        // 3.162 ms, which is half a power of ten above 1 ms.
+        let column = column(&[
+            (Band::Network, 100),
+            (Band::Rpc, 900),
+            (Band::Metadata, 2_162),
+        ]);
+        let scale = Scale::Logarithmic {
+            bottom: Duration::from_micros(10),
+            top: Duration::from_millis(100),
+        };
+        let shares = |row: u16| -> Vec<(Layer, f64)> {
+            cell_coverage(&column, row, 4, scale)
+                .iter()
+                .map(|coverage| (coverage.layer, (coverage.share * 100.0).round() / 100.0))
+                .collect()
+        };
+        // The network band reaches from the bottom of the scale to 0.1 ms:
+        // the whole lowest row, although it is a thirtieth of the column.
+        assert_eq!(shares(0), [(NETWORK, 1.0), (Layer::Background, 0.0)]);
+        assert_eq!(shares(1), [(RPC, 1.0), (Layer::Background, 0.0)]);
+        assert_eq!(shares(2), [(METADATA, 0.5), (Layer::Background, 0.5)]);
+        assert_eq!(shares(3), [(Layer::Background, 1.0)]);
+    }
+
+    #[test]
+    fn a_column_below_the_bottom_of_a_logarithmic_scale_is_still_visible() {
+        let columns = [column(&[(Band::Network, 5)])];
+        let scale = Scale::Logarithmic {
+            bottom: Duration::from_micros(10),
+            top: Duration::from_millis(1),
+        };
+        let area = Rect::new(0, 0, 1, 2);
+        let mut buffer = Buffer::empty(area);
+        render(
+            area,
+            &mut buffer,
+            &columns,
+            scale,
+            &Theme::new(ColorMode::TrueColor),
+        );
+        assert_eq!(symbols_from_the_bottom(&buffer, 0), ["▁", " "]);
+    }
+
+    #[test]
     fn drawing_into_an_area_of_no_size_does_nothing() {
         let columns = [column(&[(Band::Network, 500)])];
         let theme = Theme::new(ColorMode::TrueColor);
         let mut buffer = Buffer::empty(Rect::new(0, 0, 4, 4));
-        let scale_top = Duration::from_micros(1000);
         render(
             Rect::new(0, 0, 0, 4),
             &mut buffer,
             &columns,
-            scale_top,
+            linear(1000),
             &theme,
         );
         render(
             Rect::new(0, 0, 4, 0),
             &mut buffer,
             &columns,
-            scale_top,
+            linear(1000),
             &theme,
         );
         assert_eq!(buffer, Buffer::empty(Rect::new(0, 0, 4, 4)));
@@ -800,7 +856,7 @@ mod tests {
             area,
             &mut buffer,
             &columns,
-            Duration::from_micros(1000),
+            linear(1000),
             &Theme::new(ColorMode::TrueColor),
         );
         let symbols: Vec<&str> = buffer.content().iter().map(|cell| cell.symbol()).collect();

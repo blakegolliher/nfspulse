@@ -148,7 +148,8 @@ fn show_until_quit(
     while !app.should_quit() {
         let frame_start = Instant::now();
         receive_events(app, events, frame_start);
-        app.discard_old_seconds(frame_start);
+        let size = session.terminal.size()?;
+        app.tick(frame_start, size.width, size.height);
         let screen = app.screen(frame_start);
         session.terminal.draw(|frame| {
             screen::render(frame.area(), frame.buffer_mut(), &screen, theme);

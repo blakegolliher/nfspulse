@@ -12,6 +12,11 @@
 //!
 //! The 99th percentile is a number in the title and not a line in the graph.
 //! A single spike would set the scale and flatten everything else.
+//!
+//! An endpoint that needs attention says so three times over: in words next
+//! to its name (`▼ down`, `▲ rpc slow`; see
+//! [`endpoint_title`]), in the figures, and in the color of its frame. The
+//! words and figures are enough without color.
 
 use std::time::Duration;
 
@@ -20,10 +25,12 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Block;
 
-use crate::event::LinkState;
 use crate::history::{Band, Column, WindowSummary};
 use crate::output::NOT_AVAILABLE;
 use crate::ui::axis;
+use crate::ui::axis::Scale;
+use crate::ui::endpoint_title;
+use crate::ui::endpoint_title::EndpointTitle;
 use crate::ui::layer_graph;
 use crate::ui::theme::Theme;
 
@@ -47,13 +54,8 @@ const AXIS_TICK: &str = "┤";
 /// Everything a panel shows.
 #[derive(Debug, Clone)]
 pub struct Panel<'run> {
-    /// The endpoint's full label: its name with its address.
-    pub label: &'run str,
-    /// The endpoint's address alone, for a panel too narrow for the label.
-    pub address: &'run str,
-    /// State of the endpoint's RPC connection, or `None` if its prober has
-    /// not reported yet.
-    pub link: Option<LinkState>,
+    /// The endpoint's name and state, for the top row of the frame.
+    pub title: EndpointTitle<'run>,
     /// A sentence about the endpoint to show in place of the layer figures,
     /// such as the reason it is down.
     pub note: Option<&'run str>,
@@ -71,21 +73,15 @@ pub fn graph_width(panel_width: u16) -> u16 {
     panel_width.saturating_sub(FRAME_WIDTH + AXIS_WIDTH + RIGHT_MARGIN)
 }
 
-/// Draws the panel into `area`. The top of its graph stands for a latency of
-/// `scale_top`.
-pub fn render(
-    area: Rect,
-    buffer: &mut Buffer,
-    panel: &Panel<'_>,
-    scale_top: Duration,
-    theme: &Theme,
-) {
+/// Draws the panel into `area`. `scale` says which latencies the bottom and
+/// the top of its graph stand for.
+pub fn render(area: Rect, buffer: &mut Buffer, panel: &Panel<'_>, scale: Scale, theme: &Theme) {
     use ratatui::widgets::Widget;
 
     if area.width < FRAME_WIDTH || area.height < FRAME_WIDTH {
         return;
     }
-    let frame = Block::bordered().border_style(theme.muted_style());
+    let frame = Block::bordered().border_style(panel.title.frame_style(theme));
     let inside = frame.inner(area);
     frame.render(area, buffer);
 
@@ -106,14 +102,14 @@ pub fn render(
         &loss_line(&panel.summary, theme),
     );
 
-    render_axis(inside, buffer, scale_top, theme);
+    render_axis(inside, buffer, scale, theme);
     let graph_area = Rect {
         x: inside.x.saturating_add(AXIS_WIDTH),
         y: inside.y,
         width: graph_width(area.width),
         height: inside.height,
     };
-    layer_graph::render(graph_area, buffer, panel.columns, scale_top, theme);
+    layer_graph::render(graph_area, buffer, panel.columns, scale, theme);
 }
 
 /// Writes one text at the left and one at the right of a row of the frame.
@@ -142,25 +138,12 @@ fn width_of(line: &Line<'_>) -> u16 {
     u16::try_from(line.width()).unwrap_or(u16::MAX)
 }
 
-/// Builds the left text of the top row: the endpoint, and a mark if it is
-/// down.
-///
-/// If the full label does not fit in `room`, the address alone is shown.
-/// Several endpoints often share one name, and the address is what tells
-/// them apart.
+/// Builds the left text of the top row: the endpoint and its state, with a
+/// space on either side to set it off from the frame's line.
 fn title_line<'run>(panel: &Panel<'run>, room: u16, theme: &Theme) -> Line<'run> {
-    let full = title_with_label(panel, panel.label, theme);
-    if width_of(&full) <= room {
-        return full;
-    }
-    title_with_label(panel, panel.address, theme)
-}
-
-fn title_with_label<'run>(panel: &Panel<'run>, label: &'run str, theme: &Theme) -> Line<'run> {
-    let mut spans = vec![Span::raw(" "), Span::raw(label), Span::raw(" ")];
-    if panel.link == Some(LinkState::Down) {
-        spans.push(Span::styled("▼ down ", theme.lost_style()));
-    }
+    let mut spans = vec![Span::raw(" ")];
+    spans.extend(panel.title.line(room.saturating_sub(2), theme).spans);
+    spans.push(Span::raw(" "));
     Line::from(spans)
 }
 
@@ -178,7 +161,7 @@ fn percentiles_line(summary: &WindowSummary) -> Line<'static> {
 /// thickness of each layer otherwise.
 fn foot_line<'run>(panel: &Panel<'run>, theme: &Theme) -> Line<'run> {
     if let Some(note) = panel.note {
-        let style = if panel.link == Some(LinkState::Down) {
+        let style = if panel.title.is_down() {
             theme.lost_style()
         } else {
             theme.warning_style()
@@ -193,14 +176,23 @@ fn foot_line<'run>(panel: &Panel<'run>, theme: &Theme) -> Line<'run> {
     let layers = panel.summary.layers;
     let mut spans = vec![
         Span::raw(" "),
-        Span::styled("net", theme.band_style(Band::Network)),
+        Span::styled(
+            endpoint_title::short_name(Band::Network),
+            theme.band_style(Band::Network),
+        ),
         Span::raw(format!(" {}  ", format_latency(layers.network))),
-        Span::styled("rpc", theme.band_style(Band::Rpc)),
+        Span::styled(
+            endpoint_title::short_name(Band::Rpc),
+            theme.band_style(Band::Rpc),
+        ),
         Span::raw(format!(" {} ", format_latency(layers.rpc))),
     ];
     if panel.has_metadata_layer {
         spans.push(Span::raw(" "));
-        spans.push(Span::styled("meta", theme.band_style(Band::Metadata)));
+        spans.push(Span::styled(
+            endpoint_title::short_name(Band::Metadata),
+            theme.band_style(Band::Metadata),
+        ));
         spans.push(Span::raw(format!(" {} ", format_latency(layers.metadata))));
     }
     Line::from(spans)
@@ -241,15 +233,15 @@ pub fn format_latency(latency: Option<Duration>) -> String {
 }
 
 /// Draws the axis: for each row, the latency at the bottom of the row.
-fn render_axis(inside: Rect, buffer: &mut Buffer, scale_top: Duration, theme: &Theme) {
+fn render_axis(inside: Rect, buffer: &mut Buffer, scale: Scale, theme: &Theme) {
     if inside.width < AXIS_WIDTH {
         return;
     }
     let rows = inside.height;
     for row in 0..rows {
         let y = inside.bottom() - 1 - row;
-        let value = scale_top.mul_f64(f64::from(row) / f64::from(rows));
-        let label = axis::label(value, scale_top);
+        let value = scale.latency_at(f64::from(row) / f64::from(rows));
+        let label = scale.label(value);
         buffer.set_string(inside.x + 1, y, label, theme.muted_style());
         buffer.set_string(inside.x + AXIS_WIDTH - 1, y, AXIS_TICK, theme.muted_style());
     }
@@ -258,8 +250,10 @@ fn render_axis(inside: Rect, buffer: &mut Buffer, scale_top: Duration, theme: &T
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::LinkState;
     use crate::history::Segment;
     use crate::statistics::Layers;
+    use crate::ui::endpoint_title::Selection;
     use crate::ui::theme::ColorMode;
 
     fn micros(value: u64) -> Duration {
@@ -304,9 +298,13 @@ mod tests {
 
     fn panel<'run>(columns: &'run [Column], summary: WindowSummary) -> Panel<'run> {
         Panel {
-            label: "vip (10.0.0.1)",
-            address: "10.0.0.1",
-            link: Some(LinkState::Up),
+            title: EndpointTitle {
+                label: "vip (10.0.0.1)",
+                address: "10.0.0.1",
+                link: Some(LinkState::Up),
+                slow_layers: &[],
+                selection: Selection::NotSelected,
+            },
             note: None,
             columns,
             summary,
@@ -314,19 +312,24 @@ mod tests {
         }
     }
 
-    /// Draws the panel alone into a buffer of the given size and returns the
-    /// rows of text.
-    fn draw(panel: &Panel<'_>, width: u16, height: u16, scale_top: Duration) -> Vec<String> {
+    /// Draws the panel alone, with a linear scale up to `scale_top`, into a
+    /// buffer of the given size.
+    fn draw_buffer(panel: &Panel<'_>, width: u16, height: u16, scale_top: Duration) -> Buffer {
         let area = Rect::new(0, 0, width, height);
         let mut buffer = Buffer::empty(area);
         render(
             area,
             &mut buffer,
             panel,
-            scale_top,
+            Scale::Linear { top: scale_top },
             &Theme::new(ColorMode::TrueColor),
         );
-        rows_of(&buffer)
+        buffer
+    }
+
+    /// Draws the panel as [`draw_buffer`] does and returns the rows of text.
+    fn draw(panel: &Panel<'_>, width: u16, height: u16, scale_top: Duration) -> Vec<String> {
+        rows_of(&draw_buffer(panel, width, height, scale_top))
     }
 
     fn rows_of(buffer: &Buffer) -> Vec<String> {
@@ -410,12 +413,15 @@ mod tests {
         summary.probes = 40;
         summary.lost = 30;
         let mut down = panel(&[], summary);
-        down.link = Some(LinkState::Down);
+        down.title.link = Some(LinkState::Down);
         down.note = Some("cannot connect: timed out");
         let area = Rect::new(0, 0, 70, 6);
         let mut buffer = Buffer::empty(area);
         let theme = Theme::new(ColorMode::TrueColor);
-        render(area, &mut buffer, &down, Duration::from_millis(1), &theme);
+        let scale = Scale::Linear {
+            top: Duration::from_millis(1),
+        };
+        render(area, &mut buffer, &down, scale, &theme);
         let rows = rows_of(&buffer);
 
         assert!(
@@ -488,6 +494,72 @@ mod tests {
                 draw(&healthy, width, height, Duration::from_millis(1));
             }
         }
+    }
+
+    #[test]
+    fn a_slow_layer_is_named_in_the_title_and_colors_the_frame() {
+        let columns = vec![healthy_column(); 3];
+        let mut slow = panel(&columns, healthy_summary());
+        slow.title.slow_layers = &[Band::Rpc];
+        let buffer = draw_buffer(&slow, 64, 6, Duration::from_millis(2));
+        let rows = rows_of(&buffer);
+        assert_eq!(
+            rows[0],
+            "┌ vip (10.0.0.1) ▲ rpc slow ──────────── p50 0.31  p99 0.42 ms ┐"
+        );
+
+        let theme = Theme::new(ColorMode::TrueColor);
+        let warning = theme.warning_style().fg;
+        // The corner of the frame, a piece of its line, and the label.
+        assert_eq!(Some(buffer[(0, 0)].fg), warning);
+        assert_eq!(Some(buffer[(63, 3)].fg), warning);
+        assert_eq!(buffer[(17, 0)].symbol(), "▲");
+        assert_eq!(Some(buffer[(17, 0)].fg), warning);
+
+        // A healthy panel keeps its frame in the background.
+        let healthy = panel(&columns, healthy_summary());
+        let buffer = draw_buffer(&healthy, 64, 6, Duration::from_millis(2));
+        assert_eq!(Some(buffer[(0, 0)].fg), theme.muted_style().fg);
+    }
+
+    #[test]
+    fn the_selected_panel_has_a_mark_before_its_name() {
+        let mut selected = panel(&[], healthy_summary());
+        selected.title.selection = Selection::Selected;
+        let rows = draw(&selected, 64, 6, Duration::from_millis(2));
+        assert_eq!(
+            rows[0],
+            "┌ ▶ vip (10.0.0.1) ───────────────────── p50 0.31  p99 0.42 ms ┐"
+        );
+    }
+
+    #[test]
+    fn a_logarithmic_axis_labels_each_row_with_its_own_latency() {
+        let columns = vec![healthy_column(); 3];
+        let healthy = panel(&columns, healthy_summary());
+        let area = Rect::new(0, 0, 64, 6);
+        let mut buffer = Buffer::empty(area);
+        let scale = Scale::Logarithmic {
+            bottom: micros(10),
+            top: Duration::from_millis(1),
+        };
+        render(
+            area,
+            &mut buffer,
+            &healthy,
+            scale,
+            &Theme::new(ColorMode::TrueColor),
+        );
+        let rows = rows_of(&buffer);
+        // Four rows over two powers of ten: each row is half a power of
+        // ten, a factor of 3.16. Network ends at 0.09 ms, most of the way
+        // up the second row, with RPC above it. RPC ends at 0.14 ms, a
+        // little way up the third row, and metadata at 0.31 ms fills the
+        // rest of that row.
+        assert!(rows[1].starts_with("│ 0.316 ┤    "), "{}", rows[1]);
+        assert!(rows[2].starts_with("│ 0.100 ┤▂▂▂ "), "{}", rows[2]);
+        assert!(rows[3].starts_with("│ 0.032 ┤▇▇▇ "), "{}", rows[3]);
+        assert!(rows[4].starts_with("│ 0.010 ┤███ "), "{}", rows[4]);
     }
 
     #[test]

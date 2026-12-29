@@ -3,6 +3,14 @@
 //! All panels use one scale, so that a slow endpoint looks slow next to its
 //! peers. A scale per panel would stretch every endpoint to the same height
 //! and hide exactly the difference the display exists to show.
+//!
+//! The scale is linear unless the user asks for a logarithmic one. On a
+//! linear scale the bands of a column are as thick as their share of the
+//! latency. One endpoint that is a hundred times slower than the others
+//! turns the others into a line at the bottom, though, and a logarithmic
+//! scale keeps all of them readable. The price is that the thickness of a
+//! band no longer says how large it is: on that scale only the positions of
+//! the edges mean something, and the figures in the frame say the rest.
 
 use std::time::Duration;
 
@@ -17,20 +25,174 @@ const DEFAULT_TOP: Duration = Duration::from_millis(1);
 /// which have three decimals, would no longer differ.
 const SMALLEST_TOP: Duration = Duration::from_micros(10);
 
-/// The leading digits a scale top may have.
+/// The leading digits the top of a linear scale may have.
 const ROUND_DIGITS: [u128; 3] = [1, 2, 5];
 
-/// Returns the top of the scale for graphs whose tallest column is
-/// `tallest`: the smallest of 1, 2 or 5 times a power of ten that is not
-/// below it. `None` means there is no column yet.
-pub fn scale_top(tallest: Option<Duration>) -> Duration {
-    let Some(tallest) = tallest else {
-        return DEFAULT_TOP;
-    };
-    let needed = tallest.max(SMALLEST_TOP).as_nanos();
+/// The only leading digit the ends of a logarithmic scale may have, so that
+/// the scale covers whole powers of ten.
+const POWER_OF_TEN_DIGITS: [u128; 1] = [1];
+
+/// The bottom of a logarithmic scale while there is no latency to take it
+/// from: two powers of ten below [`DEFAULT_TOP`].
+const DEFAULT_LOG_BOTTOM: Duration = Duration::from_micros(10);
+
+/// The lowest bottom a logarithmic scale may have. It is the smallest
+/// latency a label of three decimals can show.
+const LOWEST_LOG_BOTTOM: Duration = Duration::from_micros(1);
+
+/// The most powers of ten a logarithmic scale covers. With more, a graph of
+/// a few rows would give each power of ten less than a row.
+const MOST_POWERS_OF_TEN: u32 = 4;
+
+/// The two kinds of scale the user can choose between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleKind {
+    /// Equal differences of latency take equal room.
+    Linear,
+    /// Equal ratios of latency take equal room.
+    Logarithmic,
+}
+
+/// How the latencies of the columns are placed between the bottom and the
+/// top of a graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scale {
+    /// From zero at the bottom to `top`, in equal steps.
+    Linear {
+        /// The latency at the top of the graph.
+        top: Duration,
+    },
+    /// From `bottom` to `top`, each row a constant factor above the one
+    /// below it. Zero is not on this scale, and what is below `bottom` is
+    /// drawn at the bottom.
+    Logarithmic {
+        /// The latency at the bottom of the graph.
+        bottom: Duration,
+        /// The latency at the top of the graph.
+        top: Duration,
+    },
+}
+
+impl Scale {
+    /// Returns the scale of the given kind for graphs whose columns reach
+    /// up to `tallest`, and whose lowest bands end at `lowest_edge` or
+    /// above. `None` means there is no column yet.
+    pub fn for_columns(
+        kind: ScaleKind,
+        lowest_edge: Option<Duration>,
+        tallest: Option<Duration>,
+    ) -> Self {
+        match kind {
+            ScaleKind::Linear => Self::linear(tallest),
+            ScaleKind::Logarithmic => Self::logarithmic(lowest_edge, tallest),
+        }
+    }
+
+    /// Returns the linear scale for graphs whose tallest column is
+    /// `tallest`. Its top is the smallest of 1, 2 or 5 times a power of ten
+    /// that is not below the column.
+    pub fn linear(tallest: Option<Duration>) -> Self {
+        let top = match tallest {
+            Some(tallest) => round_up(tallest.max(SMALLEST_TOP), &ROUND_DIGITS),
+            None => DEFAULT_TOP,
+        };
+        Self::Linear { top }
+    }
+
+    /// Returns the logarithmic scale for graphs whose tallest column is
+    /// `tallest` and whose lowest band ends at `lowest_edge`.
+    ///
+    /// The top is the smallest power of ten that is not below the tallest
+    /// column. The bottom is the largest power of ten that is not above the
+    /// lowest edge, so that every band has room. The scale covers at least
+    /// one power of ten and at most four.
+    pub fn logarithmic(lowest_edge: Option<Duration>, tallest: Option<Duration>) -> Self {
+        let (Some(lowest_edge), Some(tallest)) = (lowest_edge, tallest) else {
+            return Self::Logarithmic {
+                bottom: DEFAULT_LOG_BOTTOM,
+                top: DEFAULT_TOP,
+            };
+        };
+        let top = round_up(tallest.max(SMALLEST_TOP), &POWER_OF_TEN_DIGITS);
+        let highest_bottom = top / 10;
+        let lowest_bottom = (top / 10_u32.pow(MOST_POWERS_OF_TEN)).max(LOWEST_LOG_BOTTOM);
+
+        let mut bottom = highest_bottom;
+        while bottom > lowest_edge && bottom > lowest_bottom {
+            bottom /= 10;
+        }
+        Self::Logarithmic { bottom, top }
+    }
+
+    /// Returns where `latency` lies between the bottom of the graph, 0, and
+    /// its top, 1. A latency beyond either end lies at that end.
+    pub fn position(self, latency: Duration) -> f64 {
+        let position = match self {
+            Self::Linear { top } => {
+                if top.is_zero() {
+                    return 0.0;
+                }
+                latency.as_secs_f64() / top.as_secs_f64()
+            }
+            Self::Logarithmic { bottom, top } => {
+                if latency <= bottom || top <= bottom || bottom.is_zero() {
+                    return 0.0;
+                }
+                let decades = (top.as_secs_f64() / bottom.as_secs_f64()).log10();
+                (latency.as_secs_f64() / bottom.as_secs_f64()).log10() / decades
+            }
+        };
+        position.clamp(0.0, 1.0)
+    }
+
+    /// Returns the latency that lies at `position` between the bottom of
+    /// the graph, 0, and its top, 1.
+    pub fn latency_at(self, position: f64) -> Duration {
+        match self {
+            Self::Linear { top } => top.mul_f64(position),
+            Self::Logarithmic { bottom, top } => {
+                if bottom.is_zero() {
+                    return Duration::ZERO;
+                }
+                let ratio = top.as_secs_f64() / bottom.as_secs_f64();
+                bottom.mul_f64(ratio.powf(position))
+            }
+        }
+    }
+
+    /// Formats the latency at one mark of the axis, in milliseconds, right
+    /// aligned in [`LABEL_WIDTH`] characters.
+    ///
+    /// On a linear scale the number of decimals depends on the top of the
+    /// scale and not on the value, so that all labels of an axis line up.
+    /// The labels of a logarithmic scale differ by factors, so each gets
+    /// the decimals its own size needs.
+    pub fn label(self, value: Duration) -> String {
+        let sets_the_decimals = match self {
+            Self::Linear { top } => top,
+            Self::Logarithmic { .. } => value,
+        };
+        let decimals = if sets_the_decimals >= Duration::from_millis(100) {
+            0
+        } else if sets_the_decimals >= Duration::from_millis(10) {
+            1
+        } else if sets_the_decimals >= Duration::from_millis(1) {
+            2
+        } else {
+            3
+        };
+        let milliseconds = value.as_secs_f64() * 1000.0;
+        format!("{milliseconds:>LABEL_WIDTH$.decimals$}")
+    }
+}
+
+/// Returns the smallest duration that is not below `needed` and is one of
+/// `digits` times a power of ten, counted in nanoseconds.
+fn round_up(needed: Duration, digits: &[u128]) -> Duration {
+    let needed = needed.as_nanos();
     let mut power_of_ten: u128 = 1;
     loop {
-        for digit in ROUND_DIGITS {
+        for digit in digits {
             let candidate = digit * power_of_ten;
             if candidate >= needed {
                 // A latency cannot exceed the timeout, which is at most a
@@ -43,78 +205,211 @@ pub fn scale_top(tallest: Option<Duration>) -> Duration {
     }
 }
 
-/// Formats the latency at one mark of the axis, in milliseconds, right
-/// aligned in [`LABEL_WIDTH`] characters.
-///
-/// The number of decimals depends on the top of the scale and not on the
-/// value, so that all labels of an axis line up.
-pub fn label(value: Duration, scale_top: Duration) -> String {
-    let decimals = if scale_top >= Duration::from_millis(100) {
-        0
-    } else if scale_top >= Duration::from_millis(10) {
-        1
-    } else if scale_top >= Duration::from_millis(1) {
-        2
-    } else {
-        3
-    };
-    let milliseconds = value.as_secs_f64() * 1000.0;
-    format!("{milliseconds:>LABEL_WIDTH$.decimals$}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn top_for_micros(tallest: u64) -> Duration {
-        scale_top(Some(Duration::from_micros(tallest)))
+    fn micros(value: u64) -> Duration {
+        Duration::from_micros(value)
+    }
+
+    fn linear_top_for_micros(tallest: u64) -> Duration {
+        match Scale::linear(Some(micros(tallest))) {
+            Scale::Linear { top } => top,
+            Scale::Logarithmic { .. } => panic!("asked for a linear scale"),
+        }
+    }
+
+    fn logarithmic(lowest_edge: u64, tallest: u64) -> (Duration, Duration) {
+        match Scale::logarithmic(Some(micros(lowest_edge)), Some(micros(tallest))) {
+            Scale::Logarithmic { bottom, top } => (bottom, top),
+            Scale::Linear { .. } => panic!("asked for a logarithmic scale"),
+        }
+    }
+
+    fn assert_close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 1e-9,
+            "{actual} is not {expected}"
+        );
     }
 
     #[test]
     fn the_top_is_one_two_or_five_times_a_power_of_ten() {
-        assert_eq!(top_for_micros(310), Duration::from_micros(500));
-        assert_eq!(top_for_micros(501), Duration::from_millis(1));
-        assert_eq!(top_for_micros(1_100), Duration::from_millis(2));
-        assert_eq!(top_for_micros(2_001), Duration::from_millis(5));
-        assert_eq!(top_for_micros(5_001), Duration::from_millis(10));
-        assert_eq!(top_for_micros(73_000), Duration::from_millis(100));
-        assert_eq!(top_for_micros(1_500_000), Duration::from_secs(2));
+        assert_eq!(linear_top_for_micros(310), micros(500));
+        assert_eq!(linear_top_for_micros(501), Duration::from_millis(1));
+        assert_eq!(linear_top_for_micros(1_100), Duration::from_millis(2));
+        assert_eq!(linear_top_for_micros(2_001), Duration::from_millis(5));
+        assert_eq!(linear_top_for_micros(5_001), Duration::from_millis(10));
+        assert_eq!(linear_top_for_micros(73_000), Duration::from_millis(100));
+        assert_eq!(linear_top_for_micros(1_500_000), Duration::from_secs(2));
     }
 
     #[test]
     fn a_column_that_is_exactly_a_round_value_reaches_the_top() {
-        assert_eq!(top_for_micros(2_000), Duration::from_millis(2));
-        assert_eq!(top_for_micros(500), Duration::from_micros(500));
+        assert_eq!(linear_top_for_micros(2_000), Duration::from_millis(2));
+        assert_eq!(linear_top_for_micros(500), micros(500));
     }
 
     #[test]
     fn without_data_the_scale_has_a_default() {
-        assert_eq!(scale_top(None), Duration::from_millis(1));
+        assert_eq!(
+            Scale::linear(None),
+            Scale::Linear {
+                top: Duration::from_millis(1)
+            }
+        );
+        let default_logarithmic = Scale::Logarithmic {
+            bottom: micros(10),
+            top: Duration::from_millis(1),
+        };
+        assert_eq!(Scale::logarithmic(None, None), default_logarithmic);
+        assert_eq!(
+            Scale::logarithmic(None, Some(micros(300))),
+            default_logarithmic
+        );
     }
 
     #[test]
     fn the_scale_has_a_smallest_top() {
-        assert_eq!(top_for_micros(3), Duration::from_micros(10));
-        assert_eq!(scale_top(Some(Duration::ZERO)), Duration::from_micros(10));
+        assert_eq!(linear_top_for_micros(3), micros(10));
+        assert_eq!(
+            Scale::linear(Some(Duration::ZERO)),
+            Scale::Linear { top: micros(10) }
+        );
     }
 
     #[test]
-    fn labels_have_as_many_decimals_as_the_scale_needs() {
-        let half = Duration::from_micros(500);
-        assert_eq!(label(half, Duration::from_micros(500)), "0.500");
-        assert_eq!(label(half, Duration::from_millis(2)), " 0.50");
+    fn the_kind_chooses_between_the_two_scales() {
+        let lowest_edge = Some(micros(90));
+        let tallest = Some(micros(310));
         assert_eq!(
-            label(Duration::from_millis(15), Duration::from_millis(20)),
+            Scale::for_columns(ScaleKind::Linear, lowest_edge, tallest),
+            Scale::linear(tallest)
+        );
+        assert_eq!(
+            Scale::for_columns(ScaleKind::Logarithmic, lowest_edge, tallest),
+            Scale::logarithmic(lowest_edge, tallest)
+        );
+    }
+
+    #[test]
+    fn a_linear_position_is_the_share_of_the_top() {
+        let scale = Scale::Linear {
+            top: Duration::from_millis(2),
+        };
+        assert_close(scale.position(Duration::ZERO), 0.0);
+        assert_close(scale.position(micros(500)), 0.25);
+        assert_close(scale.position(Duration::from_millis(2)), 1.0);
+        assert_close(scale.position(Duration::from_millis(9)), 1.0);
+        assert_eq!(scale.latency_at(0.25), micros(500));
+        assert_eq!(scale.latency_at(0.0), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_logarithmic_scale_covers_whole_powers_of_ten_around_the_columns() {
+        // The lowest band ends at 0.09 ms and the tallest column at
+        // 0.31 ms: from 0.01 ms to 1 ms.
+        assert_eq!(logarithmic(90, 310), (micros(10), Duration::from_millis(1)));
+        // A tallest column of 1.1 ms needs the next power of ten.
+        assert_eq!(
+            logarithmic(90, 1_100),
+            (micros(10), Duration::from_millis(10))
+        );
+        // Ends that are powers of ten themselves are kept.
+        assert_eq!(
+            logarithmic(100, 1_000),
+            (micros(100), Duration::from_millis(1))
+        );
+    }
+
+    #[test]
+    fn a_logarithmic_scale_covers_between_one_and_four_powers_of_ten() {
+        // The lowest band ends close below the tallest column. The scale
+        // still covers one power of ten.
+        assert_eq!(
+            logarithmic(800, 900),
+            (micros(100), Duration::from_millis(1))
+        );
+        // The lowest band ends six powers of ten below the tallest column.
+        // The scale stops four below the top.
+        assert_eq!(
+            logarithmic(1, 1_000_000),
+            (micros(100), Duration::from_secs(1))
+        );
+        // A bottom below a thousandth of a millisecond could not be
+        // labelled.
+        assert_eq!(logarithmic(0, 500), (micros(1), Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn a_logarithmic_position_counts_powers_of_ten() {
+        let scale = Scale::Logarithmic {
+            bottom: micros(10),
+            top: Duration::from_millis(1),
+        };
+        assert_close(scale.position(micros(10)), 0.0);
+        assert_close(scale.position(micros(100)), 0.5);
+        assert_close(scale.position(Duration::from_millis(1)), 1.0);
+        // What is below the bottom, zero included, lies at the bottom.
+        assert_close(scale.position(micros(3)), 0.0);
+        assert_close(scale.position(Duration::ZERO), 0.0);
+        assert_close(scale.position(Duration::from_secs(1)), 1.0);
+
+        assert_eq!(scale.latency_at(0.0), micros(10));
+        assert_eq!(scale.latency_at(0.5), micros(100));
+        assert_eq!(scale.latency_at(1.0), Duration::from_millis(1));
+    }
+
+    #[test]
+    fn a_scale_without_a_range_puts_everything_at_the_bottom() {
+        // These scales cannot come from the functions above. Drawing with
+        // one must still not divide by zero.
+        let flat = Scale::Linear {
+            top: Duration::ZERO,
+        };
+        assert_close(flat.position(micros(5)), 0.0);
+        let upside_down = Scale::Logarithmic {
+            bottom: micros(100),
+            top: micros(10),
+        };
+        assert_close(upside_down.position(micros(50)), 0.0);
+    }
+
+    #[test]
+    fn linear_labels_have_as_many_decimals_as_the_scale_needs() {
+        let linear = |top: Duration| Scale::Linear { top };
+        let half = micros(500);
+        assert_eq!(linear(micros(500)).label(half), "0.500");
+        assert_eq!(linear(Duration::from_millis(2)).label(half), " 0.50");
+        assert_eq!(
+            linear(Duration::from_millis(20)).label(Duration::from_millis(15)),
             " 15.0"
         );
         assert_eq!(
-            label(Duration::from_millis(150), Duration::from_millis(200)),
+            linear(Duration::from_millis(200)).label(Duration::from_millis(150)),
             "  150"
         );
         assert_eq!(
-            label(Duration::from_secs(45), Duration::from_secs(60)),
+            linear(Duration::from_secs(60)).label(Duration::from_secs(45)),
             "45000"
         );
-        assert_eq!(label(Duration::ZERO, Duration::from_millis(2)), " 0.00");
+        assert_eq!(
+            linear(Duration::from_millis(2)).label(Duration::ZERO),
+            " 0.00"
+        );
+    }
+
+    #[test]
+    fn logarithmic_labels_have_the_decimals_their_own_size_needs() {
+        let scale = Scale::Logarithmic {
+            bottom: micros(10),
+            top: Duration::from_secs(1),
+        };
+        assert_eq!(scale.label(micros(10)), "0.010");
+        assert_eq!(scale.label(micros(316)), "0.316");
+        assert_eq!(scale.label(micros(3_162)), " 3.16");
+        assert_eq!(scale.label(micros(31_623)), " 31.6");
+        assert_eq!(scale.label(micros(316_228)), "  316");
     }
 }

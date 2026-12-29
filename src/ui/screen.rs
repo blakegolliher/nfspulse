@@ -1,5 +1,5 @@
-//! The layout of the whole display: a title, a legend, one panel per
-//! endpoint, and a line of key hints.
+//! The layout of the whole display: a title, a legend, the endpoints, and a
+//! line of key hints.
 //!
 //! ```text
 //!  nfspulse v3/tcp                          3 endpoints, last 60s
@@ -7,8 +7,13 @@
 //! ┌ 10.0.0.1 ───────────────────────────── p50 0.31  p99 0.42 ms ┐
 //! │ ...                                                          │
 //! └ net 0.09  rpc 0.05  meta 0.17                       loss 0.0% ┘
-//!  q quit
+//!  ↑↓ select   enter zoom   s sort   l log   ? help   q quit
 //! ```
+//!
+//! Between the legend and the hints there is one of three things, chosen
+//! by [`layout_for`]: a panel for every endpoint, the compact list with the
+//! panel of the selected endpoint, or that panel alone. The help screen
+//! takes the place of all of it.
 //!
 //! Everything here is computed from the size of the area and plain data, so
 //! the same code draws on the terminal and in the tests.
@@ -23,16 +28,21 @@ use ratatui::text::{Line, Span};
 
 use crate::event::LinkState;
 use crate::history::{Band, Column, History, WINDOW_SECONDS};
-use crate::ui::axis;
+use crate::ui::axis::{Scale, ScaleKind};
+use crate::ui::compact_list;
+use crate::ui::compact_list::Row;
+use crate::ui::endpoint_title::{EndpointTitle, Selection};
+use crate::ui::help;
 use crate::ui::layer_graph::UNANSWERED_MARK;
+use crate::ui::order::SortOrder;
 use crate::ui::panel;
 use crate::ui::panel::Panel;
 use crate::ui::theme::Theme;
 
-/// Rows above the panels: the title and the legend.
+/// Rows above the endpoints: the title and the legend.
 const HEADER_HEIGHT: u16 = 2;
 
-/// Rows below the panels: the key hints.
+/// Rows below the endpoints: the key hints.
 const FOOTER_HEIGHT: u16 = 1;
 
 /// Narrowest terminal the display is drawn on. Below this the figures in a
@@ -55,24 +65,8 @@ const TITLES: [&str; 2] = [" nfspulse v3/tcp", " nfspulse"];
 /// the title row.
 const TITLE_GAP: usize = 2;
 
-/// One entry of the legend: what a mark in the graphs means.
-struct LegendEntry {
-    mark: Span<'static>,
-    /// The meaning in full, as the legend shows it when there is room.
-    name: &'static str,
-    /// The meaning in fewer letters. For the bands these are the names the
-    /// foot of every panel uses.
-    short_name: &'static str,
-}
-
-impl LegendEntry {
-    /// Returns the columns the entry takes with the given name: a space,
-    /// the mark, a space and the name.
-    fn width(name: &str) -> usize {
-        // Every mark is one column wide.
-        3 + name.chars().count()
-    }
-}
+/// The text between two key hints.
+const HINT_SEPARATOR: &str = "   ";
 
 /// What the display shows about one endpoint.
 #[derive(Debug, Clone, Copy)]
@@ -88,46 +82,158 @@ pub struct EndpointView<'run> {
     pub note: Option<&'run str>,
     /// The endpoint's recent samples.
     pub history: &'run History,
+    /// The layers that stand out from those of the other endpoints; see
+    /// [`slowness`](crate::slowness).
+    pub slow_layers: &'run [Band],
+}
+
+/// Which endpoints the user wants to look at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    /// All of them, as far as the terminal has room.
+    AllEndpoints,
+    /// The selected one alone, as large as the terminal allows.
+    SelectedEndpoint,
 }
 
 /// Everything the display shows at one moment.
 #[derive(Debug, Clone)]
 pub struct Screen<'run> {
-    /// The endpoints, in the order of their panels.
+    /// The endpoints, in the order they are shown in.
     pub endpoints: Vec<EndpointView<'run>>,
+    /// The position in `endpoints` of the selected endpoint.
+    pub selected: usize,
     /// Number of the second that is in progress, counted from the start of
     /// the run. It is the newest column of every graph.
     pub newest_second: u64,
     /// Whether the run probes an export and so has a metadata layer.
     pub has_metadata_layer: bool,
+    /// Which endpoints the user wants to look at.
+    pub focus: Focus,
+    /// The first line of the help text to show, if the help is open.
+    pub help_first_line: Option<usize>,
+    /// The kind of scale the graphs use.
+    pub scale_kind: ScaleKind,
+    /// The order that `endpoints` is in, to say so in the title row.
+    pub sort_order: SortOrder,
+}
+
+/// How the room between the legend and the key hints is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// The terminal is too small to show anything but a message.
+    TooSmall,
+    /// Every endpoint has a panel.
+    Panels {
+        /// Rows of each panel.
+        panel_height: u16,
+    },
+    /// There are too many endpoints for a panel each. They are lines of a
+    /// list, and only the selected endpoint has a panel, below the list.
+    Compact {
+        /// Rows of the list, its heading included.
+        list_height: u16,
+    },
+    /// Only the selected endpoint is shown, in one panel.
+    Single,
+}
+
+/// Decides how a terminal of `width` by `height` cells shows
+/// `endpoint_count` endpoints.
+///
+/// Every endpoint gets a panel if all panels fit at a height of
+/// [`panel::MIN_HEIGHT`] rows or more. Otherwise the compact list takes
+/// their place. The list gets a row for every endpoint if it can, but
+/// always leaves the panel below it its smallest height.
+pub fn layout_for(width: u16, height: u16, endpoint_count: usize, focus: Focus) -> Layout {
+    if width < MIN_WIDTH || height < MIN_HEIGHT {
+        return Layout::TooSmall;
+    }
+    if focus == Focus::SelectedEndpoint || endpoint_count <= 1 {
+        return Layout::Single;
+    }
+    let body_height = height - HEADER_HEIGHT - FOOTER_HEIGHT;
+    // More endpoints than a `u16` can count do not fit on any terminal.
+    let count = u16::try_from(endpoint_count).unwrap_or(u16::MAX);
+    let panel_height = body_height / count;
+    if panel_height >= panel::MIN_HEIGHT {
+        return Layout::Panels { panel_height };
+    }
+    let room_for_list = body_height - panel::MIN_HEIGHT;
+    if room_for_list < compact_list::MIN_HEIGHT {
+        // Not even a list of one line fits above a panel.
+        return Layout::Single;
+    }
+    let heading_and_all_rows = count.saturating_add(1);
+    Layout::Compact {
+        list_height: heading_and_all_rows.min(room_for_list),
+    }
+}
+
+/// Returns the rows the help text has on a terminal `height` rows high:
+/// all but the title row and the key hints.
+pub fn help_height(height: u16) -> u16 {
+    height.saturating_sub(1 + FOOTER_HEIGHT)
+}
+
+/// Returns how many seconds the graphs show on a terminal of the given
+/// width: one for each column there is room for, up to the whole window.
+pub fn window_length(width: u16) -> u64 {
+    u64::from(panel::graph_width(width)).clamp(1, WINDOW_SECONDS)
+}
+
+/// Returns the seconds whose columns the graphs show on a terminal of the
+/// given width, ending with the second in progress. While the run is
+/// younger than the window, these are all the seconds there are.
+pub fn visible_seconds(newest_second: u64, width: u16) -> RangeInclusive<u64> {
+    let oldest_second = newest_second.saturating_sub(window_length(width) - 1);
+    oldest_second..=newest_second
 }
 
 /// Draws the display into `area`.
 pub fn render(area: Rect, buffer: &mut Buffer, screen: &Screen<'_>, theme: &Theme) {
-    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+    let layout = layout_for(
+        area.width,
+        area.height,
+        screen.endpoints.len(),
+        screen.focus,
+    );
+    if layout == Layout::TooSmall {
         render_too_small(area, buffer);
         return;
     }
-    let panels_area = Rect {
+    if let Some(first_line) = screen.help_first_line {
+        render_help(area, buffer, first_line, theme);
+        return;
+    }
+
+    render_title_row(
+        area,
+        buffer,
+        &status_text(screen, layout, area.width),
+        theme,
+    );
+    render_legend(area, buffer, screen.has_metadata_layer, theme);
+    let body = Rect {
         x: area.x,
         y: area.y + HEADER_HEIGHT,
         width: area.width,
         height: area.height - HEADER_HEIGHT - FOOTER_HEIGHT,
     };
-    let shown_endpoints = endpoints_that_fit(screen.endpoints.len(), panels_area.height);
     let seconds = visible_seconds(screen.newest_second, area.width);
-
-    render_title(area, buffer, screen.endpoints.len(), shown_endpoints, theme);
-    render_legend(area, buffer, screen.has_metadata_layer, theme);
-    render_panels(
-        panels_area,
-        buffer,
-        screen,
-        shown_endpoints,
-        &seconds,
-        theme,
-    );
-    buffer.set_string(area.x, area.bottom() - 1, " q quit", theme.muted_style());
+    match layout {
+        Layout::Panels { panel_height } => {
+            render_panels(body, buffer, screen, panel_height, &seconds, theme);
+        }
+        Layout::Compact { list_height } => {
+            let (list_area, panel_area) = split_rows(body, list_height);
+            render_list(list_area, buffer, screen, &seconds, theme);
+            render_selected_panel(panel_area, buffer, screen, &seconds, theme);
+        }
+        Layout::Single => render_selected_panel(body, buffer, screen, &seconds, theme),
+        Layout::TooSmall => {}
+    }
+    render_hints(area, buffer, &hints_for(screen, layout), theme);
 }
 
 /// Says that the terminal is too small, in as much room as there is.
@@ -145,55 +251,101 @@ fn render_too_small(area: Rect, buffer: &mut Buffer) {
     );
 }
 
-/// Returns how many of `endpoint_count` endpoints get a panel when the
-/// panels have `height` rows together.
-fn endpoints_that_fit(endpoint_count: usize, height: u16) -> usize {
-    let room_for = usize::from(height / panel::MIN_HEIGHT);
-    endpoint_count.min(room_for)
-}
-
-/// Returns how many seconds the graphs show on a terminal of the given
-/// width: one for each column there is room for, up to the whole window.
-fn window_length(width: u16) -> u64 {
-    u64::from(panel::graph_width(width)).clamp(1, WINDOW_SECONDS)
-}
-
-/// Returns the seconds whose columns the graphs show on a terminal of the
-/// given width, ending with the second in progress. While the run is
-/// younger than the window, these are all the seconds there are.
-fn visible_seconds(newest_second: u64, width: u16) -> RangeInclusive<u64> {
-    let oldest_second = newest_second.saturating_sub(window_length(width) - 1);
-    oldest_second..=newest_second
-}
-
-fn render_title(
-    area: Rect,
-    buffer: &mut Buffer,
-    endpoint_count: usize,
-    shown_endpoints: usize,
-    theme: &Theme,
-) {
-    let endpoints = if shown_endpoints < endpoint_count {
-        format!("showing {shown_endpoints} of {endpoint_count} endpoints")
-    } else if endpoint_count == 1 {
-        "1 endpoint".to_string()
-    } else {
-        format!("{endpoint_count} endpoints")
+/// Draws the help screen: the title row, the text, and its own key hints.
+fn render_help(area: Rect, buffer: &mut Buffer, first_line: usize, theme: &Theme) {
+    render_title_row(area, buffer, "help ", theme);
+    let text_area = Rect {
+        x: area.x,
+        y: area.y + 1,
+        width: area.width,
+        height: help_height(area.height),
     };
-    let window = window_length(area.width);
-    let summary = Line::raw(format!("{endpoints}, last {window}s "));
-    let summary_width = u16::try_from(summary.width()).unwrap_or(u16::MAX);
-    let x = area.right().saturating_sub(summary_width).max(area.x);
-    buffer.set_line(x, area.y, &summary, area.width);
+    help::render(text_area, buffer, first_line, theme);
+    let hints = [
+        Hint::new("↑↓ scroll", 1),
+        Hint::new("? back", 2),
+        Hint::new("q quit", 3),
+    ];
+    render_hints(area, buffer, &hints, theme);
+}
 
-    // The summary says something the panels do not, so it is the title
-    // that gives way when the row is too short for both.
-    let room = usize::from(area.width).saturating_sub(summary.width() + TITLE_GAP);
+/// Divides `area` into its top `top_height` rows and the rest.
+fn split_rows(area: Rect, top_height: u16) -> (Rect, Rect) {
+    let top_height = top_height.min(area.height);
+    let top = Rect {
+        height: top_height,
+        ..area
+    };
+    let rest = Rect {
+        y: area.y + top_height,
+        height: area.height - top_height,
+        ..area
+    };
+    (top, rest)
+}
+
+/// Builds the text at the right end of the title row: how many endpoints
+/// there are, the settings that differ from the usual, and how much time
+/// the graphs cover.
+fn status_text(screen: &Screen<'_>, layout: Layout, width: u16) -> String {
+    let endpoint_count = screen.endpoints.len();
+    let mut parts = Vec::new();
+    if endpoint_count == 1 {
+        parts.push("1 endpoint".to_string());
+    } else if layout == Layout::Single {
+        parts.push(format!(
+            "endpoint {} of {endpoint_count}",
+            screen.selected + 1
+        ));
+    } else {
+        parts.push(format!("{endpoint_count} endpoints"));
+    }
+    if endpoint_count > 1 && screen.sort_order == SortOrder::WorstFirst {
+        parts.push("worst first".to_string());
+    }
+    if screen.scale_kind == ScaleKind::Logarithmic {
+        parts.push("log scale".to_string());
+    }
+    parts.push(format!("last {}s", window_length(width)));
+    format!("{} ", parts.join(", "))
+}
+
+/// Draws the title row: the name of the program at the left and `status`
+/// at the right.
+///
+/// The status says something the rest of the display does not, so it is
+/// the name that gives way when the row is too short for both.
+fn render_title_row(area: Rect, buffer: &mut Buffer, status: &str, theme: &Theme) {
+    let status = Line::raw(status);
+    let status_width = u16::try_from(status.width()).unwrap_or(u16::MAX);
+    let x = area.right().saturating_sub(status_width).max(area.x);
+    buffer.set_line(x, area.y, &status, area.width);
+
+    let room = usize::from(area.width).saturating_sub(status.width() + TITLE_GAP);
     for title in TITLES {
         if title.chars().count() <= room {
             buffer.set_string(area.x, area.y, title, theme.title_style());
             return;
         }
+    }
+}
+
+/// One entry of the legend: what a mark in the graphs means.
+struct LegendEntry {
+    mark: Span<'static>,
+    /// The meaning in full, as the legend shows it when there is room.
+    name: &'static str,
+    /// The meaning in fewer letters. For the bands these are the names the
+    /// foot of every panel uses.
+    short_name: &'static str,
+}
+
+impl LegendEntry {
+    /// Returns the columns the entry takes with the given name: a space,
+    /// the mark, a space and the name.
+    fn width(name: &str) -> usize {
+        // Every mark is one column wide.
+        3 + name.chars().count()
     }
 }
 
@@ -277,37 +429,132 @@ fn legend_entries(has_metadata_layer: bool, theme: &Theme) -> Vec<LegendEntry> {
     entries
 }
 
+/// A key and what it does, for the row of hints at the bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Hint {
+    text: &'static str,
+    /// How long the hint stays when the row is too short for all of them.
+    /// The hint with the lowest number goes first.
+    keep: u8,
+}
+
+impl Hint {
+    fn new(text: &'static str, keep: u8) -> Self {
+        Self { text, keep }
+    }
+}
+
+/// Returns the hints for the keys that do something in the present state
+/// of the display, in the order they are shown.
+fn hints_for(screen: &Screen<'_>, layout: Layout) -> Vec<Hint> {
+    let mut hints = Vec::new();
+    if screen.endpoints.len() > 1 {
+        hints.push(Hint::new("↑↓ select", 4));
+        let enter = match screen.focus {
+            Focus::AllEndpoints => "enter zoom",
+            Focus::SelectedEndpoint => "enter back",
+        };
+        // Where the terminal shows one endpoint for lack of room, the key
+        // changes nothing that can be seen.
+        if layout != Layout::Single || screen.focus == Focus::SelectedEndpoint {
+            hints.push(Hint::new(enter, 3));
+        }
+        hints.push(Hint::new("s sort", 1));
+    }
+    hints.push(Hint::new("l log", 2));
+    hints.push(Hint::new("? help", 5));
+    hints.push(Hint::new("q quit", 6));
+    hints
+}
+
+/// Draws the key hints into the last row of `area`. If they do not all
+/// fit, the ones that matter least are left out, whole.
+fn render_hints(area: Rect, buffer: &mut Buffer, hints: &[Hint], theme: &Theme) {
+    let mut hints = hints.to_vec();
+    let room = usize::from(area.width);
+    while hints.len() > 1 && hints_width(&hints) > room {
+        let mut least = 0;
+        for (position, hint) in hints.iter().enumerate() {
+            if hint.keep < hints[least].keep {
+                least = position;
+            }
+        }
+        hints.remove(least);
+    }
+    let mut texts = Vec::with_capacity(hints.len());
+    for hint in &hints {
+        texts.push(hint.text);
+    }
+    let row = format!(" {}", texts.join(HINT_SEPARATOR));
+    buffer.set_stringn(area.x, area.bottom() - 1, row, room, theme.muted_style());
+}
+
+/// Returns the width of a row of hints: a space, then the hints with the
+/// separator between them.
+fn hints_width(hints: &[Hint]) -> usize {
+    let mut width = 1;
+    for (position, hint) in hints.iter().enumerate() {
+        if position > 0 {
+            width += HINT_SEPARATOR.chars().count();
+        }
+        width += hint.text.chars().count();
+    }
+    width
+}
+
+/// Returns the title of an endpoint. `position` is its place in the
+/// screen's list, which decides whether it carries the mark of the
+/// selection.
+fn title_of<'run>(
+    screen: &Screen<'run>,
+    position: usize,
+    selection_marks: SelectionMarks,
+) -> EndpointTitle<'run> {
+    let endpoint = &screen.endpoints[position];
+    let is_selected = position == screen.selected;
+    let selection = match (selection_marks, is_selected) {
+        (SelectionMarks::Shown, true) => Selection::Selected,
+        _ => Selection::NotSelected,
+    };
+    EndpointTitle {
+        label: endpoint.label,
+        address: endpoint.address,
+        link: endpoint.link,
+        slow_layers: endpoint.slow_layers,
+        selection,
+    }
+}
+
+/// Whether the selected endpoint is marked. Where only one endpoint is in
+/// sight, there is nothing to tell it apart from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionMarks {
+    Shown,
+    Hidden,
+}
+
+/// Draws a panel for every endpoint, one below the other.
 fn render_panels(
     area: Rect,
     buffer: &mut Buffer,
     screen: &Screen<'_>,
-    shown_endpoints: usize,
+    panel_height: u16,
     seconds: &RangeInclusive<u64>,
     theme: &Theme,
 ) {
-    let shown = &screen.endpoints[..shown_endpoints];
-    let Ok(panel_count) = u16::try_from(shown.len()) else {
-        return;
-    };
-    if panel_count == 0 {
-        return;
-    }
-    // Every panel has the same height. With one scale for all of them, a
-    // column of the same height then means the same latency everywhere.
-    let panel_height = area.height / panel_count;
-
-    let mut columns_of_each = Vec::with_capacity(shown.len());
-    for endpoint in shown {
+    let mut columns_of_each = Vec::with_capacity(screen.endpoints.len());
+    for endpoint in &screen.endpoints {
         columns_of_each.push(endpoint.history.columns(seconds.clone()));
     }
-    let scale_top = axis::scale_top(tallest_column(&columns_of_each));
+    // One scale for all panels, and every panel has the same height. A
+    // column of the same height then means the same latency everywhere.
+    let scale = scale_for(screen.scale_kind, &columns_of_each);
 
     let mut y = area.y;
-    for (endpoint, columns) in shown.iter().zip(&columns_of_each) {
+    for (position, columns) in columns_of_each.iter().enumerate() {
+        let endpoint = &screen.endpoints[position];
         let panel = Panel {
-            label: endpoint.label,
-            address: endpoint.address,
-            link: endpoint.link,
+            title: title_of(screen, position, SelectionMarks::Shown),
             note: endpoint.note,
             columns,
             summary: endpoint.history.summarize(seconds.clone()),
@@ -319,27 +566,81 @@ fn render_panels(
             width: area.width,
             height: panel_height,
         };
-        panel::render(panel_area, buffer, &panel, scale_top, theme);
+        panel::render(panel_area, buffer, &panel, scale, theme);
         y += panel_height;
     }
 }
 
-/// Returns the height of the tallest column on screen, or `None` if no
-/// column has a height.
-fn tallest_column(columns_of_each: &[Vec<Column>]) -> Option<Duration> {
-    let mut tallest = None;
+/// Draws the compact list of all endpoints.
+fn render_list(
+    area: Rect,
+    buffer: &mut Buffer,
+    screen: &Screen<'_>,
+    seconds: &RangeInclusive<u64>,
+    theme: &Theme,
+) {
+    let mut rows = Vec::with_capacity(screen.endpoints.len());
+    for (position, endpoint) in screen.endpoints.iter().enumerate() {
+        rows.push(Row {
+            title: title_of(screen, position, SelectionMarks::Shown),
+            summary: endpoint.history.summarize(seconds.clone()),
+        });
+    }
+    compact_list::render(
+        area,
+        buffer,
+        &rows,
+        screen.selected,
+        screen.has_metadata_layer,
+        theme,
+    );
+}
+
+/// Draws the panel of the selected endpoint into the whole of `area`.
+///
+/// It is the only graph in sight, so its scale is its own.
+fn render_selected_panel(
+    area: Rect,
+    buffer: &mut Buffer,
+    screen: &Screen<'_>,
+    seconds: &RangeInclusive<u64>,
+    theme: &Theme,
+) {
+    let Some(endpoint) = screen.endpoints.get(screen.selected) else {
+        return;
+    };
+    let columns = endpoint.history.columns(seconds.clone());
+    let scale = scale_for(screen.scale_kind, std::slice::from_ref(&columns));
+    let panel = Panel {
+        title: title_of(screen, screen.selected, SelectionMarks::Hidden),
+        note: endpoint.note,
+        columns: &columns,
+        summary: endpoint.history.summarize(seconds.clone()),
+        has_metadata_layer: screen.has_metadata_layer,
+    };
+    panel::render(area, buffer, &panel, scale, theme);
+}
+
+/// Returns the scale for graphs that show the given columns.
+fn scale_for(kind: ScaleKind, columns_of_each: &[Vec<Column>]) -> Scale {
+    let mut tallest: Option<Duration> = None;
+    let mut lowest_edge: Option<Duration> = None;
     for columns in columns_of_each {
         for column in columns {
-            if column.segments.is_empty() {
+            let Some(lowest_segment) = column.segments.first() else {
                 continue;
-            }
+            };
             let height = column.height();
             if tallest.is_none_or(|tallest| height > tallest) {
                 tallest = Some(height);
             }
+            let edge = lowest_segment.thickness;
+            if lowest_edge.is_none_or(|lowest_edge| edge < lowest_edge) {
+                lowest_edge = Some(edge);
+            }
         }
     }
-    tallest
+    Scale::for_columns(kind, lowest_edge, tallest)
 }
 
 #[cfg(test)]
@@ -397,6 +698,7 @@ mod tests {
             link: Some(LinkState::Up),
             note: None,
             history,
+            slow_layers: &[],
         }
     }
 
@@ -439,14 +741,21 @@ mod tests {
             slow.record(&sample(ProbeKind::Null, second, answered(920)));
             slow.record(&sample(ProbeKind::Getattr, second, answered(1100)));
         }
+        let mut slow_view = view("10.0.0.3", "10.0.0.3", &slow);
+        slow_view.slow_layers = &[Band::Rpc];
         let screen = Screen {
             endpoints: vec![
                 view("10.0.0.1", "10.0.0.1", &healthy_one),
                 view("10.0.0.2", "10.0.0.2", &healthy_two),
-                view("10.0.0.3", "10.0.0.3", &slow),
+                slow_view,
             ],
             newest_second: 29,
             has_metadata_layer: true,
+            selected: 0,
+            focus: Focus::AllEndpoints,
+            help_first_line: None,
+            scale_kind: ScaleKind::Linear,
+            sort_order: SortOrder::AsGiven,
         };
         let buffer = draw(&screen, 80, 21, ColorMode::TrueColor);
         let rows = rows_of(&buffer);
@@ -459,7 +768,7 @@ mod tests {
             [
                 " nfspulse v3/tcp                                          3 endpoints, last 60s ",
                 " █ network  █ rpc  █ metadata  × no answer  █ unknown                           ",
-                "┌ 10.0.0.1 ───────────────────────────────────────────── p50 0.31  p99 0.31 ms ┐",
+                "┌ ▶ 10.0.0.1 ─────────────────────────────────────────── p50 0.31  p99 0.31 ms ┐",
                 "│  1.50 ┤                                                                      │",
                 "│  1.00 ┤                                                                      │",
                 "│  0.50 ┤                                                                      │",
@@ -471,13 +780,13 @@ mod tests {
                 "│  0.50 ┤                                                                      │",
                 "│  0.00 ┤▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅                                        │",
                 "└ net 0.09  rpc 0.05  meta 0.17 ──────────────────────────────────── loss 0.0% ┘",
-                "┌ 10.0.0.3 ───────────────────────────────────────────── p50 0.31  p99 1.10 ms ┐",
+                "┌ 10.0.0.3 ▲ rpc slow ────────────────────────────────── p50 0.31  p99 1.10 ms ┐",
                 "│  1.50 ┤                                                                      │",
                 "│  1.00 ┤                    ▂▂▂▂▂▂▂▂▂▂                                        │",
                 "│  0.50 ┤                    ▇▇▇▇▇▇▇▇▇▇                                        │",
                 "│  0.00 ┤▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▁▁▁▁▁▁▁▁▁▁                                        │",
                 "└ net 0.09  rpc 0.05  meta 0.17 ──────────────────────────────────── loss 0.0% ┘",
-                " q quit                                                                         ",
+                " ↑↓ select   enter zoom   s sort   l log   ? help   q quit                      ",
             ]
         );
 
@@ -503,6 +812,14 @@ mod tests {
         let healthy = &buffer[(slow_x, 6)];
         assert_eq!(healthy.symbol(), "▅");
         assert_eq!(healthy.fg, theme.band_color(Band::Metadata));
+
+        // The label and the frame of the slow endpoint have the color of a
+        // warning, and the frames of the others have not.
+        let warning = theme.warning_style().fg;
+        assert_eq!(buffer[(11, 14)].symbol(), "▲");
+        assert_eq!(Some(buffer[(11, 14)].fg), warning);
+        assert_eq!(Some(buffer[(0, 14)].fg), warning);
+        assert_ne!(Some(buffer[(0, 8)].fg), warning);
     }
 
     #[test]
@@ -512,6 +829,11 @@ mod tests {
             endpoints: vec![view("10.0.0.1", "10.0.0.1", &history)],
             newest_second: 5,
             has_metadata_layer: true,
+            selected: 0,
+            focus: Focus::AllEndpoints,
+            help_first_line: None,
+            scale_kind: ScaleKind::Linear,
+            sort_order: SortOrder::AsGiven,
         };
         // One row too low.
         let rows = rows_of(&draw(&screen, 80, 8, ColorMode::TrueColor));
@@ -535,6 +857,11 @@ mod tests {
             ],
             newest_second: 70,
             has_metadata_layer: true,
+            selected: 0,
+            focus: Focus::AllEndpoints,
+            help_first_line: None,
+            scale_kind: ScaleKind::Linear,
+            sort_order: SortOrder::AsGiven,
         };
         for width in 0..90 {
             for height in 0..30 {
@@ -552,6 +879,11 @@ mod tests {
             endpoints: vec![view("vip (10.0.0.1)", "10.0.0.1", &history)],
             newest_second: 5,
             has_metadata_layer: true,
+            selected: 0,
+            focus: Focus::AllEndpoints,
+            help_first_line: None,
+            scale_kind: ScaleKind::Linear,
+            sort_order: SortOrder::AsGiven,
         };
         // The scale tops out at 0.5 ms, so each row is 0.125 ms. The lowest
         // cell is network up to 0.09 ms, six eighths, with RPC behind it.
@@ -569,33 +901,252 @@ mod tests {
                 "│ 0.125 ┤▁▁▁▁▁▁                        │",
                 "│ 0.000 ┤▆▆▆▆▆▆                        │",
                 "└ net 0.09  rpc 0.05  meta ─ loss 0.0% ┘",
-                " q quit                                 ",
+                " l log   ? help   q quit                ",
             ]
         );
     }
 
     #[test]
-    fn endpoints_without_room_for_a_panel_are_counted_in_the_title() {
-        let history = steady_history(0..=5, 90, 140, 310);
+    fn too_many_endpoints_become_a_list_with_the_selected_panel_below() {
+        let healthy = steady_history(0..=5, 90, 140, 310);
+        let slow = steady_history(0..=5, 90, 920, 1_100);
+        let mut endpoints = vec![
+            view("10.0.0.1", "10.0.0.1", &healthy),
+            view("10.0.0.2", "10.0.0.2", &slow),
+            view("10.0.0.3", "10.0.0.3", &healthy),
+            view("10.0.0.4", "10.0.0.4", &healthy),
+            view("10.0.0.5", "10.0.0.5", &healthy),
+        ];
+        endpoints[1].slow_layers = &[Band::Rpc];
         let screen = Screen {
-            endpoints: vec![view("vip", "10.0.0.1", &history); 5],
+            endpoints,
+            selected: 1,
             newest_second: 5,
             has_metadata_layer: true,
+            focus: Focus::AllEndpoints,
+            help_first_line: None,
+            scale_kind: ScaleKind::Linear,
+            sort_order: SortOrder::AsGiven,
         };
-        // 20 rows leave 17 for panels, which is room for two.
+        // 20 rows leave 17 between the legend and the hints. Five panels
+        // would need 30. The list takes a row for its heading and one for
+        // each endpoint, and the panel of the selected endpoint the rest.
+        //
+        // The panel is alone, so its scale is its own: 2 ms on nine rows.
+        // The column ends at 1.10 ms, at the top of the fifth row. That
+        // row is metadata but for a sliver of RPC, which ends at 0.92 ms.
         let rows = rows_of(&draw(&screen, 80, 20, ColorMode::TrueColor));
+        assert_eq!(
+            rows,
+            [
+                " nfspulse v3/tcp                                          5 endpoints, last 60s ",
+                " █ network  █ rpc  █ metadata  × no answer  █ unknown                           ",
+                "  endpoint                                p50    p99    net    rpc   meta   loss",
+                "  10.0.0.1                               0.31   0.31   0.09   0.05   0.17   0.0%",
+                "▶ 10.0.0.2 ▲ rpc slow                    1.10   1.10   0.09   0.83   0.18   0.0%",
+                "  10.0.0.3                               0.31   0.31   0.09   0.05   0.17   0.0%",
+                "  10.0.0.4                               0.31   0.31   0.09   0.05   0.17   0.0%",
+                "  10.0.0.5                               0.31   0.31   0.09   0.05   0.17   0.0%",
+                "┌ 10.0.0.2 ▲ rpc slow ────────────────────────────────── p50 1.10  p99 1.10 ms ┐",
+                "│  1.78 ┤                                                                      │",
+                "│  1.56 ┤                                                                      │",
+                "│  1.33 ┤                                                                      │",
+                "│  1.11 ┤                                                                      │",
+                "│  0.89 ┤▁▁▁▁▁▁                                                                │",
+                "│  0.67 ┤██████                                                                │",
+                "│  0.44 ┤██████                                                                │",
+                "│  0.22 ┤██████                                                                │",
+                "│  0.00 ┤▃▃▃▃▃▃                                                                │",
+                "└ net 0.09  rpc 0.83  meta 0.18 ──────────────────────────────────── loss 0.0% ┘",
+                " ↑↓ select   enter zoom   s sort   l log   ? help   q quit                      ",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_layout_follows_the_room_there_is() {
+        let all = Focus::AllEndpoints;
+        // Three endpoints need 18 rows for panels, and 3 more around them.
+        assert_eq!(
+            layout_for(80, 21, 3, all),
+            Layout::Panels { panel_height: 6 }
+        );
+        assert_eq!(
+            layout_for(80, 30, 3, all),
+            Layout::Panels { panel_height: 9 }
+        );
+        // One row less: a list of a heading and three rows, and 8 rows for
+        // the panel.
+        assert_eq!(
+            layout_for(80, 20, 3, all),
+            Layout::Compact { list_height: 4 }
+        );
+        // A long list leaves the panel its six rows and no more.
+        assert_eq!(
+            layout_for(80, 24, 100, all),
+            Layout::Compact { list_height: 15 }
+        );
+        // 11 rows have room for the panel and a list of one endpoint.
+        assert_eq!(
+            layout_for(80, 11, 3, all),
+            Layout::Compact { list_height: 2 }
+        );
+        // 10 rows have not, so the selected endpoint is shown alone.
+        assert_eq!(layout_for(80, 10, 3, all), Layout::Single);
+        assert_eq!(layout_for(80, 9, 3, all), Layout::Single);
+        assert_eq!(layout_for(80, 8, 3, all), Layout::TooSmall);
+        assert_eq!(layout_for(39, 30, 3, all), Layout::TooSmall);
+        // One endpoint always has the whole room, and so has the selected
+        // one when the user asks for it.
+        assert_eq!(layout_for(80, 30, 1, all), Layout::Single);
+        assert_eq!(
+            layout_for(80, 30, 3, Focus::SelectedEndpoint),
+            Layout::Single
+        );
+    }
+
+    #[test]
+    fn zooming_shows_the_selected_endpoint_alone_on_its_own_scale() {
+        let fast = steady_history(0..=5, 90, 140, 310);
+        let slow = steady_history(0..=5, 2_000, 30_000, 73_000);
+        let mut screen = Screen {
+            endpoints: vec![
+                view("fast", "10.0.0.1", &fast),
+                view("slow", "10.0.0.2", &slow),
+            ],
+            selected: 0,
+            newest_second: 5,
+            has_metadata_layer: true,
+            focus: Focus::SelectedEndpoint,
+            help_first_line: None,
+            scale_kind: ScaleKind::Linear,
+            sort_order: SortOrder::AsGiven,
+        };
+        let rows = rows_of(&draw(&screen, 80, 9, ColorMode::TrueColor));
         assert!(
-            rows[0].ends_with("showing 2 of 5 endpoints, last 60s "),
+            rows[0].ends_with("endpoint 1 of 2, last 60s "),
             "{}",
             rows[0]
         );
-        let frame_tops = rows.iter().filter(|row| row.starts_with('┌')).count();
-        assert_eq!(frame_tops, 2);
-        // The two panels share the 17 rows equally, eight each.
-        assert!(rows[2].starts_with('┌'));
-        assert!(rows[9].starts_with('└'));
-        assert!(rows[10].starts_with('┌'));
-        assert!(rows[17].starts_with('└'));
+        // The only panel needs no mark of selection. Next to the slow
+        // endpoint the scale would top out at 100 ms. Alone it is 0.5 ms.
+        assert!(rows[2].starts_with("┌ fast ──"), "{}", rows[2]);
+        assert!(rows[3].starts_with("│ 0.375 ┤"), "{}", rows[3]);
+        assert_eq!(
+            rows[8].trim_end(),
+            " ↑↓ select   enter back   s sort   l log   ? help   q quit"
+        );
+
+        screen.selected = 1;
+        let rows = rows_of(&draw(&screen, 80, 9, ColorMode::TrueColor));
+        assert!(
+            rows[0].ends_with("endpoint 2 of 2, last 60s "),
+            "{}",
+            rows[0]
+        );
+        assert!(rows[2].starts_with("┌ slow ──"), "{}", rows[2]);
+        assert!(rows[3].starts_with("│    75 ┤"), "{}", rows[3]);
+    }
+
+    #[test]
+    fn a_logarithmic_scale_keeps_a_fast_endpoint_readable_next_to_a_slow_one() {
+        let fast = steady_history(0..=5, 90, 140, 310);
+        let slow = steady_history(0..=5, 2_000, 30_000, 73_000);
+        let screen = Screen {
+            endpoints: vec![
+                view("fast", "10.0.0.1", &fast),
+                view("slow", "10.0.0.2", &slow),
+            ],
+            selected: 0,
+            newest_second: 5,
+            has_metadata_layer: true,
+            focus: Focus::AllEndpoints,
+            help_first_line: None,
+            scale_kind: ScaleKind::Logarithmic,
+            sort_order: SortOrder::AsGiven,
+        };
+        let rows = rows_of(&draw(&screen, 80, 15, ColorMode::TrueColor));
+        assert!(
+            rows[0].ends_with("2 endpoints, log scale, last 60s "),
+            "{}",
+            rows[0]
+        );
+        // The lowest band ends at 0.09 ms and the tallest column at 73 ms,
+        // so the scale runs from 0.01 ms to 100 ms: four powers of ten on
+        // four rows. The fast endpoint, a sliver on the linear scale, is a
+        // row and a half high. Its lowest row is network, which ends just
+        // below 0.1 ms. The row above holds RPC and metadata up to 0.31 ms,
+        // which is half a power of ten above 0.1 ms.
+        assert!(rows[3].starts_with("│  10.0 ┤       "), "{}", rows[3]);
+        assert!(rows[4].starts_with("│  1.00 ┤       "), "{}", rows[4]);
+        assert!(rows[5].starts_with("│ 0.100 ┤▄▄▄▄▄▄ "), "{}", rows[5]);
+        assert!(rows[6].starts_with("│ 0.010 ┤██████ "), "{}", rows[6]);
+        // The slow endpoint reaches 73 ms, most of the way up the top row.
+        // RPC ends at 30 ms, about half way up that row, and metadata is
+        // above it. The little that is empty at the top is the smallest of
+        // the three and is not drawn.
+        assert!(rows[9].starts_with("│  10.0 ┤▄▄▄▄▄▄ "), "{}", rows[9]);
+        assert!(rows[12].starts_with("│ 0.010 ┤██████ "), "{}", rows[12]);
+    }
+
+    #[test]
+    fn the_help_takes_the_place_of_the_endpoints() {
+        let history = steady_history(0..=5, 90, 140, 310);
+        let mut screen = Screen {
+            endpoints: vec![view("vip", "10.0.0.1", &history)],
+            selected: 0,
+            newest_second: 5,
+            has_metadata_layer: true,
+            focus: Focus::AllEndpoints,
+            help_first_line: Some(0),
+            scale_kind: ScaleKind::Linear,
+            sort_order: SortOrder::AsGiven,
+        };
+        let rows = rows_of(&draw(&screen, 80, 12, ColorMode::TrueColor));
+        assert_eq!(
+            rows[0].trim_end(),
+            format!("{:<75}help", " nfspulse v3/tcp")
+        );
+        assert_eq!(rows[1].trim_end(), " Keys");
+        assert_eq!(rows[2].trim_end(), "   ↑ ↓  or  k j   select an endpoint");
+        assert_eq!(rows[11].trim_end(), " ↑↓ scroll   ? back   q quit");
+        assert!(rows.iter().all(|row| !row.starts_with('┌')));
+
+        // Scrolled down by nine lines, the text starts at its second part.
+        screen.help_first_line = Some(8);
+        let rows = rows_of(&draw(&screen, 80, 12, ColorMode::TrueColor));
+        assert_eq!(rows[1].trim_end(), " The graph");
+    }
+
+    #[test]
+    fn hints_that_do_not_fit_are_left_out_whole() {
+        let history = steady_history(0..=5, 90, 140, 310);
+        let screen = Screen {
+            endpoints: vec![view("vip", "10.0.0.1", &history); 2],
+            selected: 0,
+            newest_second: 5,
+            has_metadata_layer: true,
+            focus: Focus::AllEndpoints,
+            help_first_line: None,
+            scale_kind: ScaleKind::Linear,
+            sort_order: SortOrder::AsGiven,
+        };
+        let hints = |width: u16| {
+            let rows = rows_of(&draw(&screen, width, 15, ColorMode::TrueColor));
+            rows[14].trim_end().to_string()
+        };
+        // All six hints are 58 cells wide.
+        assert_eq!(
+            hints(58),
+            " ↑↓ select   enter zoom   s sort   l log   ? help   q quit"
+        );
+        // The first to go are the ones the help screen also explains.
+        assert_eq!(
+            hints(57),
+            " ↑↓ select   enter zoom   l log   ? help   q quit"
+        );
+        assert_eq!(hints(48), " ↑↓ select   enter zoom   ? help   q quit");
+        assert_eq!(hints(40), " ↑↓ select   ? help   q quit");
     }
 
     #[test]
@@ -609,6 +1160,11 @@ mod tests {
             ],
             newest_second: 5,
             has_metadata_layer: true,
+            selected: 0,
+            focus: Focus::AllEndpoints,
+            help_first_line: None,
+            scale_kind: ScaleKind::Linear,
+            sort_order: SortOrder::AsGiven,
         };
         let rows = rows_of(&draw(&screen, 80, 15, ColorMode::TrueColor));
         // 73 ms rounds up to a scale of 100 ms, in both panels.
@@ -628,6 +1184,11 @@ mod tests {
             endpoints: vec![view("vip", "10.0.0.1", &history)],
             newest_second,
             has_metadata_layer: true,
+            selected: 0,
+            focus: Focus::AllEndpoints,
+            help_first_line: None,
+            scale_kind: ScaleKind::Linear,
+            sort_order: SortOrder::AsGiven,
         };
         // At second 104 the window is 45 to 104, and the data is at its
         // right end, columns 55 to 59 of the graph.
@@ -650,6 +1211,11 @@ mod tests {
             endpoints: vec![view("vip", "10.0.0.1", &history)],
             newest_second: 59,
             has_metadata_layer: true,
+            selected: 0,
+            focus: Focus::AllEndpoints,
+            help_first_line: None,
+            scale_kind: ScaleKind::Linear,
+            sort_order: SortOrder::AsGiven,
         };
         // 50 columns less the frame, the axis and the margin leave 39.
         let rows = rows_of(&draw(&screen, 50, 9, ColorMode::TrueColor));
@@ -659,30 +1225,35 @@ mod tests {
     }
 
     #[test]
-    fn a_title_row_too_short_for_everything_keeps_the_counts_whole() {
+    fn a_title_row_too_short_for_everything_keeps_the_status_whole() {
         let history = steady_history(0..=5, 90, 140, 310);
         let screen = Screen {
             endpoints: vec![view("vip", "10.0.0.1", &history); 3],
+            selected: 0,
             newest_second: 5,
             has_metadata_layer: true,
+            focus: Focus::AllEndpoints,
+            help_first_line: None,
+            scale_kind: ScaleKind::Linear,
+            sort_order: SortOrder::WorstFirst,
         };
-        // Room for one panel. The text at the right takes 35 columns.
-        let rows = rows_of(&draw(&screen, 53, 9, ColorMode::TrueColor));
+        let title_row =
+            |width: u16| rows_of(&draw(&screen, width, 9, ColorMode::TrueColor))[0].clone();
+        // Nine rows have room for one endpoint. The status is 39 cells
+        // wide, and the title needs 16 and a gap of two.
         assert_eq!(
-            rows[0],
-            " nfspulse v3/tcp  showing 1 of 3 endpoints, last 42s "
+            title_row(57),
+            " nfspulse v3/tcp  endpoint 1 of 3, worst first, last 46s "
         );
         // One column less, and the title is shortened.
-        let rows = rows_of(&draw(&screen, 52, 9, ColorMode::TrueColor));
         assert_eq!(
-            rows[0],
-            " nfspulse        showing 1 of 3 endpoints, last 41s "
+            title_row(56),
+            " nfspulse        endpoint 1 of 3, worst first, last 45s "
         );
         // Without room for the short title either, there is none.
-        let rows = rows_of(&draw(&screen, 45, 9, ColorMode::TrueColor));
         assert_eq!(
-            rows[0],
-            format!("{:>45}", "showing 1 of 3 endpoints, last 34s ")
+            title_row(49),
+            format!("{:>49}", "endpoint 1 of 3, worst first, last 38s ")
         );
     }
 
@@ -693,6 +1264,11 @@ mod tests {
             endpoints: vec![view("vip", "10.0.0.1", &history)],
             newest_second: 5,
             has_metadata_layer: true,
+            selected: 0,
+            focus: Focus::AllEndpoints,
+            help_first_line: None,
+            scale_kind: ScaleKind::Linear,
+            sort_order: SortOrder::AsGiven,
         };
         let legend = |width: u16| {
             let rows = rows_of(&draw(&screen, width, 9, ColorMode::TrueColor));
@@ -716,6 +1292,11 @@ mod tests {
             endpoints: vec![view("vip", "10.0.0.1", &history)],
             newest_second: 0,
             has_metadata_layer: false,
+            selected: 0,
+            focus: Focus::AllEndpoints,
+            help_first_line: None,
+            scale_kind: ScaleKind::Linear,
+            sort_order: SortOrder::AsGiven,
         };
         let rows = rows_of(&draw(&screen, 80, 9, ColorMode::TrueColor));
         assert_eq!(
@@ -732,6 +1313,11 @@ mod tests {
             endpoints: vec![view("vip", "10.0.0.1", &history)],
             newest_second: 5,
             has_metadata_layer: true,
+            selected: 0,
+            focus: Focus::AllEndpoints,
+            help_first_line: None,
+            scale_kind: ScaleKind::Linear,
+            sort_order: SortOrder::AsGiven,
         };
         let buffer = draw(&screen, 80, 9, ColorMode::Monochrome);
         let rows = rows_of(&buffer);

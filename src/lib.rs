@@ -23,8 +23,9 @@
 //!   [`slowness`] decides which endpoint stands out from the others.
 //! - [`options`], [`endpoint`] and [`run`] turn a command line into a
 //!   running set of probes.
-//! - [`headless`] and [`ui`] are the two ways to show a run: as a summary
-//!   at its end, or live in the terminal.
+//! - [`headless`], [`json_lines`] and [`ui`] are the three ways to show a
+//!   run: as a summary at its end, as one JSON object for each second, or
+//!   live in the terminal.
 
 pub mod connection;
 pub mod endpoint;
@@ -33,6 +34,7 @@ pub mod handshake;
 pub mod headless;
 pub mod history;
 pub mod identity;
+pub mod json_lines;
 pub mod monitor;
 pub mod mount;
 pub mod nfs3;

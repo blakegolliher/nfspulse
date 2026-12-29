@@ -1,8 +1,9 @@
-//! Starting a run: what the terminal UI and the headless mode have in common.
+//! Starting a run: what every way of showing one has in common.
 //!
-//! Both modes resolve the targets, start the probing threads and then
-//! receive events until the run is over. They differ only in what they do
-//! with the events, so the common beginning lives here.
+//! The terminal UI, the headless summary and the JSON lines all resolve the
+//! targets, start the probing threads and then receive events until the run
+//! is over. They differ only in what they do with the events, so the common
+//! beginning lives here.
 
 use std::error::Error;
 use std::fmt;
@@ -124,6 +125,8 @@ pub enum RunError {
     /// The terminal could not be prepared for the UI, or drawing to it
     /// failed.
     Terminal(io::Error),
+    /// The JSON lines could not be written to standard output.
+    Output(io::Error),
 }
 
 impl fmt::Display for RunError {
@@ -140,6 +143,9 @@ impl fmt::Display for RunError {
                 "cannot draw to the terminal: {error}. Use --count for a summary without the \
                  live display"
             ),
+            RunError::Output(error) => {
+                write!(formatter, "cannot write to standard output: {error}")
+            }
         }
     }
 }
@@ -152,6 +158,7 @@ impl Error for RunError {
             RunError::InterruptHandler(error) => Some(error),
             RunError::Start(error) => Some(error),
             RunError::Terminal(error) => Some(error),
+            RunError::Output(error) => Some(error),
         }
     }
 }

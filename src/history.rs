@@ -409,6 +409,13 @@ impl History {
     }
 }
 
+/// Returns the time since the start of the run at which the second with the
+/// given number begins.
+pub fn start_of_second(number: u64) -> Duration {
+    // The length of a bucket is a whole number of seconds.
+    Duration::from_secs(number.saturating_mul(BUCKET_LENGTH.as_secs()))
+}
+
 /// Returns the number of the second that `since_start` falls in.
 pub fn second_of(since_start: Duration) -> u64 {
     let seconds = since_start.as_nanos() / BUCKET_LENGTH.as_nanos();

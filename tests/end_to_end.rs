@@ -1263,3 +1263,129 @@ fn the_command_reports_a_dead_endpoint_as_lost_probes() {
         "in: {handshake_row:?}"
     );
 }
+
+/// Parses the lines that `--json` wrote, one JSON object each.
+fn json_lines(output: &Output) -> Vec<serde_json::Value> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut objects = Vec::new();
+    for line in stdout.lines() {
+        objects.push(serde_json::from_str(line).expect("every line is one JSON object"));
+    }
+    objects
+}
+
+/// Reads a whole number from a JSON value that must hold one.
+fn number(value: &serde_json::Value) -> u64 {
+    value
+        .as_u64()
+        .unwrap_or_else(|| panic!("expected a whole number, found {value}"))
+}
+
+#[test]
+fn the_command_writes_one_json_object_for_each_second() {
+    let behavior = Behavior {
+        null_delay: Duration::from_millis(10),
+        getattr_delay: Duration::from_millis(30),
+        ..Behavior::default()
+    };
+    let server = FakeNfsServer::start(behavior);
+    let port = server.address().port().to_string();
+    // 25 probes of each type at 100 ms: ten in each of the first two
+    // seconds and five in the third.
+    let output = Command::new(env!("CARGO_BIN_EXE_nfspulse"))
+        .args([
+            "--export",
+            EXPORT_PATH,
+            "--mount-port",
+            &port,
+            "--port",
+            &port,
+        ])
+        .args(["--json", "--count", "25", "--interval", "100", "127.0.0.1"])
+        .output()
+        .expect("the nfspulse binary runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "nfspulse failed: {stderr}");
+
+    // Every second of the run has a line, in order, and no probe is
+    // missing from them or counted twice. That holds only if the main
+    // thread and the probing threads agree on the timetables.
+    let lines = json_lines(&output);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let mut answered_by_kind = [0, 0, 0];
+    for (second, line) in lines.iter().enumerate() {
+        assert_eq!(number(&line["second"]), second as u64);
+        assert!(line["timestamp_ms"].is_u64(), "{line}");
+        let endpoint = &line["endpoints"][0];
+        assert_eq!(endpoint["target"], "127.0.0.1");
+        assert_eq!(endpoint["address"], "127.0.0.1");
+        for (position, kind) in ["handshake", "null", "getattr"].iter().enumerate() {
+            answered_by_kind[position] += number(&endpoint[kind]["answered"]);
+            assert_eq!(number(&endpoint[kind]["lost"]), 0, "{line}");
+        }
+    }
+    assert_eq!(answered_by_kind, [3, 25, 25]);
+    let first = &lines[0]["endpoints"][0];
+    assert_eq!(number(&first["null"]["answered"]), 10);
+    assert_eq!(number(&lines[2]["endpoints"][0]["getattr"]["answered"]), 5);
+
+    // The latencies are whole nanoseconds. The fake server never answers
+    // early, so the lowest of a second is no less than its delay.
+    assert!(number(&first["null"]["min_ns"]) >= 10_000_000, "{first}");
+    assert!(number(&first["getattr"]["min_ns"]) >= 30_000_000, "{first}");
+    assert!(
+        number(&first["null"]["min_ns"]) <= number(&first["null"]["median_ns"])
+            && number(&first["null"]["median_ns"]) <= number(&first["null"]["max_ns"]),
+        "{first}"
+    );
+    // The delay of NULL is in the RPC layer and the further delay of
+    // GETATTR in the metadata layer, with a wide margin for a busy machine.
+    let layers = &first["layers"];
+    assert!(number(&layers["network_ns"]) < 5_000_000, "{layers}");
+    assert!(number(&layers["rpc_ns"]) >= 5_000_000, "{layers}");
+    assert!(number(&layers["metadata_ns"]) >= 10_000_000, "{layers}");
+}
+
+#[test]
+fn the_json_of_a_dead_endpoint_counts_lost_probes_and_has_no_latency() {
+    let closed_port = ClosedPort::reserve();
+    let port = closed_port.address.port().to_string();
+    let output = Command::new(env!("CARGO_BIN_EXE_nfspulse"))
+        .args([
+            "--json",
+            "--count",
+            "3",
+            "--interval",
+            "10",
+            "--port",
+            &port,
+        ])
+        .arg("127.0.0.1")
+        .output()
+        .expect("the nfspulse binary runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "a dead endpoint is a result, not a failure: {stderr}"
+    );
+    // The note about the endpoint is on standard error, and standard output
+    // holds nothing but the JSON.
+    assert!(stderr.contains("cannot connect to 127.0.0.1"), "{stderr}");
+
+    let lines = json_lines(&output);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let endpoint = &lines[0]["endpoints"][0];
+    assert_eq!(number(&endpoint["null"]["lost"]), 3);
+    assert_eq!(number(&endpoint["null"]["answered"]), 0);
+    // A lost probe has no latency, and a layer without a median is not
+    // known. Neither is ever written as zero.
+    assert!(endpoint["null"]["median_ns"].is_null(), "{endpoint}");
+    assert!(endpoint["layers"]["network_ns"].is_null(), "{endpoint}");
+    assert!(endpoint["layers"]["rpc_ns"].is_null(), "{endpoint}");
+    // Without an export there is no GETATTR probe and no metadata layer.
+    assert!(endpoint.get("getattr").is_none(), "{endpoint}");
+    assert!(
+        endpoint["layers"].get("metadata_ns").is_none(),
+        "{endpoint}"
+    );
+}

@@ -55,6 +55,11 @@ pub struct Options {
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     pub count: Option<u64>,
 
+    /// Write one JSON object per second to standard output instead of
+    /// showing the terminal UI
+    #[arg(long)]
+    pub json: bool,
+
     /// TCP port of the NFS service
     #[arg(long, value_name = "PORT", default_value_t = nfs3::DEFAULT_PORT)]
     pub port: u16,
@@ -133,6 +138,7 @@ mod tests {
         assert_eq!(options.mount_port, None);
         assert!(!options.reserved_port);
         assert_eq!(options.targets, ["vip1"]);
+        assert!(!options.json);
     }
 
     #[test]
@@ -151,6 +157,7 @@ mod tests {
             "--mount-port",
             "20048",
             "--reserved-port",
+            "--json",
             "vip1",
             "vip2",
         ])
@@ -162,6 +169,7 @@ mod tests {
         assert_eq!(options.export, Some(ExportPath::try_new("/data").unwrap()));
         assert_eq!(options.mount_port, Some(20048));
         assert!(options.reserved_port);
+        assert!(options.json);
         assert_eq!(options.targets, ["vip1", "vip2"]);
     }
 

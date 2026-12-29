@@ -56,6 +56,7 @@ hand.
 - [lock_api 0.4.14](https://crates.io/crates/lock_api/0.4.14): MIT OR Apache-2.0
 - [log 0.4.35](https://crates.io/crates/log/0.4.35): MIT OR Apache-2.0
 - [lru 0.18.5](https://crates.io/crates/lru/0.18.5): MIT
+- [memchr 2.8.4](https://crates.io/crates/memchr/2.8.4): Unlicense OR MIT
 - [mio 1.2.6](https://crates.io/crates/mio/1.2.6): MIT
 - [nix 0.32.0](https://crates.io/crates/nix/0.32.0): MIT
 - [num-traits 0.2.19](https://crates.io/crates/num-traits/0.2.19): MIT OR Apache-2.0
@@ -73,6 +74,10 @@ hand.
 - [ryu 1.0.23](https://crates.io/crates/ryu/1.0.23): Apache-2.0 OR BSL-1.0
 - [scopeguard 1.2.0](https://crates.io/crates/scopeguard/1.2.0): MIT OR Apache-2.0
 - [semver 1.0.28](https://crates.io/crates/semver/1.0.28): MIT OR Apache-2.0
+- [serde 1.0.230](https://crates.io/crates/serde/1.0.230): MIT OR Apache-2.0
+- [serde_core 1.0.230](https://crates.io/crates/serde_core/1.0.230): MIT OR Apache-2.0
+- [serde_derive 1.0.230](https://crates.io/crates/serde_derive/1.0.230): MIT OR Apache-2.0
+- [serde_json 1.0.157](https://crates.io/crates/serde_json/1.0.157): MIT OR Apache-2.0
 - [signal-hook 0.3.18](https://crates.io/crates/signal-hook/0.3.18): Apache-2.0 OR MIT
 - [signal-hook-mio 0.2.5](https://crates.io/crates/signal-hook-mio/0.2.5): MIT OR Apache-2.0
 - [signal-hook-registry 1.4.9](https://crates.io/crates/signal-hook-registry/1.4.9): MIT OR Apache-2.0
@@ -91,6 +96,7 @@ hand.
 - [unicode-truncate 2.0.1](https://crates.io/crates/unicode-truncate/2.0.1): MIT OR Apache-2.0
 - [unicode-width 0.2.3](https://crates.io/crates/unicode-width/0.2.3): MIT OR Apache-2.0
 - [utf8parse 0.2.2](https://crates.io/crates/utf8parse/0.2.2): Apache-2.0 OR MIT
+- [zmij 1.0.23](https://crates.io/crates/zmij/1.0.23): MIT
 
 ## License texts
 
@@ -1253,11 +1259,16 @@ Applies to:
 - rustix 1.1.7
 - rustversion 1.0.23
 - semver 1.0.28
+- serde 1.0.230
+- serde_core 1.0.230
+- serde_derive 1.0.230
+- serde_json 1.0.157
 - syn 2.0.119
 - syn 3.0.12
 - thiserror-impl 2.0.27
 - thiserror 2.0.27
 - unicode-ident 1.0.27
+- zmij 1.0.23
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -1324,6 +1335,7 @@ DEALINGS IN THE SOFTWARE.
 Applies to:
 
 - byteorder 1.5.1
+- memchr 2.8.4
 
 ```text
 The MIT License (MIT)

@@ -1,0 +1,809 @@
+//! The stacked latency graph: one column per second, split into bands.
+//!
+//! A column's height is the median latency of the deepest probe in that
+//! second. It is split into colored bands, network at the bottom, then the
+//! RPC layer, then the metadata path, so that the eye sees at once which
+//! layer a slow second belongs to.
+//!
+//! The graph is drawn with the block characters `▁▂▃▄▅▆▇█`, which fill a
+//! character cell from the bottom in eighths. That gives eight levels of
+//! height per row of text. A cell has one character and so only two colors,
+//! one for the character and one behind it. [`choose_fill`] decides what to
+//! draw when more than two things meet in a cell.
+//!
+//! Two kinds of second must never look like a latency of zero. A second
+//! without any sample yet is left blank. A second whose probes went
+//! unanswered gets a red `×`.
+
+use std::time::Duration;
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+
+use crate::history::{Band, Column};
+use crate::ui::theme::Theme;
+
+/// The characters that fill a cell from the bottom, by the number of eighths
+/// they fill.
+const BLOCKS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+
+/// Number of levels the block characters give one cell.
+const EIGHTHS: f64 = 8.0;
+
+/// The mark of a second whose probes went unanswered.
+pub const UNANSWERED_MARK: &str = "×";
+
+/// A share of a cell below this is rounding noise from the arithmetic, not a
+/// layer.
+const NEGLIGIBLE_SHARE: f64 = 1e-9;
+
+/// One of the things that can be seen in a cell of the graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layer {
+    /// A band of the column.
+    Band(Band),
+    /// The empty space above the column.
+    Background,
+}
+
+/// How much of one cell a layer covers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Coverage {
+    /// The layer.
+    pub layer: Layer,
+    /// The share of the cell's height it covers, between 0 and 1.
+    pub share: f64,
+}
+
+/// What is drawn in one cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellFill {
+    /// The whole cell shows one layer.
+    Whole(Layer),
+    /// The cell shows two layers, one above the other.
+    Split {
+        /// The layer in the lower part of the cell.
+        lower: Layer,
+        /// The layer in the upper part of the cell.
+        upper: Layer,
+        /// How many eighths of the cell the lower layer fills, from 1 to 7.
+        lower_eighths: u8,
+    },
+}
+
+/// Decides what to draw in a cell that the given layers share. `layers` is
+/// in stacking order, bottom first.
+///
+/// A cell can show two layers, as a block character in one color on a
+/// background of another. Usually that is enough: most cells lie inside one
+/// band, and the rest contain one edge between two layers. But when the
+/// bands are thin, a single cell can contain a piece of the network band, a
+/// piece of the RPC band and a piece of the metadata band, and the empty
+/// space above them as well.
+///
+/// The rule then is to draw the two layers that cover the most of the cell,
+/// in their order. A layer that is left out covers the least of the cell,
+/// so leaving it out changes the picture the least. If two layers cover
+/// equally much, the lower one is kept, so the result never depends on
+/// chance.
+///
+/// The room of a layer that is left out goes to the drawn layer next to it:
+///
+/// - Below the lower drawn layer, it goes to that layer.
+/// - Above the upper drawn layer, it goes to that layer.
+/// - Between the two, it is shared equally. But if the upper drawn layer is
+///   the background, the lower one takes all of it. The empty space above a
+///   column never grows, so the column keeps its height, which is the
+///   latency the graph is there to show.
+///
+/// The edge between the two drawn layers is then rounded to the nearest
+/// eighth of the cell. If that puts it at the bottom or the top of the
+/// cell, the cell shows one layer only.
+pub fn choose_fill(layers: &[Coverage]) -> CellFill {
+    let mut present: Vec<(usize, Coverage)> = Vec::new();
+    for (position, coverage) in layers.iter().enumerate() {
+        if coverage.share > NEGLIGIBLE_SHARE {
+            present.push((position, *coverage));
+        }
+    }
+    // The sort is stable, so of two layers with the same share the one that
+    // is lower in the stack stays in front.
+    present.sort_by(|first, second| second.1.share.total_cmp(&first.1.share));
+
+    match present.as_slice() {
+        [] => CellFill::Whole(Layer::Background),
+        [only] => CellFill::Whole(only.1.layer),
+        [largest, second_largest, ..] => {
+            let lower_position = largest.0.min(second_largest.0);
+            let upper_position = largest.0.max(second_largest.0);
+            split_at_positions(layers, lower_position, upper_position)
+        }
+    }
+}
+
+/// Divides a cell between the layers at two positions of the stack, giving
+/// them the room of the layers that are left out as [`choose_fill`]
+/// describes.
+fn split_at_positions(
+    layers: &[Coverage],
+    lower_position: usize,
+    upper_position: usize,
+) -> CellFill {
+    let lower = layers[lower_position].layer;
+    let upper = layers[upper_position].layer;
+
+    let mut up_to_lower = 0.0;
+    for coverage in &layers[..=lower_position] {
+        up_to_lower += coverage.share;
+    }
+    let mut between = 0.0;
+    for coverage in &layers[lower_position + 1..upper_position] {
+        between += coverage.share;
+    }
+    let share_of_between_for_lower = if upper == Layer::Background { 1.0 } else { 0.5 };
+    let edge = up_to_lower + between * share_of_between_for_lower;
+
+    let eighths = (edge * EIGHTHS).round();
+    if eighths < 1.0 {
+        CellFill::Whole(upper)
+    } else if eighths >= EIGHTHS {
+        CellFill::Whole(lower)
+    } else {
+        CellFill::Split {
+            lower,
+            upper,
+            // The value is a whole number from 1 to 7 here.
+            lower_eighths: eighths as u8,
+        }
+    }
+}
+
+/// Returns how much of the cell in row `row`, counted from the bottom, each
+/// layer of `column` covers. The layers are in stacking order, bottom first.
+///
+/// The graph is `rows` cells high and its top stands for `scale_top`.
+pub fn cell_coverage(column: &Column, row: u16, rows: u16, scale_top: Duration) -> Vec<Coverage> {
+    let cell_height = scale_top.as_secs_f64() / f64::from(rows);
+    let cell_bottom = cell_height * f64::from(row);
+    let cell_top = cell_bottom + cell_height;
+
+    let mut layers = Vec::new();
+    let mut covered = 0.0;
+    let mut segment_bottom = 0.0;
+    for segment in &column.segments {
+        let segment_top = segment_bottom + segment.thickness.as_secs_f64();
+        let overlap = segment_top.min(cell_top) - segment_bottom.max(cell_bottom);
+        if overlap > 0.0 {
+            let share = overlap / cell_height;
+            covered += share;
+            layers.push(Coverage {
+                layer: Layer::Band(segment.band),
+                share,
+            });
+        }
+        segment_bottom = segment_top;
+    }
+    layers.push(Coverage {
+        layer: Layer::Background,
+        share: (1.0 - covered).max(0.0),
+    });
+    layers
+}
+
+/// Draws the columns into `area`, the oldest at the left edge, one cell wide
+/// each. The top of the area stands for a latency of `scale_top`.
+///
+/// Columns that do not fit in the width of the area are not drawn, so the
+/// caller passes as many as it has room for.
+pub fn render(
+    area: Rect,
+    buffer: &mut Buffer,
+    columns: &[Column],
+    scale_top: Duration,
+    theme: &Theme,
+) {
+    if area.height == 0 || scale_top.is_zero() {
+        return;
+    }
+    for (x, column) in (area.x..area.right()).zip(columns) {
+        render_column(area, x, buffer, column, scale_top, theme);
+    }
+}
+
+fn render_column(
+    area: Rect,
+    x: u16,
+    buffer: &mut Buffer,
+    column: &Column,
+    scale_top: Duration,
+    theme: &Theme,
+) {
+    for row in 0..area.height {
+        let coverage = cell_coverage(column, row, area.height, scale_top);
+        let fill = choose_fill(&coverage);
+        let y = area.bottom() - 1 - row;
+        paint_fill(buffer, x, y, fill, theme);
+    }
+
+    let lowest_cell_is_empty =
+        lowest_row_fill(column, area.height, scale_top) == CellFill::Whole(Layer::Background);
+    if let (Some(lowest_segment), true) = (column.segments.first(), lowest_cell_is_empty) {
+        // The column has a latency, but one too small for the scale to
+        // show. An empty column would say that there is no data, so the
+        // column gets the smallest mark there is.
+        paint_smallest_mark(buffer, x, area.bottom() - 1, lowest_segment.band, theme);
+    }
+
+    if column.is_unanswered {
+        let row = unanswered_mark_row(column, area.height, scale_top);
+        let y = area.bottom() - 1 - row;
+        set_cell(buffer, x, y, UNANSWERED_MARK, theme.lost_style());
+    }
+}
+
+fn lowest_row_fill(column: &Column, rows: u16, scale_top: Duration) -> CellFill {
+    choose_fill(&cell_coverage(column, 0, rows, scale_top))
+}
+
+/// Returns the row, counted from the bottom, for the mark of an unanswered
+/// second: the first row above everything the column shows. That is the
+/// baseline if no probe was answered at all.
+///
+/// In a graph too low to have a row free, the mark replaces the top of the
+/// column. That the deepest probe went unanswered matters more than the
+/// exact height of what the shallower probes measured.
+fn unanswered_mark_row(column: &Column, rows: u16, scale_top: Duration) -> u16 {
+    if column.segments.is_empty() {
+        return 0;
+    }
+    let height_in_rows = column.height().as_secs_f64() / scale_top.as_secs_f64() * f64::from(rows);
+    // Even the smallest latency occupies the lowest row, by the smallest
+    // mark. The value is at most `rows`, so the conversion cannot truncate.
+    let occupied_rows = height_in_rows.ceil().max(1.0) as u16;
+    occupied_rows.min(rows - 1)
+}
+
+fn paint_fill(buffer: &mut Buffer, x: u16, y: u16, fill: CellFill, theme: &Theme) {
+    match fill {
+        CellFill::Whole(Layer::Background) => {}
+        CellFill::Whole(Layer::Band(band)) => paint_whole_cell(buffer, x, y, band, theme),
+        CellFill::Split {
+            lower,
+            upper,
+            lower_eighths,
+        } => paint_split_cell(buffer, x, y, lower, upper, lower_eighths, theme),
+    }
+}
+
+fn paint_whole_cell(buffer: &mut Buffer, x: u16, y: u16, band: Band, theme: &Theme) {
+    if theme.is_monochrome() {
+        set_cell(buffer, x, y, Theme::band_shade(band), Style::new());
+    } else {
+        let full_block = BLOCKS[BLOCKS.len() - 1];
+        set_cell(buffer, x, y, full_block, theme.band_style(band));
+    }
+}
+
+fn paint_split_cell(
+    buffer: &mut Buffer,
+    x: u16,
+    y: u16,
+    lower: Layer,
+    upper: Layer,
+    lower_eighths: u8,
+    theme: &Theme,
+) {
+    if theme.is_monochrome() {
+        // Without color a cell can show one layer only, so it shows the one
+        // that covers more of it. The graph then has one level per row
+        // instead of eight.
+        let lower_covers_more = f64::from(lower_eighths) >= EIGHTHS / 2.0;
+        let shown = if lower_covers_more { lower } else { upper };
+        if let Layer::Band(band) = shown {
+            set_cell(buffer, x, y, Theme::band_shade(band), Style::new());
+        }
+        return;
+    }
+
+    let mut style = Style::new();
+    if let Layer::Band(band) = lower {
+        style = style.fg(theme.band_color(band));
+    }
+    if let Layer::Band(band) = upper {
+        style = style.bg(theme.band_color(band));
+    }
+    set_cell(buffer, x, y, BLOCKS[usize::from(lower_eighths)], style);
+}
+
+fn paint_smallest_mark(buffer: &mut Buffer, x: u16, y: u16, band: Band, theme: &Theme) {
+    if theme.is_monochrome() {
+        set_cell(buffer, x, y, Theme::band_shade(band), Style::new());
+    } else {
+        set_cell(buffer, x, y, BLOCKS[1], theme.band_style(band));
+    }
+}
+
+/// Writes one cell. A position outside the buffer is ignored, so drawing
+/// never panics on a terminal that has just become smaller.
+fn set_cell(buffer: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
+    if let Some(cell) = buffer.cell_mut((x, y)) {
+        cell.set_symbol(symbol);
+        cell.set_style(style);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::style::Color;
+
+    use super::*;
+    use crate::history::Segment;
+    use crate::ui::theme::ColorMode;
+
+    const NETWORK: Layer = Layer::Band(Band::Network);
+    const RPC: Layer = Layer::Band(Band::Rpc);
+    const METADATA: Layer = Layer::Band(Band::Metadata);
+
+    fn coverage(layer: Layer, share: f64) -> Coverage {
+        Coverage { layer, share }
+    }
+
+    fn column(segments: &[(Band, u64)]) -> Column {
+        Column {
+            segments: segments
+                .iter()
+                .map(|&(band, micros)| Segment {
+                    band,
+                    thickness: Duration::from_micros(micros),
+                })
+                .collect(),
+            is_unanswered: false,
+        }
+    }
+
+    fn unanswered(mut column: Column) -> Column {
+        column.is_unanswered = true;
+        column
+    }
+
+    /// Draws the columns into a buffer of their number by `rows` cells with
+    /// a scale that tops out at `scale_top_micros`.
+    fn draw(columns: &[Column], rows: u16, scale_top_micros: u64, mode: ColorMode) -> Buffer {
+        let area = Rect::new(0, 0, columns.len() as u16, rows);
+        let mut buffer = Buffer::empty(area);
+        render(
+            area,
+            &mut buffer,
+            columns,
+            Duration::from_micros(scale_top_micros),
+            &Theme::new(mode),
+        );
+        buffer
+    }
+
+    /// Returns the symbols of one column of the buffer, bottom row first.
+    fn symbols_from_the_bottom(buffer: &Buffer, x: u16) -> Vec<String> {
+        let area = *buffer.area();
+        (0..area.height)
+            .rev()
+            .map(|y| buffer[(x, y)].symbol().to_string())
+            .collect()
+    }
+
+    fn color_of(band: Band) -> Color {
+        Theme::new(ColorMode::TrueColor).band_color(band)
+    }
+
+    // The choice of what a cell shows.
+
+    #[test]
+    fn a_cell_inside_one_band_shows_that_band() {
+        assert_eq!(
+            choose_fill(&[coverage(RPC, 1.0), coverage(Layer::Background, 0.0)]),
+            CellFill::Whole(RPC)
+        );
+    }
+
+    #[test]
+    fn an_empty_cell_is_background() {
+        assert_eq!(
+            choose_fill(&[coverage(Layer::Background, 1.0)]),
+            CellFill::Whole(Layer::Background)
+        );
+        assert_eq!(choose_fill(&[]), CellFill::Whole(Layer::Background));
+    }
+
+    #[test]
+    fn two_layers_split_the_cell_at_the_nearest_eighth() {
+        // Three eighths are 0.375, and 0.4 is nearer to that than to a half.
+        assert_eq!(
+            choose_fill(&[coverage(NETWORK, 0.4), coverage(RPC, 0.6)]),
+            CellFill::Split {
+                lower: NETWORK,
+                upper: RPC,
+                lower_eighths: 3,
+            }
+        );
+        // The top of a column: a band below, the background above.
+        assert_eq!(
+            choose_fill(&[coverage(METADATA, 0.75), coverage(Layer::Background, 0.25)]),
+            CellFill::Split {
+                lower: METADATA,
+                upper: Layer::Background,
+                lower_eighths: 6,
+            }
+        );
+    }
+
+    #[test]
+    fn a_sliver_that_rounds_to_nothing_is_not_drawn() {
+        // 0.05 of a cell is less than half an eighth.
+        assert_eq!(
+            choose_fill(&[coverage(NETWORK, 0.05), coverage(RPC, 0.95)]),
+            CellFill::Whole(RPC)
+        );
+        assert_eq!(
+            choose_fill(&[coverage(NETWORK, 0.95), coverage(RPC, 0.05)]),
+            CellFill::Whole(NETWORK)
+        );
+    }
+
+    #[test]
+    fn of_three_layers_the_two_largest_are_drawn_in_their_order() {
+        // The RPC band in the middle is the thinnest and is left out. The
+        // other two cover the cell in equal shares, so they split it in half.
+        assert_eq!(
+            choose_fill(&[
+                coverage(NETWORK, 0.4),
+                coverage(RPC, 0.2),
+                coverage(METADATA, 0.4),
+            ]),
+            CellFill::Split {
+                lower: NETWORK,
+                upper: METADATA,
+                lower_eighths: 4,
+            }
+        );
+        // Here the network band at the bottom is the thinnest. The RPC band
+        // above it takes its room and reaches up to 0.4, which is nearest
+        // to three eighths.
+        assert_eq!(
+            choose_fill(&[
+                coverage(NETWORK, 0.1),
+                coverage(RPC, 0.3),
+                coverage(METADATA, 0.6),
+            ]),
+            CellFill::Split {
+                lower: RPC,
+                upper: METADATA,
+                lower_eighths: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn the_background_counts_as_a_layer_when_four_meet() {
+        // Three thin bands and mostly empty space: the background and the
+        // largest band are drawn. The band takes the room of the other two,
+        // so the column still ends at 0.4 of the cell, which is nearest to
+        // three eighths.
+        assert_eq!(
+            choose_fill(&[
+                coverage(NETWORK, 0.1),
+                coverage(RPC, 0.2),
+                coverage(METADATA, 0.1),
+                coverage(Layer::Background, 0.6),
+            ]),
+            CellFill::Split {
+                lower: RPC,
+                upper: Layer::Background,
+                lower_eighths: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn of_equal_layers_the_lower_ones_are_kept() {
+        // The metadata band on top is left out, and the RPC band below it
+        // takes its room. The network band keeps its third of the cell,
+        // which is nearest to three eighths.
+        let third = 1.0 / 3.0;
+        assert_eq!(
+            choose_fill(&[
+                coverage(NETWORK, third),
+                coverage(RPC, third),
+                coverage(METADATA, third),
+            ]),
+            CellFill::Split {
+                lower: NETWORK,
+                upper: RPC,
+                lower_eighths: 3,
+            }
+        );
+    }
+
+    #[test]
+    fn a_column_keeps_its_height_when_its_thin_bands_share_a_cell() {
+        // A healthy endpoint on a coarse scale: network 0.18, RPC 0.10 and
+        // metadata 0.34 of the cell, and empty space above. The background
+        // and the metadata band are the largest. The column still ends at
+        // 0.62 of the cell, five eighths, and is not drawn shorter because
+        // two of its bands cannot be shown.
+        assert_eq!(
+            choose_fill(&[
+                coverage(NETWORK, 0.18),
+                coverage(RPC, 0.10),
+                coverage(METADATA, 0.34),
+                coverage(Layer::Background, 0.38),
+            ]),
+            CellFill::Split {
+                lower: METADATA,
+                upper: Layer::Background,
+                lower_eighths: 5,
+            }
+        );
+    }
+
+    #[test]
+    fn a_band_left_out_between_two_drawn_bands_is_shared_between_them() {
+        // The RPC band in the middle has 0.25 of the cell. Half of it goes
+        // to each neighbour, so the edge is at 0.25 + 0.125, three eighths.
+        assert_eq!(
+            choose_fill(&[
+                coverage(NETWORK, 0.25),
+                coverage(RPC, 0.25),
+                coverage(METADATA, 0.5),
+            ]),
+            CellFill::Split {
+                lower: NETWORK,
+                upper: METADATA,
+                lower_eighths: 3,
+            }
+        );
+    }
+
+    // How much of a cell each layer covers.
+
+    #[test]
+    fn coverage_follows_the_stack_through_the_rows() {
+        // Four rows and a scale of 2000: each row is 500 high. The column is
+        // network 250, RPC 500, metadata 500, and ends at 1250.
+        let column = column(&[
+            (Band::Network, 250),
+            (Band::Rpc, 500),
+            (Band::Metadata, 500),
+        ]);
+        let scale_top = Duration::from_micros(2000);
+        let shares = |row: u16| -> Vec<(Layer, f64)> {
+            cell_coverage(&column, row, 4, scale_top)
+                .iter()
+                .map(|coverage| (coverage.layer, (coverage.share * 1000.0).round() / 1000.0))
+                .collect()
+        };
+        // Row 0 is 0 to 500: all of the network band, half of the RPC band.
+        assert_eq!(
+            shares(0),
+            [(NETWORK, 0.5), (RPC, 0.5), (Layer::Background, 0.0)]
+        );
+        // Row 1 is 500 to 1000: the rest of RPC, then metadata.
+        assert_eq!(
+            shares(1),
+            [(RPC, 0.5), (METADATA, 0.5), (Layer::Background, 0.0)]
+        );
+        // Row 2 is 1000 to 1500: metadata up to 1250, then nothing.
+        assert_eq!(shares(2), [(METADATA, 0.5), (Layer::Background, 0.5)]);
+        assert_eq!(shares(3), [(Layer::Background, 1.0)]);
+    }
+
+    // The drawn cells.
+
+    #[test]
+    fn a_column_is_drawn_as_colored_blocks_from_the_bottom() {
+        // The column of the test above. Each cell has two layers in equal
+        // shares, so each is a half block: the lower layer is the character
+        // and the upper layer is behind it.
+        let buffer = draw(
+            &[column(&[
+                (Band::Network, 250),
+                (Band::Rpc, 500),
+                (Band::Metadata, 500),
+            ])],
+            4,
+            2000,
+            ColorMode::TrueColor,
+        );
+        assert_eq!(symbols_from_the_bottom(&buffer, 0), ["▄", "▄", "▄", " "]);
+
+        let bottom = &buffer[(0, 3)];
+        assert_eq!(bottom.fg, color_of(Band::Network));
+        assert_eq!(bottom.bg, color_of(Band::Rpc));
+        let second = &buffer[(0, 2)];
+        assert_eq!(second.fg, color_of(Band::Rpc));
+        assert_eq!(second.bg, color_of(Band::Metadata));
+        // The top of the column has the empty background behind it.
+        let third = &buffer[(0, 1)];
+        assert_eq!(third.fg, color_of(Band::Metadata));
+        assert_eq!(third.bg, Color::Reset);
+    }
+
+    #[test]
+    fn three_bands_in_one_cell_show_the_two_largest() {
+        // One row with a scale of 1000. Network 100, RPC 300 and metadata
+        // 600 all fall into the one cell and fill it. The network band is
+        // the smallest and is left out. The RPC band takes its room and
+        // reaches up to 0.4 of the cell, which is nearest to three eighths.
+        let buffer = draw(
+            &[column(&[
+                (Band::Network, 100),
+                (Band::Rpc, 300),
+                (Band::Metadata, 600),
+            ])],
+            1,
+            1000,
+            ColorMode::TrueColor,
+        );
+        let cell = &buffer[(0, 0)];
+        assert_eq!(cell.symbol(), "▃");
+        assert_eq!(cell.fg, color_of(Band::Rpc));
+        assert_eq!(cell.bg, color_of(Band::Metadata));
+    }
+
+    #[test]
+    fn full_cells_are_full_blocks_in_the_color_of_their_band() {
+        // Two rows of 500 each: the network band fills the lower one and
+        // the RPC band the upper one.
+        let buffer = draw(
+            &[column(&[(Band::Network, 500), (Band::Rpc, 500)])],
+            2,
+            1000,
+            ColorMode::TrueColor,
+        );
+        assert_eq!(symbols_from_the_bottom(&buffer, 0), ["█", "█"]);
+        assert_eq!(buffer[(0, 1)].fg, color_of(Band::Network));
+        assert_eq!(buffer[(0, 0)].fg, color_of(Band::Rpc));
+    }
+
+    #[test]
+    fn columns_are_drawn_left_to_right_and_blank_seconds_stay_blank() {
+        let buffer = draw(
+            &[
+                column(&[(Band::Network, 1000)]),
+                Column::default(),
+                column(&[(Band::Network, 500)]),
+            ],
+            2,
+            1000,
+            ColorMode::TrueColor,
+        );
+        assert_eq!(symbols_from_the_bottom(&buffer, 0), ["█", "█"]);
+        // A second without data draws nothing at all, not a low column.
+        assert_eq!(symbols_from_the_bottom(&buffer, 1), [" ", " "]);
+        assert_eq!(symbols_from_the_bottom(&buffer, 2), ["█", " "]);
+    }
+
+    #[test]
+    fn a_second_with_every_probe_lost_is_a_red_mark_on_the_baseline() {
+        let buffer = draw(
+            &[unanswered(Column::default())],
+            4,
+            1000,
+            ColorMode::TrueColor,
+        );
+        assert_eq!(symbols_from_the_bottom(&buffer, 0), ["×", " ", " ", " "]);
+        assert_eq!(
+            Some(buffer[(0, 3)].fg),
+            Theme::new(ColorMode::TrueColor).lost_style().fg
+        );
+    }
+
+    #[test]
+    fn an_unanswered_second_keeps_what_was_measured_and_is_marked_above_it() {
+        // The handshake took 600 of a scale of 2000 in four rows: one full
+        // row and a fifth of the next, which rounds to two eighths. The
+        // mark goes in the first row above that.
+        let buffer = draw(
+            &[unanswered(column(&[(Band::Network, 600)]))],
+            4,
+            2000,
+            ColorMode::TrueColor,
+        );
+        assert_eq!(symbols_from_the_bottom(&buffer, 0), ["█", "▂", "×", " "]);
+    }
+
+    #[test]
+    fn the_unanswered_mark_replaces_the_top_when_no_row_is_free() {
+        let buffer = draw(
+            &[unanswered(column(&[(Band::Network, 1000)]))],
+            2,
+            1000,
+            ColorMode::TrueColor,
+        );
+        assert_eq!(symbols_from_the_bottom(&buffer, 0), ["█", "×"]);
+    }
+
+    #[test]
+    fn a_latency_too_small_for_the_scale_is_still_visible() {
+        // 10 of a scale of 100,000 is far less than half an eighth of the
+        // lowest row. A blank column would claim there is no data.
+        let buffer = draw(
+            &[column(&[(Band::Network, 4), (Band::Rpc, 6)])],
+            4,
+            100_000,
+            ColorMode::TrueColor,
+        );
+        assert_eq!(symbols_from_the_bottom(&buffer, 0), ["▁", " ", " ", " "]);
+        assert_eq!(buffer[(0, 3)].fg, color_of(Band::Network));
+    }
+
+    #[test]
+    fn without_color_each_band_has_its_own_character() {
+        // Three rows of 500: network fills the first, RPC the second, and
+        // metadata covers 0.8 of the third.
+        let buffer = draw(
+            &[
+                column(&[
+                    (Band::Network, 500),
+                    (Band::Rpc, 500),
+                    (Band::Metadata, 400),
+                ]),
+                column(&[(Band::Unknown, 500), (Band::Metadata, 100)]),
+                unanswered(Column::default()),
+                column(&[(Band::Network, 1)]),
+            ],
+            3,
+            1500,
+            ColorMode::Monochrome,
+        );
+        assert_eq!(symbols_from_the_bottom(&buffer, 0), ["░", "▒", "▓"]);
+        // The metadata band covers only a fifth of the second row here,
+        // which is less than half, so that cell stays empty.
+        assert_eq!(symbols_from_the_bottom(&buffer, 1), ["?", " ", " "]);
+        assert_eq!(symbols_from_the_bottom(&buffer, 2), ["×", " ", " "]);
+        // A tiny latency still shows as its band's character.
+        assert_eq!(symbols_from_the_bottom(&buffer, 3), ["░", " ", " "]);
+        for cell in buffer.content() {
+            assert_eq!(cell.fg, Color::Reset);
+            assert_eq!(cell.bg, Color::Reset);
+        }
+    }
+
+    #[test]
+    fn drawing_into_an_area_of_no_size_does_nothing() {
+        let columns = [column(&[(Band::Network, 500)])];
+        let theme = Theme::new(ColorMode::TrueColor);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 4, 4));
+        let scale_top = Duration::from_micros(1000);
+        render(
+            Rect::new(0, 0, 0, 4),
+            &mut buffer,
+            &columns,
+            scale_top,
+            &theme,
+        );
+        render(
+            Rect::new(0, 0, 4, 0),
+            &mut buffer,
+            &columns,
+            scale_top,
+            &theme,
+        );
+        assert_eq!(buffer, Buffer::empty(Rect::new(0, 0, 4, 4)));
+    }
+
+    #[test]
+    fn columns_beyond_the_width_of_the_area_are_left_out() {
+        let columns = vec![column(&[(Band::Network, 1000)]); 5];
+        let area = Rect::new(1, 0, 2, 1);
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 5, 1));
+        render(
+            area,
+            &mut buffer,
+            &columns,
+            Duration::from_micros(1000),
+            &Theme::new(ColorMode::TrueColor),
+        );
+        let symbols: Vec<&str> = buffer.content().iter().map(|cell| cell.symbol()).collect();
+        assert_eq!(symbols, [" ", "█", "█", " ", " "]);
+    }
+}

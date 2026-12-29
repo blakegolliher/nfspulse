@@ -12,6 +12,11 @@ ctrlc = { version = "3.5", features = ["termination"] }
 # The default features add file serialization and a concurrent recorder, and
 # with them several crates. This tool only records and reads percentiles.
 hdrhistogram = { version = "7.6", default-features = false }
+# The default features add a calendar widget, layout macros and a layout
+# cache, none of which the UI uses. `crossterm` is the terminal backend.
+# Keyboard events come from `ratatui::crossterm`, which is the crossterm
+# version ratatui itself uses, so there is no separate entry to keep in step.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 # `event` provides `poll` with a nanosecond timeout. See `src/prober.rs` for
 # the measurement that made it necessary.
 rustix = { version = "1.1", features = ["event"] }

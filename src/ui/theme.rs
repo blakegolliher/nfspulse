@@ -1,0 +1,255 @@
+//! The colors and characters of the display.
+//!
+//! Color is never the only signal on screen. The numbers and the labels say
+//! the same thing in text, and with `NO_COLOR` set each band of the graph is
+//! drawn with a character of its own instead.
+
+use std::env;
+
+use ratatui::style::{Color, Style};
+
+use crate::history::Band;
+
+/// How many colors the display uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorMode {
+    /// The exact colors of the design, for terminals with 24-bit color.
+    TrueColor,
+    /// The nearest of the 16 colors every color terminal has.
+    Ansi16,
+    /// No color at all.
+    Monochrome,
+}
+
+impl ColorMode {
+    /// Reads the color mode from the environment of the process.
+    pub fn from_environment() -> Self {
+        let no_color = env::var("NO_COLOR").ok();
+        let colorterm = env::var("COLORTERM").ok();
+        Self::from_variables(no_color.as_deref(), colorterm.as_deref())
+    }
+
+    /// Decides the color mode from the values of the `NO_COLOR` and
+    /// `COLORTERM` environment variables, where `None` is an unset variable.
+    ///
+    /// `NO_COLOR` follows the convention of <https://no-color.org>: any value
+    /// but the empty string turns color off. `COLORTERM` is how terminals
+    /// announce 24-bit color. A terminal that does not announce it gets the
+    /// 16 colors, which are safe everywhere.
+    pub fn from_variables(no_color: Option<&str>, colorterm: Option<&str>) -> Self {
+        if no_color.is_some_and(|value| !value.is_empty()) {
+            return ColorMode::Monochrome;
+        }
+        match colorterm {
+            Some("truecolor" | "24bit") => ColorMode::TrueColor,
+            _ => ColorMode::Ansi16,
+        }
+    }
+}
+
+/// Color of the network band.
+const NETWORK_COLOR: Color = Color::Rgb(0x2A, 0x7F, 0x9E);
+
+/// Color of the RPC band, and of warnings.
+const RPC_COLOR: Color = Color::Rgb(0xFF, 0x9A, 0x3D);
+
+/// Color of the metadata band, and of the title.
+const METADATA_COLOR: Color = Color::Rgb(0x2D, 0xD4, 0xE0);
+
+/// Color of everything that says a probe was lost.
+const LOST_COLOR: Color = Color::Rgb(0xF8, 0x51, 0x49);
+
+/// Color of latency that cannot be given to one layer, and of the axis. It
+/// is a gray, so that it does not pass for any of the three layers.
+const NEUTRAL_COLOR: Color = Color::Rgb(0x6E, 0x76, 0x81);
+
+/// The look of the display in one color mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Theme {
+    mode: ColorMode,
+}
+
+impl Theme {
+    /// Creates the theme for a color mode.
+    pub fn new(mode: ColorMode) -> Self {
+        Self { mode }
+    }
+
+    /// Returns true if the display must do without color.
+    pub fn is_monochrome(&self) -> bool {
+        self.mode == ColorMode::Monochrome
+    }
+
+    /// Returns the color of a band of the graph. Without color every band
+    /// has the terminal's own text color, and
+    /// [`Theme::band_shade`] tells them apart.
+    pub fn band_color(&self, band: Band) -> Color {
+        match (self.mode, band) {
+            (ColorMode::Monochrome, _) => Color::Reset,
+            (ColorMode::TrueColor, Band::Network) => NETWORK_COLOR,
+            (ColorMode::TrueColor, Band::Rpc) => RPC_COLOR,
+            (ColorMode::TrueColor, Band::Metadata) => METADATA_COLOR,
+            (ColorMode::TrueColor, Band::Unknown) => NEUTRAL_COLOR,
+            (ColorMode::Ansi16, Band::Network) => Color::Blue,
+            (ColorMode::Ansi16, Band::Rpc) => Color::Yellow,
+            (ColorMode::Ansi16, Band::Metadata) => Color::Cyan,
+            (ColorMode::Ansi16, Band::Unknown) => Color::DarkGray,
+        }
+    }
+
+    /// Returns the character that fills a cell of a band when there is no
+    /// color to tell the bands apart. The three layers get denser from the
+    /// bottom of the stack to the top.
+    pub fn band_shade(band: Band) -> &'static str {
+        match band {
+            Band::Network => "░",
+            Band::Rpc => "▒",
+            Band::Metadata => "▓",
+            Band::Unknown => "?",
+        }
+    }
+
+    /// Returns the style of text in a band's color, as in the legend.
+    pub fn band_style(&self, band: Band) -> Style {
+        self.foreground(self.band_color(band))
+    }
+
+    /// Returns the style of the title line.
+    pub fn title_style(&self) -> Style {
+        match self.mode {
+            ColorMode::TrueColor => self.foreground(METADATA_COLOR),
+            ColorMode::Ansi16 => self.foreground(Color::Cyan),
+            ColorMode::Monochrome => Style::new(),
+        }
+    }
+
+    /// Returns the style of everything that says a probe was lost or an
+    /// endpoint is down.
+    pub fn lost_style(&self) -> Style {
+        match self.mode {
+            ColorMode::TrueColor => self.foreground(LOST_COLOR),
+            ColorMode::Ansi16 => self.foreground(Color::Red),
+            ColorMode::Monochrome => Style::new(),
+        }
+    }
+
+    /// Returns the style of warnings.
+    pub fn warning_style(&self) -> Style {
+        match self.mode {
+            ColorMode::TrueColor => self.foreground(RPC_COLOR),
+            ColorMode::Ansi16 => self.foreground(Color::Yellow),
+            ColorMode::Monochrome => Style::new(),
+        }
+    }
+
+    /// Returns the style of the parts that should stay in the background:
+    /// the axis and the frames.
+    pub fn muted_style(&self) -> Style {
+        match self.mode {
+            ColorMode::TrueColor => self.foreground(NEUTRAL_COLOR),
+            ColorMode::Ansi16 => self.foreground(Color::DarkGray),
+            ColorMode::Monochrome => Style::new(),
+        }
+    }
+
+    fn foreground(&self, color: Color) -> Style {
+        if self.is_monochrome() {
+            Style::new()
+        } else {
+            Style::new().fg(color)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_color_wins_over_everything_else() {
+        assert_eq!(
+            ColorMode::from_variables(Some("1"), Some("truecolor")),
+            ColorMode::Monochrome
+        );
+        // Any value counts, as the convention says.
+        assert_eq!(
+            ColorMode::from_variables(Some("false"), None),
+            ColorMode::Monochrome
+        );
+    }
+
+    #[test]
+    fn an_empty_no_color_is_ignored() {
+        assert_eq!(
+            ColorMode::from_variables(Some(""), Some("truecolor")),
+            ColorMode::TrueColor
+        );
+    }
+
+    #[test]
+    fn full_color_needs_the_terminal_to_announce_it() {
+        assert_eq!(
+            ColorMode::from_variables(None, Some("truecolor")),
+            ColorMode::TrueColor
+        );
+        assert_eq!(
+            ColorMode::from_variables(None, Some("24bit")),
+            ColorMode::TrueColor
+        );
+        assert_eq!(ColorMode::from_variables(None, None), ColorMode::Ansi16);
+        assert_eq!(
+            ColorMode::from_variables(None, Some("yes")),
+            ColorMode::Ansi16
+        );
+    }
+
+    #[test]
+    fn the_design_colors_are_used_with_full_color() {
+        let theme = Theme::new(ColorMode::TrueColor);
+        assert_eq!(
+            theme.band_color(Band::Network),
+            Color::Rgb(0x2A, 0x7F, 0x9E)
+        );
+        assert_eq!(theme.band_color(Band::Rpc), Color::Rgb(0xFF, 0x9A, 0x3D));
+        assert_eq!(
+            theme.band_color(Band::Metadata),
+            Color::Rgb(0x2D, 0xD4, 0xE0)
+        );
+        assert_eq!(
+            theme.lost_style(),
+            Style::new().fg(Color::Rgb(0xF8, 0x51, 0x49))
+        );
+        // The title shares the metadata color, and warnings the RPC color.
+        assert_eq!(theme.title_style(), theme.band_style(Band::Metadata));
+        assert_eq!(theme.warning_style(), theme.band_style(Band::Rpc));
+    }
+
+    #[test]
+    fn the_sixteen_color_bands_are_all_different() {
+        let theme = Theme::new(ColorMode::Ansi16);
+        let bands = [Band::Network, Band::Rpc, Band::Metadata, Band::Unknown];
+        for (index, first) in bands.iter().enumerate() {
+            for second in &bands[index + 1..] {
+                assert_ne!(theme.band_color(*first), theme.band_color(*second));
+            }
+        }
+    }
+
+    #[test]
+    fn without_color_no_style_sets_one_and_every_band_has_its_own_character() {
+        let theme = Theme::new(ColorMode::Monochrome);
+        assert!(theme.is_monochrome());
+        assert_eq!(theme.band_style(Band::Rpc), Style::new());
+        assert_eq!(theme.lost_style(), Style::new());
+        assert_eq!(theme.title_style(), Style::new());
+        assert_eq!(theme.warning_style(), Style::new());
+        assert_eq!(theme.muted_style(), Style::new());
+
+        let bands = [Band::Network, Band::Rpc, Band::Metadata, Band::Unknown];
+        for (index, first) in bands.iter().enumerate() {
+            for second in &bands[index + 1..] {
+                assert_ne!(Theme::band_shade(*first), Theme::band_shade(*second));
+            }
+        }
+    }
+}

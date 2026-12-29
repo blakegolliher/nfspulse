@@ -38,8 +38,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
 
-use crate::connection;
-use crate::connection::SourcePort;
+use crate::connection::{Connector, SourcePort};
 use crate::endpoint::EndpointId;
 use crate::event;
 use crate::event::{Event, LinkState, ReceiverGone};
@@ -177,6 +176,9 @@ struct Prober {
     /// same handle for the same directory.
     root_handle: Option<FileHandle>,
     xids: XidSequence,
+    /// Opens the connection again whenever it fails, each time from a
+    /// different source port than before.
+    connector: Connector,
     link: Link,
     /// How long to wait before the next attempt to connect; see
     /// [`Prober::go_down`].
@@ -213,6 +215,12 @@ impl Prober {
             getattr_count,
         );
 
+        let mut connector =
+            Connector::new(settings.address, settings.timeout, settings.source_port);
+        if let Some(stream) = &connection {
+            connector.avoid_source_port_of(stream);
+        }
+
         // A connection is of no use for GETATTR probes without the handle
         // they ask about. If the handle is missing, the prober starts down
         // and fetches it as part of connecting.
@@ -233,6 +241,7 @@ impl Prober {
             getattr_schedule,
             root_handle,
             xids: XidSequence::new(),
+            connector,
             link,
             reconnect_delay: INITIAL_RECONNECT_DELAY,
             read_buffer: vec![0; READ_BUFFER_SIZE],
@@ -429,12 +438,10 @@ impl Prober {
     ///
     /// Returns a sentence for the user if either step fails.
     fn open_connection(&mut self) -> Result<OpenedConnection, String> {
-        let stream = connection::connect(
-            self.settings.address,
-            self.settings.timeout,
-            self.settings.source_port,
-        )
-        .map_err(|error| error.to_string())?;
+        let stream = self
+            .connector
+            .connect()
+            .map_err(|error| error.to_string())?;
 
         let mut unmount_failure = None;
         if let Some(export) = &self.settings.export

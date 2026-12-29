@@ -2,6 +2,23 @@
 //!
 //! Every RPC connection nfspulse makes is opened here, so that all of them
 //! share the socket options that the measurements depend on.
+//!
+//! # Why a new connection leaves from a new port
+//!
+//! When the kernel gives a connection up, it sends the server nothing. The
+//! server may be alive all the same, with only the path between cut for a
+//! few seconds, and then it still holds its end of the connection. A new
+//! connection from the same local port to the same server has the same
+//! addresses and ports as that old one. The server takes its first packet
+//! for a stray packet of the old connection and does not accept it. The two
+//! kernels need a second or more to sort this out, and all probes of that
+//! time would be counted as lost although the server and the path were fine.
+//!
+//! The kernel avoids this by itself for the ports it picks. A reserved port
+//! is picked here, and the search for a free one runs through the range in a
+//! fixed order, so it would find the port of the connection that has just
+//! failed again and again. A [`Connector`] therefore remembers the port it
+//! used last and continues the search below it.
 
 use std::error::Error;
 use std::fmt;
@@ -18,6 +35,9 @@ const HIGHEST_RESERVED_PORT: u16 = 1023;
 /// where the well-known services live, so clients that need a reserved port
 /// by custom take theirs from the upper half of the range.
 const LOWEST_RESERVED_SOURCE_PORT: u16 = 512;
+
+/// How many source ports `--reserved-port` has to choose from.
+const RESERVED_SOURCE_PORT_COUNT: u16 = HIGHEST_RESERVED_PORT - LOWEST_RESERVED_SOURCE_PORT + 1;
 
 /// Which local port a connection is made from.
 ///
@@ -38,6 +58,9 @@ pub enum SourcePort {
 /// `timeout` bounds both the connection attempt and, afterwards, how long sent
 /// data may stay unacknowledged before the kernel gives the connection up.
 ///
+/// This is for a caller that opens one connection to the address. A caller
+/// that opens one after another uses a [`Connector`].
+///
 /// # Errors
 ///
 /// Returns a [`ConnectError`] if the socket cannot be created or configured,
@@ -48,66 +71,144 @@ pub fn connect(
     timeout: Duration,
     source_port: SourcePort,
 ) -> Result<TcpStream, ConnectError> {
-    let socket = prepare_socket(address, timeout, source_port).map_err(|source| ConnectError {
-        address,
-        step: ConnectStep::PrepareSocket,
-        source,
-    })?;
-    socket
-        .connect_timeout(&SockAddr::from(address), timeout)
-        .map_err(|source| ConnectError {
-            address,
-            step: ConnectStep::Connect,
-            source,
-        })?;
-    Ok(TcpStream::from(socket))
+    Connector::new(address, timeout, source_port).connect()
 }
 
-/// Creates the socket for a connection to `address` and sets its options.
-fn prepare_socket(
+/// Opens the TCP connections to one address, one after another, each from a
+/// different source port than the one before. The module documentation
+/// explains why that matters.
+#[derive(Debug, Clone)]
+pub struct Connector {
     address: SocketAddr,
     timeout: Duration,
     source_port: SourcePort,
-) -> io::Result<Socket> {
-    let socket = Socket::new(
-        Domain::for_address(address),
-        Type::STREAM,
-        Some(Protocol::TCP),
-    )?;
-    if source_port == SourcePort::Reserved {
-        bind_reserved_port(&socket, address)?;
+    /// The reserved port that the latest connection was made from, or tried
+    /// from. `None` until a reserved port has been used.
+    latest_reserved_port: Option<u16>,
+}
+
+impl Connector {
+    /// Creates a connector for RPC connections to `address`.
+    ///
+    /// `timeout` bounds each connection attempt and, afterwards, how long
+    /// sent data may stay unacknowledged before the kernel gives the
+    /// connection up.
+    pub fn new(address: SocketAddr, timeout: Duration, source_port: SourcePort) -> Self {
+        Self {
+            address,
+            timeout,
+            source_port,
+            latest_reserved_port: None,
+        }
     }
 
-    // Without TCP_NODELAY the kernel may hold a small request back until the
-    // previous one is acknowledged (Nagle's algorithm). Probes are small and
-    // overlap, so that wait would be measured as server latency.
-    socket.set_tcp_nodelay(true)?;
+    /// Tells the connector about a connection to the same address that was
+    /// opened without it, so that the next connection does not leave from
+    /// that connection's source port.
+    pub fn avoid_source_port_of(&mut self, stream: &TcpStream) {
+        if self.source_port != SourcePort::Reserved {
+            return;
+        }
+        // A stream that cannot name its own address is broken in some way.
+        // Then there is nothing to remember, and no harm in that.
+        if let Ok(local_address) = stream.local_addr() {
+            self.latest_reserved_port = Some(local_address.port());
+        }
+    }
 
-    // If the server vanishes without closing the connection, the kernel keeps
-    // retransmitting with a delay that doubles up to two minutes, and reports
-    // nothing to the application for a quarter of an hour. Once the server is
-    // back, the connection would stay stuck until the next retransmission,
-    // and the display would blame the server for the client's own backoff.
-    // TCP_USER_TIMEOUT makes the kernel fail the connection after `timeout`
-    // without an acknowledgement, so the prober can reconnect at once. A
-    // server that acknowledges but answers slowly is not affected.
-    socket.set_tcp_user_timeout(Some(timeout))?;
-    Ok(socket)
+    /// Opens a connection.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ConnectError`] if the socket cannot be created or
+    /// configured, if no reserved source port can be had when one is asked
+    /// for, or if the server does not accept the connection in time.
+    pub fn connect(&mut self) -> Result<TcpStream, ConnectError> {
+        let address = self.address;
+        let socket = self.prepare_socket().map_err(|source| ConnectError {
+            address,
+            step: ConnectStep::PrepareSocket,
+            source,
+        })?;
+        socket
+            .connect_timeout(&SockAddr::from(address), self.timeout)
+            .map_err(|source| ConnectError {
+                address,
+                step: ConnectStep::Connect,
+                source,
+            })?;
+        Ok(TcpStream::from(socket))
+    }
+
+    /// Creates the socket for a connection and sets its options.
+    fn prepare_socket(&mut self) -> io::Result<Socket> {
+        let socket = Socket::new(
+            Domain::for_address(self.address),
+            Type::STREAM,
+            Some(Protocol::TCP),
+        )?;
+        if self.source_port == SourcePort::Reserved {
+            let port = bind_reserved_port(&socket, self.address, self.latest_reserved_port)?;
+            // The port is remembered even if the server then does not
+            // answer. An attempt that failed may have left traces on the
+            // server as well.
+            self.latest_reserved_port = Some(port);
+        }
+
+        // Without TCP_NODELAY the kernel may hold a small request back until
+        // the previous one is acknowledged (Nagle's algorithm). Probes are
+        // small and overlap, so that wait would be measured as server
+        // latency.
+        socket.set_tcp_nodelay(true)?;
+
+        // If the server vanishes without closing the connection, the kernel
+        // keeps retransmitting with a delay that doubles up to two minutes,
+        // and reports nothing to the application for a quarter of an hour.
+        // Once the server is back, the connection would stay stuck until the
+        // next retransmission, and the display would blame the server for
+        // the client's own backoff. TCP_USER_TIMEOUT makes the kernel fail
+        // the connection after `timeout` without an acknowledgement, so the
+        // prober can reconnect at once. A server that acknowledges but
+        // answers slowly is not affected.
+        socket.set_tcp_user_timeout(Some(self.timeout))?;
+        Ok(socket)
+    }
+}
+
+/// Returns the reserved port to try after `port`: the next one down, or the
+/// highest again after the lowest.
+fn reserved_port_after(port: u16) -> u16 {
+    if port <= LOWEST_RESERVED_SOURCE_PORT || port > HIGHEST_RESERVED_PORT {
+        HIGHEST_RESERVED_PORT
+    } else {
+        port - 1
+    }
 }
 
 /// Binds `socket` to a free port below 1024, on the wildcard address of the
-/// family that `server` belongs to.
-fn bind_reserved_port(socket: &Socket, server: SocketAddr) -> io::Result<()> {
+/// family that `server` belongs to, and returns the port.
+///
+/// The search starts below `latest_port`, the port used last, and comes back
+/// to that port only if every other one is taken.
+fn bind_reserved_port(
+    socket: &Socket,
+    server: SocketAddr,
+    latest_port: Option<u16>,
+) -> io::Result<u16> {
     let any_address = match server {
         SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     };
     // The kernel only picks a port by itself from the range above 1023, so
     // the candidates are tried one by one, from the top down.
-    for port in (LOWEST_RESERVED_SOURCE_PORT..=HIGHEST_RESERVED_PORT).rev() {
+    let mut port = match latest_port {
+        Some(latest_port) => reserved_port_after(latest_port),
+        None => HIGHEST_RESERVED_PORT,
+    };
+    for _ in 0..RESERVED_SOURCE_PORT_COUNT {
         let local_address = SockAddr::from(SocketAddr::new(any_address, port));
         match socket.bind(&local_address) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(port),
             // Another socket has this port. The next one may be free.
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
@@ -119,6 +220,7 @@ fn bind_reserved_port(socket: &Socket, server: SocketAddr) -> io::Result<()> {
             }
             Err(error) => return Err(error),
         }
+        port = reserved_port_after(port);
     }
     Err(io::Error::new(
         io::ErrorKind::AddrInUse,
@@ -228,6 +330,74 @@ mod tests {
         assert_eq!(error.step, ConnectStep::Connect);
         assert_eq!(error.source.kind(), io::ErrorKind::ConnectionRefused);
         assert!(error.to_string().contains(&address.to_string()));
+    }
+
+    #[test]
+    fn the_search_for_a_reserved_port_goes_down_and_starts_again_at_the_top() {
+        assert_eq!(reserved_port_after(1023), 1022);
+        assert_eq!(reserved_port_after(513), 512);
+        assert_eq!(reserved_port_after(512), 1023);
+    }
+
+    #[test]
+    fn the_search_for_a_reserved_port_ends_at_the_port_used_last() {
+        // Starting below port 700, the search must reach every port of the
+        // range once, and port 700 itself at the very end.
+        let mut port = reserved_port_after(700);
+        let mut visited = vec![port];
+        for _ in 1..RESERVED_SOURCE_PORT_COUNT {
+            port = reserved_port_after(port);
+            visited.push(port);
+        }
+        assert_eq!(visited.len(), 512);
+        assert_eq!(visited.first(), Some(&699));
+        assert_eq!(visited.last(), Some(&700));
+        visited.sort_unstable();
+        visited.dedup();
+        assert_eq!(visited.len(), 512);
+    }
+
+    #[test]
+    fn a_port_outside_the_range_sends_the_search_to_the_top() {
+        // A connection made from a port the kernel picked says nothing
+        // about where to look for a reserved one.
+        assert_eq!(reserved_port_after(40_000), 1023);
+        assert_eq!(reserved_port_after(80), 1023);
+    }
+
+    #[test]
+    fn a_connector_makes_each_connection_from_a_new_reserved_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut connector = Connector::new(address, TEST_TIMEOUT, SourcePort::Reserved);
+        // Only root may bind a reserved port. For an ordinary user there is
+        // nothing to check here; the advice in the error has its own test.
+        let Ok(first) = connector.connect() else {
+            return;
+        };
+        let first_port = first.local_addr().unwrap().port();
+        // The first connection is closed, as a failed one would be, so its
+        // port is free again and a search from the top would find it.
+        drop(first);
+        let second = connector.connect().unwrap();
+        let second_port = second.local_addr().unwrap().port();
+        assert_ne!(second_port, first_port);
+        assert!((LOWEST_RESERVED_SOURCE_PORT..=HIGHEST_RESERVED_PORT).contains(&second_port));
+    }
+
+    #[test]
+    fn a_connector_avoids_the_port_of_a_connection_it_is_told_about() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let Ok(first) = connect(address, TEST_TIMEOUT, SourcePort::Reserved) else {
+            return;
+        };
+        let first_port = first.local_addr().unwrap().port();
+        let mut connector = Connector::new(address, TEST_TIMEOUT, SourcePort::Reserved);
+        connector.avoid_source_port_of(&first);
+        drop(first);
+        let second = connector.connect().unwrap();
+        assert_ne!(second.local_addr().unwrap().port(), first_port);
     }
 
     #[test]

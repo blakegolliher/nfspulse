@@ -50,7 +50,7 @@ use crate::rpc;
 use crate::rpc::{Credential, RecordAssembler, Rejection, Xid, XidSequence};
 use crate::sample;
 use crate::sample::{ProbeKind, ProbeOutcome, Sample};
-use crate::schedule::{Schedule, Slot};
+use crate::schedule::{Schedule, Slot, Timetable};
 
 /// Delay before the first attempt to reconnect after a connection is lost.
 /// It is short, because the usual cause is a server process restarting or an
@@ -91,6 +91,33 @@ pub struct ProberSettings {
     /// The export whose root the GETATTR probes read, or `None` to send NULL
     /// probes only.
     pub export: Option<ExportSettings>,
+}
+
+impl ProberSettings {
+    /// Returns when the NULL probes are due.
+    pub fn null_timetable(&self) -> Timetable {
+        Timetable {
+            first_offset: self.first_offset,
+            interval: self.interval,
+            limit: self.count,
+        }
+    }
+
+    /// Returns when the GETATTR probes are due: half an interval after the
+    /// NULL probes, so that the two do not queue behind each other.
+    ///
+    /// Without an export there is nothing to ask GETATTR about, and the
+    /// timetable has no slots.
+    pub fn getattr_timetable(&self) -> Timetable {
+        Timetable {
+            first_offset: self.first_offset + self.interval / 2,
+            interval: self.interval,
+            limit: match self.export {
+                Some(_) => self.count,
+                None => Some(0),
+            },
+        }
+    }
 }
 
 /// Probes the endpoint until the configured number of probes has been sent
@@ -196,24 +223,8 @@ impl Prober {
         root_handle: Option<FileHandle>,
         events: Sender<Event>,
     ) -> Self {
-        let null_schedule = Schedule::new(
-            settings.start,
-            settings.first_offset,
-            settings.interval,
-            settings.count,
-        );
-        // Without an export there is nothing to ask GETATTR about, so its
-        // timetable has no slots.
-        let getattr_count = match settings.export {
-            Some(_) => settings.count,
-            None => Some(0),
-        };
-        let getattr_schedule = Schedule::new(
-            settings.start,
-            settings.first_offset + settings.interval / 2,
-            settings.interval,
-            getattr_count,
-        );
+        let null_schedule = settings.null_timetable().schedule(settings.start);
+        let getattr_schedule = settings.getattr_timetable().schedule(settings.start);
 
         let mut connector =
             Connector::new(settings.address, settings.timeout, settings.source_port);

@@ -18,7 +18,7 @@ use crate::event::Event;
 use crate::identity;
 use crate::identity::IdentityError;
 use crate::monitor;
-use crate::monitor::{ProbePlan, StartError};
+use crate::monitor::{EndpointTimetables, ProbePlan, StartError};
 use crate::options::Options;
 use crate::portmap;
 use crate::root_handle::{ExportSettings, MountPort};
@@ -36,6 +36,9 @@ pub struct Run {
     /// Number of probing threads. With `--count`, each of them sends one
     /// [`Event::Finished`] when it is done.
     pub thread_count: usize,
+    /// When the probes of each endpoint are due, in the order of
+    /// `endpoints`.
+    pub timetables: Vec<EndpointTimetables>,
 }
 
 /// Resolves the targets named in `options` and starts probing them.
@@ -59,6 +62,7 @@ pub fn start(options: &Options) -> Result<Run, RunError> {
         events,
         start: started.start,
         thread_count: started.thread_count,
+        timetables: started.timetables,
     })
 }
 

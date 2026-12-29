@@ -30,7 +30,7 @@ use crate::event;
 use crate::event::{Event, ReceiverGone};
 use crate::sample;
 use crate::sample::{ProbeKind, ProbeOutcome, Sample};
-use crate::schedule::Schedule;
+use crate::schedule::Timetable;
 
 /// Time between handshake probes of one endpoint. A handshake costs the
 /// server a connection setup and teardown, so it runs far less often than
@@ -67,6 +67,17 @@ pub struct HandshakeSettings {
     pub count: Option<u64>,
 }
 
+impl HandshakeSettings {
+    /// Returns when the handshakes are due.
+    pub fn timetable(&self) -> Timetable {
+        Timetable {
+            first_offset: self.first_offset,
+            interval: HANDSHAKE_INTERVAL,
+            limit: self.count,
+        }
+    }
+}
+
 /// Returns how many handshake probes fit in a run of the given length: one
 /// at the start and one for every further [`HANDSHAKE_INTERVAL`] begun.
 pub fn probes_during(run_length: Duration) -> u64 {
@@ -89,12 +100,7 @@ fn probe_until_finished(
     events: &Sender<Event>,
 ) -> Result<(), ReceiverGone> {
     let timeout = settings.timeout.min(MAX_HANDSHAKE_TIMEOUT);
-    let mut schedule = Schedule::new(
-        settings.start,
-        settings.first_offset,
-        HANDSHAKE_INTERVAL,
-        settings.count,
-    );
+    let mut schedule = settings.timetable().schedule(settings.start);
     while let Some(slot) = schedule.take_next_slot() {
         thread::sleep(slot.due.saturating_duration_since(Instant::now()));
         let handshake = shake_hands(settings.address, timeout);

@@ -93,6 +93,72 @@ pub fn stagger(position: usize, endpoint_count: usize, interval: Duration) -> En
     }
 }
 
+/// The numbers that define a timetable: where it begins, how far apart its
+/// slots are, and how many there are.
+///
+/// A [`Schedule`] hands out the slots of a timetable as time passes. A
+/// `Timetable` answers questions about the slots without using any up. The
+/// main thread asks it how many probes are due in a second, and so knows
+/// when it has heard the outcome of every one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timetable {
+    /// Time from the start of the run to the first slot.
+    pub first_offset: Duration,
+    /// Time between two slots.
+    pub interval: Duration,
+    /// Number of slots, or `None` for a timetable without end.
+    pub limit: Option<u64>,
+}
+
+impl Timetable {
+    /// Returns the timetable's slots as they come due after `start`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the interval is zero. See [`Schedule::new`].
+    pub fn schedule(&self, start: Instant) -> Schedule {
+        Schedule::new(start, self.first_offset, self.interval, self.limit)
+    }
+
+    /// Returns how many slots are due earlier than `elapsed` after the
+    /// start of the run. A slot due exactly then is not counted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the interval is zero, as [`Schedule::new`] does.
+    pub fn slots_before(&self, elapsed: Duration) -> u64 {
+        assert!(
+            !self.interval.is_zero(),
+            "the command-line parser only accepts a positive interval"
+        );
+        let Some(since_first_slot) = elapsed.checked_sub(self.first_offset) else {
+            return 0;
+        };
+        // Slot `n` is due `n` intervals after the first. It is earlier than
+        // `elapsed` if `n * interval < since_first_slot`, which holds for
+        // the first `ceil(since_first_slot / interval)` values of `n`.
+        let slots = since_first_slot
+            .as_nanos()
+            .div_ceil(self.interval.as_nanos());
+        let slots = u64::try_from(slots).unwrap_or(u64::MAX);
+        match self.limit {
+            Some(limit) => slots.min(limit),
+            None => slots,
+        }
+    }
+
+    /// Returns how many slots are due from `begin` after the start of the
+    /// run up to, but not including, `end`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the interval is zero, as [`Schedule::new`] does.
+    pub fn slots_between(&self, begin: Duration, end: Duration) -> u64 {
+        self.slots_before(end)
+            .saturating_sub(self.slots_before(begin))
+    }
+}
+
 /// A timetable of evenly spaced slots.
 #[derive(Debug, Clone)]
 pub struct Schedule {
@@ -326,5 +392,90 @@ mod tests {
     #[should_panic(expected = "positive interval")]
     fn a_zero_interval_is_a_bug_in_the_caller() {
         let _ = Schedule::new(Instant::now(), Duration::ZERO, Duration::ZERO, None);
+    }
+
+    fn timetable(first_offset_ms: u64, interval_ms: u64, limit: Option<u64>) -> Timetable {
+        Timetable {
+            first_offset: Duration::from_millis(first_offset_ms),
+            interval: Duration::from_millis(interval_ms),
+            limit,
+        }
+    }
+
+    #[test]
+    fn a_timetable_counts_the_slots_due_in_a_stretch_of_time() {
+        // Slots at 30, 130, 230, ... ms.
+        let null = timetable(30, 100, None);
+        let second = |number: u64| {
+            null.slots_between(Duration::from_secs(number), Duration::from_secs(number + 1))
+        };
+        assert_eq!(second(0), 10);
+        assert_eq!(second(1), 10);
+        assert_eq!(second(7), 10);
+        // The slots due earlier than 230 ms are those at 30 and 130 ms.
+        assert_eq!(null.slots_before(Duration::from_millis(230)), 2);
+        assert_eq!(null.slots_before(Duration::from_millis(231)), 3);
+        assert_eq!(null.slots_before(Duration::from_millis(30)), 0);
+        assert_eq!(null.slots_before(Duration::ZERO), 0);
+    }
+
+    #[test]
+    fn a_slot_on_the_boundary_belongs_to_the_stretch_that_begins_there() {
+        // Slots at 0, 250, 500, 750, 1000, ... ms. The one at 1000 ms is
+        // in the second second.
+        let quarter_seconds = timetable(0, 250, None);
+        assert_eq!(
+            quarter_seconds.slots_between(Duration::ZERO, Duration::from_secs(1)),
+            4
+        );
+        assert_eq!(
+            quarter_seconds.slots_between(Duration::from_secs(1), Duration::from_secs(2)),
+            4
+        );
+    }
+
+    #[test]
+    fn a_timetable_with_a_limit_has_no_slots_after_its_last() {
+        // 25 slots, 100 ms apart from 30 ms on: the last is due at 2430 ms.
+        let limited = timetable(30, 100, Some(25));
+        let second = |number: u64| {
+            limited.slots_between(Duration::from_secs(number), Duration::from_secs(number + 1))
+        };
+        assert_eq!(second(0), 10);
+        assert_eq!(second(1), 10);
+        assert_eq!(second(2), 5);
+        assert_eq!(second(3), 0);
+    }
+
+    #[test]
+    fn an_interval_that_does_not_divide_a_second_gives_seconds_of_different_counts() {
+        // Slots at 0, 300, 600, 900, 1200, 1500, 1800, 2100, ... ms.
+        let uneven = timetable(0, 300, None);
+        let second = |number: u64| {
+            uneven.slots_between(Duration::from_secs(number), Duration::from_secs(number + 1))
+        };
+        assert_eq!([second(0), second(1), second(2)], [4, 3, 3]);
+    }
+
+    #[test]
+    fn a_timetable_hands_out_the_slots_it_counts() {
+        let start = Instant::now();
+        let limited = timetable(30, 400, Some(4));
+        let mut schedule = limited.schedule(start);
+        let mut offsets = Vec::new();
+        while let Some(slot) = schedule.take_next_slot() {
+            offsets.push(slot.offset);
+        }
+        // Slots at 30, 430, 830 and 1230 ms: three in the first second.
+        assert_eq!(offsets.len(), 4);
+        assert_eq!(offsets[3], Duration::from_millis(1230));
+        assert_eq!(
+            limited.slots_between(Duration::ZERO, Duration::from_secs(1)),
+            3
+        );
+        assert_eq!(
+            limited.slots_between(Duration::from_secs(1), Duration::from_secs(2)),
+            1
+        );
     }
 }

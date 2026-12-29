@@ -33,8 +33,9 @@ use crate::prober;
 use crate::prober::ProberSettings;
 use crate::root_handle;
 use crate::root_handle::{ExportSettings, FetchError};
+use crate::sample::ProbeKind;
 use crate::schedule;
-use crate::schedule::EndpointOffsets;
+use crate::schedule::{EndpointOffsets, Timetable};
 
 /// Time between the end of the setup phase and the first probe. It lets every
 /// thread start and reach its first wait before the first probe is due.
@@ -78,14 +79,44 @@ struct Preparation {
     root_handle: Option<FileHandle>,
 }
 
+/// When each kind of probe of one endpoint is due, as time since the start
+/// of the run.
+///
+/// Every probe on these timetables produces exactly one sample, so the main
+/// thread can tell from them when it has heard about every probe of a
+/// second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointTimetables {
+    /// When the handshakes are due.
+    pub handshake: Timetable,
+    /// When the NULL probes are due.
+    pub null: Timetable,
+    /// When the GETATTR probes are due. Without an export in the plan this
+    /// timetable has no slots.
+    pub getattr: Timetable,
+}
+
+impl EndpointTimetables {
+    /// Returns the timetable of one kind of probe.
+    pub fn of(&self, kind: ProbeKind) -> Timetable {
+        match kind {
+            ProbeKind::Handshake => self.handshake,
+            ProbeKind::Null => self.null,
+            ProbeKind::Getattr => self.getattr,
+        }
+    }
+}
+
 /// What [`start`] set in motion.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct StartedProbes {
     /// The moment from which every probe's scheduled time is counted.
     pub start: Instant,
     /// Number of threads started. With a `count` in the plan, each of them
     /// sends one [`Event::Finished`] when it is done.
     pub thread_count: usize,
+    /// The timetables of each endpoint, in the order of the endpoints.
+    pub timetables: Vec<EndpointTimetables>,
 }
 
 /// Prepares every endpoint and starts its probing threads. The threads
@@ -111,18 +142,25 @@ pub fn start(
 
     let start = Instant::now() + START_DELAY;
     let mut thread_count = 0;
+    let mut timetables = Vec::with_capacity(endpoints.len());
     for (position, (endpoint, preparation)) in endpoints.iter().zip(preparations).enumerate() {
         let timing = Timing {
             start,
             offsets: schedule::stagger(position, endpoints.len(), plan.interval),
         };
-        start_prober(endpoint, preparation, plan, timing, events)?;
-        start_handshake_probe(endpoint, plan, timing, events)?;
+        let (null, getattr) = start_prober(endpoint, preparation, plan, timing, events)?;
+        let handshake = start_handshake_probe(endpoint, plan, timing, events)?;
         thread_count += 2;
+        timetables.push(EndpointTimetables {
+            handshake,
+            null,
+            getattr,
+        });
     }
     Ok(StartedProbes {
         start,
         thread_count,
+        timetables,
     })
 }
 
@@ -183,13 +221,15 @@ fn send_note(endpoint: &Endpoint, events: &Sender<Event>, text: String) {
     let _ = event::send(events, note);
 }
 
+/// Starts the thread for the RPC probes of one endpoint. Returns the
+/// timetables of its NULL and GETATTR probes, in that order.
 fn start_prober(
     endpoint: &Endpoint,
     preparation: Preparation,
     plan: &ProbePlan,
     timing: Timing,
     events: &Sender<Event>,
-) -> Result<(), StartError> {
+) -> Result<(Timetable, Timetable), StartError> {
     let settings = ProberSettings {
         endpoint: endpoint.id,
         address: endpoint.socket_address(plan.port),
@@ -201,6 +241,9 @@ fn start_prober(
         source_port: plan.source_port,
         export: plan.export.clone(),
     };
+    // The timetables come from the settings the thread itself works from,
+    // so the main thread and the prober cannot disagree about them.
+    let timetables = (settings.null_timetable(), settings.getattr_timetable());
     let events = events.clone();
     thread::Builder::new()
         .name(format!("rpc {}", endpoint.ip()))
@@ -213,15 +256,17 @@ fn start_prober(
             );
         })
         .map_err(StartError::Thread)?;
-    Ok(())
+    Ok(timetables)
 }
 
+/// Starts the thread for the handshake probes of one endpoint. Returns
+/// their timetable.
 fn start_handshake_probe(
     endpoint: &Endpoint,
     plan: &ProbePlan,
     timing: Timing,
     events: &Sender<Event>,
-) -> Result<(), StartError> {
+) -> Result<Timetable, StartError> {
     let settings = HandshakeSettings {
         endpoint: endpoint.id,
         address: endpoint.socket_address(plan.port),
@@ -230,12 +275,13 @@ fn start_handshake_probe(
         timeout: plan.timeout,
         count: plan.count.map(|count| handshake_count(plan, count)),
     };
+    let timetable = settings.timetable();
     let events = events.clone();
     thread::Builder::new()
         .name(format!("handshake {}", endpoint.ip()))
         .spawn(move || handshake::run(&settings, &events))
         .map_err(StartError::Thread)?;
-    Ok(())
+    Ok(timetable)
 }
 
 /// Returns how many handshakes go with `count` probes of each RPC type: the

@@ -5,7 +5,7 @@
 //! one, whether it was answered or not, so nothing is ever dropped silently
 //! and a loss can never be mistaken for a fast reply.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::endpoint::EndpointId;
 
@@ -16,6 +16,12 @@ use crate::endpoint::EndpointId;
 /// more than a millisecond means the client itself is short of CPU, and its
 /// measurements deserve less trust.
 pub const LATE_SEND_THRESHOLD: Duration = Duration::from_millis(1);
+
+/// Returns true if a probe due at `due` and written at `sent_at` counts as a
+/// late send.
+pub fn is_late_send(due: Instant, sent_at: Instant) -> bool {
+    sent_at.saturating_duration_since(due) > LATE_SEND_THRESHOLD
+}
 
 /// The kinds of probe. Each one measures the path to the server up to a
 /// different depth.
@@ -80,4 +86,25 @@ pub struct Sample {
     pub sent_late: bool,
     /// What became of the probe.
     pub outcome: ProbeOutcome,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_send_is_late_only_beyond_one_millisecond() {
+        let due = Instant::now();
+        assert!(!is_late_send(due, due));
+        assert!(!is_late_send(due, due + Duration::from_micros(999)));
+        assert!(!is_late_send(due, due + Duration::from_millis(1)));
+        assert!(is_late_send(due, due + Duration::from_micros(1001)));
+        assert!(is_late_send(due, due + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_send_ahead_of_its_time_is_not_late() {
+        let due = Instant::now() + Duration::from_millis(5);
+        assert!(!is_late_send(due, due - Duration::from_millis(5)));
+    }
 }

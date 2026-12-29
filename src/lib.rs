@@ -10,7 +10,8 @@
 //! - [`nfs3`] defines the procedures that are called.
 //! - [`connection`] opens sockets, and [`rpc_client`] makes simple blocking
 //!   calls over them.
-//! - [`schedule`] and [`prober`] send the probes and time them.
+//! - [`schedule`], [`prober`] and [`handshake`] send the probes and time
+//!   them, and [`monitor`] starts a thread for each.
 //! - [`sample`] and [`event`] carry results from the probing threads to the
 //!   main thread.
 //! - [`statistics`] turns samples into numbers, and [`output`] turns the
@@ -21,7 +22,9 @@
 pub mod connection;
 pub mod endpoint;
 pub mod event;
+pub mod handshake;
 pub mod headless;
+pub mod monitor;
 pub mod nfs3;
 pub mod options;
 pub mod output;

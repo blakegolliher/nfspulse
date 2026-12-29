@@ -1,25 +1,22 @@
 //! The mode without a terminal UI: probe, then print a summary.
 //!
-//! This is where the threads meet. The main thread starts one prober per
-//! endpoint, then does nothing but receive their events, add each sample to
-//! the statistics, and print the summary once every prober has finished or
+//! This is where the threads meet. The main thread starts the probing
+//! threads, then does nothing but receive their events, add each sample to
+//! the statistics, and print the summary once every thread has finished or
 //! the user interrupts the run.
 
 use std::error::Error;
 use std::fmt;
-use std::io;
 use std::sync::mpsc;
 use std::sync::mpsc::{Receiver, Sender};
-use std::thread;
-use std::time::Instant;
 
 use crate::endpoint;
 use crate::endpoint::{Endpoint, ResolveError};
 use crate::event::Event;
+use crate::monitor;
+use crate::monitor::{ProbePlan, StartError};
 use crate::options::Options;
 use crate::output::Summary;
-use crate::prober;
-use crate::prober::ProberSettings;
 use crate::statistics::RunStatistics;
 
 /// Probes every target named in `options`, then prints the summary to
@@ -28,17 +25,23 @@ use crate::statistics::RunStatistics;
 ///
 /// # Errors
 ///
-/// Returns a [`RunError`] if a target cannot be resolved, if a thread or the
-/// interrupt handler cannot be set up, or if an endpoint cannot be probed at
-/// all.
+/// Returns a [`RunError`] if a target cannot be resolved, or if a thread or
+/// the interrupt handler cannot be set up.
 pub fn run(options: &Options) -> Result<(), RunError> {
     let endpoints = endpoint::resolve_targets(&options.targets)?;
     let (sender, receiver) = mpsc::channel::<Event>();
     install_interrupt_handler(sender.clone())?;
-    start_probers(&endpoints, options, &sender)?;
+
+    let plan = ProbePlan {
+        port: options.port,
+        interval: options.interval,
+        timeout: options.timeout,
+        count: options.count,
+    };
+    let thread_count = monitor::start(&endpoints, &plan, &sender)?;
 
     let mut statistics = RunStatistics::new(endpoints.len(), options.timeout);
-    collect_events(&receiver, &endpoints, &mut statistics)?;
+    collect_events(&receiver, &endpoints, thread_count, &mut statistics);
 
     let summary = Summary {
         endpoints: &endpoints,
@@ -60,38 +63,16 @@ fn install_interrupt_handler(sender: Sender<Event>) -> Result<(), RunError> {
     .map_err(RunError::InterruptHandler)
 }
 
-fn start_probers(
-    endpoints: &[Endpoint],
-    options: &Options,
-    sender: &Sender<Event>,
-) -> Result<(), RunError> {
-    let start = Instant::now();
-    for endpoint in endpoints {
-        let settings = ProberSettings {
-            endpoint: endpoint.id,
-            address: endpoint.socket_address(options.port),
-            start,
-            interval: options.interval,
-            timeout: options.timeout,
-            count: options.count,
-        };
-        let events = sender.clone();
-        thread::Builder::new()
-            .name(format!("prober {}", endpoint.ip()))
-            .spawn(move || prober::run(&settings, &events))
-            .map_err(RunError::ThreadStart)?;
-    }
-    Ok(())
-}
-
-/// Receives events until every prober has finished or the user interrupts.
+/// Receives events until every probing thread has finished or the user
+/// interrupts.
 fn collect_events(
     receiver: &Receiver<Event>,
     endpoints: &[Endpoint],
+    thread_count: usize,
     statistics: &mut RunStatistics,
-) -> Result<(), RunError> {
-    let mut running_probers = endpoints.len();
-    while running_probers > 0 {
+) {
+    let mut running_threads = thread_count;
+    while running_threads > 0 {
         // The interrupt handler keeps a sender for as long as the process
         // lives, so the channel cannot close while this loop waits.
         let Ok(event) = receiver.recv() else {
@@ -102,35 +83,23 @@ fn collect_events(
             Event::Note { endpoint, text } => {
                 eprintln!("{}: {text}", endpoints[endpoint.0].label());
             }
-            Event::Fatal { endpoint, message } => {
-                return Err(RunError::Endpoint {
-                    label: endpoints[endpoint.0].label(),
-                    message,
-                });
-            }
-            Event::Finished { .. } => running_probers -= 1,
+            // The notes already say in words what happened to a connection.
+            Event::Link { .. } => {}
+            Event::Finished { .. } => running_threads -= 1,
             Event::Interrupted => break,
         }
     }
-    Ok(())
 }
 
-/// Why a run could not be completed.
+/// Why a run could not be started.
 #[derive(Debug)]
 pub enum RunError {
     /// A target on the command line could not be resolved.
     Resolve(ResolveError),
     /// The handler for Ctrl-C could not be installed.
     InterruptHandler(ctrlc::Error),
-    /// The operating system refused to start a thread.
-    ThreadStart(io::Error),
-    /// An endpoint cannot be probed.
-    Endpoint {
-        /// The endpoint's label, as shown to the user.
-        label: String,
-        /// What is wrong and what to do about it.
-        message: String,
-    },
+    /// A probing thread could not be started.
+    Start(StartError),
 }
 
 impl fmt::Display for RunError {
@@ -140,12 +109,7 @@ impl fmt::Display for RunError {
             RunError::InterruptHandler(error) => {
                 write!(formatter, "cannot install the handler for Ctrl-C: {error}")
             }
-            RunError::ThreadStart(error) => write!(
-                formatter,
-                "cannot start a probing thread: {error}; try fewer targets, or raise the \
-                 process limit with 'ulimit -u'"
-            ),
-            RunError::Endpoint { label, message } => write!(formatter, "{label}: {message}"),
+            RunError::Start(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -155,8 +119,7 @@ impl Error for RunError {
         match self {
             RunError::Resolve(error) => Some(error),
             RunError::InterruptHandler(error) => Some(error),
-            RunError::ThreadStart(error) => Some(error),
-            RunError::Endpoint { .. } => None,
+            RunError::Start(error) => Some(error),
         }
     }
 }
@@ -164,5 +127,11 @@ impl Error for RunError {
 impl From<ResolveError> for RunError {
     fn from(error: ResolveError) -> Self {
         RunError::Resolve(error)
+    }
+}
+
+impl From<StartError> for RunError {
+    fn from(error: StartError) -> Self {
+        RunError::Start(error)
     }
 }

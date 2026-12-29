@@ -1,0 +1,448 @@
+//! The compact list: one line of figures for each endpoint.
+//!
+//! ```text
+//!   endpoint                        p50    p99    net    rpc   meta   loss
+//! ▶ 10.0.0.3 ▲ rpc slow            1.10   4.80   0.09   0.83   0.18   0.0%
+//!   10.0.0.1                       0.31   0.42   0.09   0.05   0.17   0.0%
+//! ```
+//!
+//! The display switches to this list when there are too many endpoints to
+//! give each a panel. The graph of the selected endpoint is drawn below it.
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+
+use crate::history::WindowSummary;
+use crate::output::NOT_AVAILABLE;
+use crate::ui::endpoint_title::{EndpointTitle, Selection};
+use crate::ui::panel;
+use crate::ui::theme::Theme;
+
+/// Width of one column of figures: six characters, as in `123.45` or
+/// `100.0%`, and a space before them.
+const FIGURE_WIDTH: u16 = 7;
+
+/// Width the name of an endpoint should have at least. An IPv4 address with
+/// the mark of the selection and the mark of a state fits.
+const MIN_NAME_WIDTH: u16 = 20;
+
+/// Rows the list needs at least: its heading and one endpoint.
+pub const MIN_HEIGHT: u16 = 2;
+
+/// One line of the list.
+#[derive(Debug, Clone)]
+pub struct Row<'run> {
+    /// The endpoint's name and state.
+    pub title: EndpointTitle<'run>,
+    /// The endpoint's figures for the time on screen.
+    pub summary: WindowSummary,
+}
+
+/// A column of figures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Figure {
+    Median,
+    Percentile99,
+    Network,
+    Rpc,
+    Metadata,
+    Loss,
+}
+
+impl Figure {
+    fn heading(self) -> &'static str {
+        match self {
+            Self::Median => "p50",
+            Self::Percentile99 => "p99",
+            Self::Network => "net",
+            Self::Rpc => "rpc",
+            Self::Metadata => "meta",
+            Self::Loss => "loss",
+        }
+    }
+
+    fn value(self, summary: &WindowSummary) -> String {
+        match self {
+            Self::Median => panel::format_latency(summary.median),
+            Self::Percentile99 => panel::format_latency(summary.percentile_99),
+            Self::Network => panel::format_latency(summary.layers.network),
+            Self::Rpc => panel::format_latency(summary.layers.rpc),
+            Self::Metadata => panel::format_latency(summary.layers.metadata),
+            Self::Loss => match summary.loss_percent() {
+                Some(percent) => format!("{percent:.1}%"),
+                None => NOT_AVAILABLE.to_string(),
+            },
+        }
+    }
+}
+
+/// Returns the columns of figures for a list `width` cells wide.
+///
+/// A narrow list drops the layers first, because a slow layer is also named
+/// in words next to the endpoint, and then the 99th percentile. The median
+/// and the loss are what the list is sorted by, so they stay.
+fn figures_for(width: u16, has_metadata_layer: bool) -> Vec<Figure> {
+    let mut everything = vec![
+        Figure::Median,
+        Figure::Percentile99,
+        Figure::Network,
+        Figure::Rpc,
+    ];
+    if has_metadata_layer {
+        everything.push(Figure::Metadata);
+    }
+    everything.push(Figure::Loss);
+
+    let choices = [
+        everything,
+        vec![Figure::Median, Figure::Percentile99, Figure::Loss],
+        vec![Figure::Median, Figure::Loss],
+    ];
+    let fewest = choices[choices.len() - 1].clone();
+    for figures in choices {
+        if width >= MIN_NAME_WIDTH + figures_width(&figures) {
+            return figures;
+        }
+    }
+    fewest
+}
+
+/// Returns the width that the given columns of figures take together.
+fn figures_width(figures: &[Figure]) -> u16 {
+    // There are six columns at most.
+    FIGURE_WIDTH * u16::try_from(figures.len()).unwrap_or(u16::MAX)
+}
+
+/// Returns the position of the first row to show, so that the selected row
+/// is in sight when only `visible` of `row_count` rows fit. The selected
+/// row is kept near the middle, and the list never scrolls past its ends.
+fn first_visible_row(selected: usize, row_count: usize, visible: usize) -> usize {
+    let last_possible_start = row_count.saturating_sub(visible);
+    selected
+        .saturating_sub(visible / 2)
+        .min(last_possible_start)
+}
+
+/// Draws the list into `area`: a heading, then the rows.
+///
+/// `selected` is the position of the selected row in `rows`. If not all
+/// rows fit, the heading says which ones are in sight.
+pub fn render(
+    area: Rect,
+    buffer: &mut Buffer,
+    rows: &[Row<'_>],
+    selected: usize,
+    has_metadata_layer: bool,
+    theme: &Theme,
+) {
+    if area.height < MIN_HEIGHT || area.width == 0 {
+        return;
+    }
+    let figures = figures_for(area.width, has_metadata_layer);
+    let name_width = area.width.saturating_sub(figures_width(&figures));
+
+    let visible = usize::from(area.height - 1);
+    let first = first_visible_row(selected, rows.len(), visible);
+    let last = (first + visible).min(rows.len());
+
+    let heading = if last - first < rows.len() {
+        format!("  endpoints {} to {} of {}", first + 1, last, rows.len())
+    } else {
+        "  endpoint".to_string()
+    };
+    buffer.set_stringn(
+        area.x,
+        area.y,
+        heading,
+        usize::from(name_width),
+        theme.muted_style(),
+    );
+    let mut x = area.x + name_width;
+    for figure in &figures {
+        let text = format!("{:>width$}", figure.heading(), width = FIGURE_WIDTH.into());
+        buffer.set_string(x, area.y, text, theme.muted_style());
+        x += FIGURE_WIDTH;
+    }
+
+    let rows_below_heading = area.y + 1..area.bottom();
+    for (y, row) in rows_below_heading.zip(&rows[first..last]) {
+        render_row(area, y, buffer, row, &figures, name_width, theme);
+    }
+}
+
+fn render_row(
+    area: Rect,
+    y: u16,
+    buffer: &mut Buffer,
+    row: &Row<'_>,
+    figures: &[Figure],
+    name_width: u16,
+    theme: &Theme,
+) {
+    // Rows that are not selected are indented by the width of the mark, so
+    // that all names start in the same column.
+    let indent = match row.title.selection {
+        Selection::Selected => 0,
+        Selection::NotSelected => 2,
+    };
+    // One cell stays free between the name and the first figure.
+    let room = name_width.saturating_sub(indent + 1);
+    let title = row.title.line(room, theme);
+    buffer.set_line(area.x + indent, y, &title, room);
+
+    let mut x = area.x + name_width;
+    for figure in figures {
+        let text = format!(
+            "{:>width$}",
+            figure.value(&row.summary),
+            width = FIGURE_WIDTH.into()
+        );
+        let style = if *figure == Figure::Loss && row.summary.lost > 0 {
+            theme.lost_style()
+        } else {
+            Style::new()
+        };
+        buffer.set_string(x, y, text, style);
+        x += FIGURE_WIDTH;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::event::LinkState;
+    use crate::history::Band;
+    use crate::statistics::Layers;
+    use crate::ui::theme::ColorMode;
+
+    fn micros(value: u64) -> Duration {
+        Duration::from_micros(value)
+    }
+
+    fn summary(network: u64, rpc: u64, metadata: u64, percentile_99: u64) -> WindowSummary {
+        WindowSummary {
+            median: Some(micros(network + rpc + metadata)),
+            percentile_99: Some(micros(percentile_99)),
+            layers: Layers {
+                network: Some(micros(network)),
+                rpc: Some(micros(rpc)),
+                metadata: Some(micros(metadata)),
+            },
+            probes: 1000,
+            lost: 0,
+            error_replies: 0,
+        }
+    }
+
+    fn row<'run>(address: &'run str, summary: WindowSummary) -> Row<'run> {
+        Row {
+            title: EndpointTitle {
+                label: address,
+                address,
+                link: Some(LinkState::Up),
+                slow_layers: &[],
+                selection: Selection::NotSelected,
+            },
+            summary,
+        }
+    }
+
+    fn draw(rows: &[Row<'_>], selected: usize, width: u16, height: u16) -> Vec<String> {
+        let buffer = draw_buffer(rows, selected, width, height);
+        let mut lines = Vec::new();
+        for y in 0..height {
+            let mut line = String::new();
+            for x in 0..width {
+                line.push_str(buffer[(x, y)].symbol());
+            }
+            lines.push(line);
+        }
+        lines
+    }
+
+    fn draw_buffer(rows: &[Row<'_>], selected: usize, width: u16, height: u16) -> Buffer {
+        let area = Rect::new(0, 0, width, height);
+        let mut buffer = Buffer::empty(area);
+        let mut rows = rows.to_vec();
+        rows[selected].title.selection = Selection::Selected;
+        render(
+            area,
+            &mut buffer,
+            &rows,
+            selected,
+            true,
+            &Theme::new(ColorMode::TrueColor),
+        );
+        buffer
+    }
+
+    #[test]
+    fn each_endpoint_is_one_line_of_figures_under_a_heading() {
+        let mut slow = row("10.0.0.3", summary(90, 830, 180, 4_800));
+        slow.title.slow_layers = &[Band::Rpc];
+        let rows = [slow, row("10.0.0.1", summary(90, 50, 170, 420))];
+        assert_eq!(
+            draw(&rows, 0, 72, 3),
+            [
+                "  endpoint                        p50    p99    net    rpc   meta   loss",
+                "▶ 10.0.0.3 ▲ rpc slow            1.10   4.80   0.09   0.83   0.18   0.0%",
+                "  10.0.0.1                       0.31   0.42   0.09   0.05   0.17   0.0%",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_narrow_list_drops_the_layers_and_then_the_high_percentile() {
+        let rows = [row("10.0.0.1", summary(90, 50, 170, 420))];
+        // Six columns of figures, seven cells each, and a name of 20 need
+        // 62 cells.
+        assert_eq!(
+            draw(&rows, 0, 62, 2)[0],
+            format!(
+                "{:<20}{:>7}{:>7}{:>7}{:>7}{:>7}{:>7}",
+                "  endpoint", "p50", "p99", "net", "rpc", "meta", "loss"
+            )
+        );
+        // With one cell less the layers go, and the name gets their room.
+        assert_eq!(
+            draw(&rows, 0, 61, 2),
+            [
+                format!("{:<40}{:>7}{:>7}{:>7}", "  endpoint", "p50", "p99", "loss"),
+                format!(
+                    "{:<40}{:>7}{:>7}{:>7}",
+                    "▶ 10.0.0.1", "0.31", "0.42", "0.0%"
+                ),
+            ]
+        );
+        // Three columns and a name of 20 need 41 cells.
+        assert_eq!(
+            draw(&rows, 0, 40, 2),
+            [
+                format!("{:<26}{:>7}{:>7}", "  endpoint", "p50", "loss"),
+                format!("{:<26}{:>7}{:>7}", "▶ 10.0.0.1", "0.31", "0.0%"),
+            ]
+        );
+    }
+
+    #[test]
+    fn without_an_export_there_is_no_metadata_column() {
+        let rows = [row("10.0.0.1", summary(90, 50, 0, 200))];
+        let area = Rect::new(0, 0, 60, 2);
+        let mut buffer = Buffer::empty(area);
+        render(
+            area,
+            &mut buffer,
+            &rows,
+            0,
+            false,
+            &Theme::new(ColorMode::TrueColor),
+        );
+        let mut heading = String::new();
+        for x in 0..60 {
+            heading.push_str(buffer[(x, 0)].symbol());
+        }
+        assert_eq!(
+            heading,
+            format!(
+                "{:<25}{:>7}{:>7}{:>7}{:>7}{:>7}",
+                "  endpoint", "p50", "p99", "net", "rpc", "loss"
+            )
+        );
+    }
+
+    #[test]
+    fn a_long_list_scrolls_to_keep_the_selected_endpoint_in_sight() {
+        let addresses: Vec<String> = (1..=9).map(|last| format!("10.0.0.{last}")).collect();
+        let mut rows = Vec::new();
+        for address in &addresses {
+            rows.push(row(address, summary(90, 50, 170, 420)));
+        }
+        let names = |selected: usize| -> Vec<String> {
+            draw(&rows, selected, 40, 4)
+                .iter()
+                .map(|line| line[..line.len().min(28)].trim_end().to_string())
+                .collect()
+        };
+        // Three of nine rows fit. At the top the list starts with the first.
+        assert_eq!(
+            names(0),
+            [
+                "  endpoints 1 to 3 of 9",
+                "▶ 10.0.0.1",
+                "  10.0.0.2",
+                "  10.0.0.3"
+            ]
+        );
+        // Further down, the selected endpoint is in the middle.
+        assert_eq!(
+            names(4),
+            [
+                "  endpoints 4 to 6 of 9",
+                "  10.0.0.4",
+                "▶ 10.0.0.5",
+                "  10.0.0.6"
+            ]
+        );
+        // At the end the list stops with the last.
+        assert_eq!(
+            names(8),
+            [
+                "  endpoints 7 to 9 of 9",
+                "  10.0.0.7",
+                "  10.0.0.8",
+                "▶ 10.0.0.9"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_first_visible_row_keeps_the_selection_near_the_middle() {
+        assert_eq!(first_visible_row(0, 9, 3), 0);
+        assert_eq!(first_visible_row(1, 9, 3), 0);
+        assert_eq!(first_visible_row(2, 9, 3), 1);
+        assert_eq!(first_visible_row(8, 9, 3), 6);
+        // Everything fits: nothing to scroll.
+        assert_eq!(first_visible_row(2, 3, 10), 0);
+        assert_eq!(first_visible_row(0, 0, 4), 0);
+    }
+
+    #[test]
+    fn an_endpoint_that_is_down_and_lost_probes_says_so_in_words_and_color() {
+        let mut lossy = summary(90, 50, 170, 420);
+        lossy.lost = 573;
+        let mut down = row("10.0.0.6", lossy);
+        down.title.link = Some(LinkState::Down);
+        let buffer = draw_buffer(&[down], 0, 72, 2);
+        let mut line = String::new();
+        for x in 0..72 {
+            line.push_str(buffer[(x, 1)].symbol());
+        }
+        assert_eq!(
+            line,
+            "▶ 10.0.0.6 ▼ down                0.31   0.42   0.09   0.05   0.17  57.3%"
+        );
+        let lost = Theme::new(ColorMode::TrueColor).lost_style().fg;
+        assert_eq!(Some(buffer[(11, 1)].fg), lost);
+        assert_eq!(Some(buffer[(71, 1)].fg), lost);
+        assert_ne!(Some(buffer[(40, 1)].fg), lost);
+    }
+
+    #[test]
+    fn an_area_without_room_for_a_row_is_left_alone() {
+        let rows = [row("10.0.0.1", summary(90, 50, 170, 420))];
+        let area = Rect::new(0, 0, 40, 1);
+        let mut buffer = Buffer::empty(area);
+        render(
+            area,
+            &mut buffer,
+            &rows,
+            0,
+            true,
+            &Theme::new(ColorMode::TrueColor),
+        );
+        assert_eq!(buffer, Buffer::empty(area));
+    }
+}

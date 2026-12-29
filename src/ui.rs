@@ -1,15 +1,23 @@
 //! The live terminal display.
 //!
 //! [`app`] holds the state and reacts to events and keys. The other modules
-//! draw: [`screen`] lays out the whole display, [`panel`] draws one
-//! endpoint, and [`layer_graph`] draws its graph, with the scale from
-//! [`axis`] and the colors from [`theme`]. All of that is plain code that
-//! draws into a buffer, so it is tested without a terminal. Only
-//! [`terminal`] touches the real one.
+//! draw. [`screen`] decides what the terminal has room for and lays it
+//! out: a [`panel`] for each endpoint, or the [`compact_list`] when there
+//! are too many, or the [`help`]. A panel is a frame with the endpoint's
+//! [`endpoint_title`] and figures around a [`layer_graph`], which takes its
+//! scale from [`axis`] and its colors from [`theme`]. [`order`] says which
+//! endpoint comes first.
+//!
+//! All of that is plain code that draws into a buffer, so it is tested
+//! without a terminal. Only [`terminal`] touches the real one.
 
 pub mod app;
 pub mod axis;
+pub mod compact_list;
+pub mod endpoint_title;
+pub mod help;
 pub mod layer_graph;
+pub mod order;
 pub mod panel;
 pub mod screen;
 pub mod terminal;

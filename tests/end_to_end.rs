@@ -15,10 +15,13 @@ use std::time::{Duration, Instant};
 
 use nfspulse::connection;
 use nfspulse::connection::SourcePort;
+use nfspulse::endpoint;
 use nfspulse::endpoint::EndpointId;
 use nfspulse::event::{Event, LinkState};
 use nfspulse::handshake;
 use nfspulse::handshake::HandshakeSettings;
+use nfspulse::monitor;
+use nfspulse::monitor::ProbePlan;
 use nfspulse::mount::ExportPath;
 use nfspulse::nfs3::FileHandle;
 use nfspulse::prober;
@@ -27,6 +30,7 @@ use nfspulse::root_handle;
 use nfspulse::root_handle::{ExportSettings, FetchError, MountPort};
 use nfspulse::rpc::{AuthSys, Credential};
 use nfspulse::sample::{ProbeKind, ProbeOutcome, Sample};
+use nfspulse::schedule;
 use nfspulse::statistics::{Layers, RunStatistics};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use support::fake_nfs_server::{
@@ -67,6 +71,7 @@ fn settings(address: SocketAddr) -> ProberSettings {
         endpoint: EndpointId(0),
         address,
         start: Instant::now() + START_DELAY,
+        first_offset: Duration::ZERO,
         interval: Duration::from_millis(10),
         timeout: LONG_TIMEOUT,
         count: Some(5),
@@ -171,13 +176,15 @@ fn is_answered(sample: &Sample) -> bool {
     matches!(sample.outcome, ProbeOutcome::Answered { .. })
 }
 
-/// Runs a prober and the handshake probe side by side, as a real run does,
-/// until both are finished.
+/// Runs a prober and the handshake probe side by side, as a real run with
+/// one endpoint does, until both are finished.
 fn run_all_probes(prober_settings: ProberSettings, handshake_count: u64) -> Vec<Event> {
+    let offsets = schedule::stagger(0, 1, prober_settings.interval);
     let handshake_settings = HandshakeSettings {
         endpoint: prober_settings.endpoint,
         address: prober_settings.address,
         start: prober_settings.start,
+        first_offset: offsets.handshake,
         timeout: LONG_TIMEOUT,
         count: Some(handshake_count),
     };
@@ -417,9 +424,11 @@ fn a_stalled_server_delays_many_probes_and_none_is_sent_late() {
 
     // The stall is in the server's RPC layer. Its kernel still completes
     // handshakes, so the network probe stays fast right through the stall.
+    // The second handshake is due in the middle of it.
     let handshakes = samples_of(&events, ProbeKind::Handshake);
     assert_eq!(handshakes.len(), 2);
-    assert_eq!(handshakes[1].scheduled_at, Duration::from_secs(1));
+    let second_handshake_due = start + handshakes[1].scheduled_at;
+    assert!(second_handshake_due >= stall.begins && second_handshake_due < stall.ends);
     for handshake in &handshakes {
         assert!(latency_of(handshake) < LATENCY_MARGIN);
     }
@@ -579,10 +588,12 @@ fn probes_behind_schedule_are_sent_at_once_and_counted_as_late() {
 #[test]
 fn the_handshake_probe_connects_once_a_second() {
     let server = FakeNfsServer::start(Behavior::default());
+    let first_offset = Duration::from_millis(20);
     let handshake_settings = HandshakeSettings {
         endpoint: EndpointId(0),
         address: server.address(),
         start: Instant::now() + START_DELAY,
+        first_offset,
         timeout: LONG_TIMEOUT,
         count: Some(2),
     };
@@ -592,8 +603,11 @@ fn the_handshake_probe_connects_once_a_second() {
     let samples = samples_of(&events, ProbeKind::Handshake);
 
     assert_eq!(samples.len(), 2);
-    assert_eq!(samples[0].scheduled_at, Duration::ZERO);
-    assert_eq!(samples[1].scheduled_at, Duration::from_secs(1));
+    assert_eq!(samples[0].scheduled_at, first_offset);
+    assert_eq!(
+        samples[1].scheduled_at,
+        first_offset + Duration::from_secs(1)
+    );
     for sample in &samples {
         assert!(latency_of(sample) < LATENCY_MARGIN);
     }
@@ -602,6 +616,112 @@ fn the_handshake_probe_connects_once_a_second() {
     assert_eq!(server.wait_for_accepted_connections(2, EVENT_WAIT_LIMIT), 2);
     assert_eq!(server.take_accepted_connection_count(), 0);
     assert!(server.take_received_calls().is_empty());
+}
+
+#[test]
+fn an_endpoints_first_offset_delays_every_one_of_its_probes() {
+    let server = FakeNfsServer::start(Behavior::default());
+    let interval = Duration::from_millis(40);
+    let first_offset = Duration::from_millis(30);
+    let start = Instant::now() + START_DELAY;
+    let events = collect_events(
+        &start_prober(ProberSettings {
+            start,
+            first_offset,
+            interval,
+            count: Some(5),
+            ..settings(server.address())
+        }),
+        1,
+    );
+
+    let samples = samples_of(&events, ProbeKind::Null);
+    assert_eq!(samples.len(), 5);
+    for (index, sample) in samples.iter().enumerate() {
+        assert_eq!(sample.scheduled_at, first_offset + interval * index as u32);
+    }
+    let calls = nfs_calls(&server.take_received_calls(), NFS_PROCEDURE_NULL);
+    assert_eq!(calls.len(), 5);
+    for (index, call) in calls.iter().enumerate() {
+        // A call cannot arrive before it is sent, so this bound is exact.
+        let due = start + first_offset + interval * index as u32;
+        assert!(
+            call.received_at >= due,
+            "NULL {index} was sent before its time"
+        );
+        let lateness = call.received_at - due;
+        assert!(
+            lateness < LATENESS_MARGIN,
+            "NULL {index} was {lateness:?} late"
+        );
+    }
+}
+
+#[test]
+fn the_endpoints_of_a_run_are_probed_at_staggered_times() {
+    let first_server = FakeNfsServer::start(Behavior::default());
+    let port = first_server.address().port();
+    // The run uses one port for every endpoint, so the other two servers
+    // listen on the same port at other loopback addresses.
+    let _second_server = FakeNfsServer::start_at(
+        SocketAddr::from(([127, 0, 0, 2], port)),
+        Behavior::default(),
+    );
+    let _third_server = FakeNfsServer::start_at(
+        SocketAddr::from(([127, 0, 0, 3], port)),
+        Behavior::default(),
+    );
+    let targets = ["127.0.0.1", "127.0.0.2", "127.0.0.3"].map(str::to_string);
+    let endpoints =
+        endpoint::resolve_targets(&targets).expect("address literals need no name server");
+
+    let interval = Duration::from_millis(60);
+    let plan = ProbePlan {
+        port,
+        interval,
+        timeout: LONG_TIMEOUT,
+        count: Some(3),
+        source_port: SourcePort::Ephemeral,
+        export: Some(export_settings(MountPort::Fixed(port))),
+    };
+    let (sender, receiver) = mpsc::channel();
+    let thread_count =
+        monitor::start(&endpoints, &plan, &sender).expect("every fake server is in reach");
+    let events = collect_events(&receiver, thread_count);
+
+    // Half the interval, 30 ms, is shared by three endpoints, so each has a
+    // part of 10 ms: it sends NULL at the start of its part, GETATTR half an
+    // interval later, and its handshake in the middle of the part.
+    let part = Duration::from_millis(10);
+    for (position, endpoint) in endpoints.iter().enumerate() {
+        let scheduled_times = |kind: ProbeKind| -> Vec<Duration> {
+            samples_of(&events, kind)
+                .iter()
+                .filter(|sample| sample.endpoint == endpoint.id)
+                .map(|sample| sample.scheduled_at)
+                .collect()
+        };
+        let first_null = part * position as u32;
+        assert_eq!(
+            scheduled_times(ProbeKind::Null),
+            [first_null, first_null + interval, first_null + interval * 2]
+        );
+        let first_getattr = first_null + interval / 2;
+        assert_eq!(
+            scheduled_times(ProbeKind::Getattr),
+            [
+                first_getattr,
+                first_getattr + interval,
+                first_getattr + interval * 2
+            ]
+        );
+        // Three probes at 60 ms are over long before a second handshake
+        // would be due.
+        assert_eq!(
+            scheduled_times(ProbeKind::Handshake),
+            [first_null + part / 2]
+        );
+    }
 }
 
 /// Probes the fake server with all three kinds of probe for a little over

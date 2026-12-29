@@ -8,6 +8,10 @@
 //!
 //! Doing the setup first means that no endpoint loses its first probes just
 //! because its connection was still being opened when the timetable began.
+//!
+//! All threads count time from the same start, but each endpoint's probes
+//! begin at an offset of their own, so that no two probes of a run are due
+//! together. See [`schedule::stagger`] for the reason.
 
 use std::error::Error;
 use std::fmt;
@@ -29,6 +33,8 @@ use crate::prober;
 use crate::prober::ProberSettings;
 use crate::root_handle;
 use crate::root_handle::{ExportSettings, FetchError};
+use crate::schedule;
+use crate::schedule::EndpointOffsets;
 
 /// Time between the end of the setup phase and the first probe. It lets every
 /// thread start and reach its first wait before the first probe is due.
@@ -52,6 +58,15 @@ pub struct ProbePlan {
     /// The export whose root the GETATTR probes read, or `None` to leave
     /// GETATTR out.
     pub export: Option<ExportSettings>,
+}
+
+/// When one endpoint's probes are due.
+#[derive(Debug, Clone, Copy)]
+struct Timing {
+    /// Start of the run, the same for every endpoint.
+    start: Instant,
+    /// Where this endpoint's timetables begin after `start`.
+    offsets: EndpointOffsets,
 }
 
 /// What the setup phase obtained for one endpoint.
@@ -89,9 +104,13 @@ pub fn start(
 
     let start = Instant::now() + START_DELAY;
     let mut thread_count = 0;
-    for (endpoint, preparation) in endpoints.iter().zip(preparations) {
-        start_prober(endpoint, preparation, plan, start, events)?;
-        start_handshake_probe(endpoint, plan, start, events)?;
+    for (position, (endpoint, preparation)) in endpoints.iter().zip(preparations).enumerate() {
+        let timing = Timing {
+            start,
+            offsets: schedule::stagger(position, endpoints.len(), plan.interval),
+        };
+        start_prober(endpoint, preparation, plan, timing, events)?;
+        start_handshake_probe(endpoint, plan, timing, events)?;
         thread_count += 2;
     }
     Ok(thread_count)
@@ -158,13 +177,14 @@ fn start_prober(
     endpoint: &Endpoint,
     preparation: Preparation,
     plan: &ProbePlan,
-    start: Instant,
+    timing: Timing,
     events: &Sender<Event>,
 ) -> Result<(), StartError> {
     let settings = ProberSettings {
         endpoint: endpoint.id,
         address: endpoint.socket_address(plan.port),
-        start,
+        start: timing.start,
+        first_offset: timing.offsets.rpc,
         interval: plan.interval,
         timeout: plan.timeout,
         count: plan.count,
@@ -189,13 +209,14 @@ fn start_prober(
 fn start_handshake_probe(
     endpoint: &Endpoint,
     plan: &ProbePlan,
-    start: Instant,
+    timing: Timing,
     events: &Sender<Event>,
 ) -> Result<(), StartError> {
     let settings = HandshakeSettings {
         endpoint: endpoint.id,
         address: endpoint.socket_address(plan.port),
-        start,
+        start: timing.start,
+        first_offset: timing.offsets.handshake,
         timeout: plan.timeout,
         count: plan.count.map(|count| handshake_count(plan, count)),
     };
@@ -208,7 +229,9 @@ fn start_handshake_probe(
 }
 
 /// Returns how many handshakes go with `count` probes of each RPC type: the
-/// handshakes cover the same stretch of time at their own, slower rate.
+/// handshakes cover the same stretch of time at their own, slower rate. An
+/// endpoint's offset shifts that stretch as a whole, so the number is the
+/// same for every endpoint.
 fn handshake_count(plan: &ProbePlan, count: u64) -> u64 {
     let probes = u32::try_from(count).unwrap_or(u32::MAX);
     let mut run_length = plan.interval.saturating_mul(probes);

@@ -56,6 +56,9 @@ pub struct HandshakeSettings {
     pub address: SocketAddr,
     /// Start of the run, shared with every other probing thread.
     pub start: Instant,
+    /// Time from `start` to this endpoint's first handshake. It differs
+    /// between endpoints, so that their probes are not due together.
+    pub first_offset: Duration,
     /// The `--timeout` value. The probe uses it up to
     /// [`MAX_HANDSHAKE_TIMEOUT`].
     pub timeout: Duration,
@@ -88,7 +91,7 @@ fn probe_until_finished(
     let timeout = settings.timeout.min(MAX_HANDSHAKE_TIMEOUT);
     let mut schedule = Schedule::new(
         settings.start,
-        Duration::ZERO,
+        settings.first_offset,
         HANDSHAKE_INTERVAL,
         settings.count,
     );

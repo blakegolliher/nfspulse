@@ -14,7 +14,9 @@
 //! same network path to the same server, and the difference between their
 //! latencies is the server's doing. Each has its own timetable with the same
 //! interval. The GETATTR timetable is shifted by half an interval, so that
-//! the two requests do not arrive together and queue behind each other.
+//! the two requests do not arrive together and queue behind each other. For
+//! the same reason each endpoint's timetables begin at their own offset, as
+//! [`schedule::stagger`](crate::schedule::stagger) explains.
 //!
 //! # Why the wait uses `poll`
 //!
@@ -75,6 +77,9 @@ pub struct ProberSettings {
     /// Start of the run. Every prober schedules its probes from this same
     /// moment, so samples from different endpoints line up in time.
     pub start: Instant,
+    /// Time from `start` to this endpoint's first NULL probe. It differs
+    /// between endpoints, so that their probes are not due together.
+    pub first_offset: Duration,
     /// Time between probes of each type.
     pub interval: Duration,
     /// Time after which an unanswered probe counts as lost.
@@ -191,7 +196,7 @@ impl Prober {
     ) -> Self {
         let null_schedule = Schedule::new(
             settings.start,
-            Duration::ZERO,
+            settings.first_offset,
             settings.interval,
             settings.count,
         );
@@ -203,7 +208,7 @@ impl Prober {
         };
         let getattr_schedule = Schedule::new(
             settings.start,
-            settings.interval / 2,
+            settings.first_offset + settings.interval / 2,
             settings.interval,
             getattr_count,
         );
@@ -742,6 +747,7 @@ mod tests {
             endpoint: EndpointId(0),
             address: SocketAddr::from(([127, 0, 0, 1], 2049)),
             start,
+            first_offset: Duration::ZERO,
             interval: Duration::from_millis(100),
             timeout: Duration::from_secs(2),
             count: Some(3),
@@ -763,9 +769,20 @@ mod tests {
     /// that is due one minute after `start`, in the order the prober takes
     /// them.
     fn due_slots(export: Option<ExportSettings>) -> Vec<(RpcProbe, u128)> {
+        due_slots_with_offset(Duration::ZERO, export)
+    }
+
+    fn due_slots_with_offset(
+        first_offset: Duration,
+        export: Option<ExportSettings>,
+    ) -> Vec<(RpcProbe, u128)> {
         let start = Instant::now();
         let (events, _receiver) = mpsc::channel();
-        let mut prober = Prober::new(settings(start, export), None, None, events);
+        let settings = ProberSettings {
+            first_offset,
+            ..settings(start, export)
+        };
+        let mut prober = Prober::new(settings, None, None, events);
         let mut slots = Vec::new();
         while let Some((probe, slot)) = prober.take_due_slot(start + Duration::from_secs(60)) {
             slots.push((probe, slot.offset.as_millis()));
@@ -784,6 +801,21 @@ mod tests {
                 (RpcProbe::Getattr, 150),
                 (RpcProbe::Null, 200),
                 (RpcProbe::Getattr, 250),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_first_offset_shifts_both_timetables() {
+        assert_eq!(
+            due_slots_with_offset(Duration::from_millis(20), Some(export_settings())),
+            [
+                (RpcProbe::Null, 20),
+                (RpcProbe::Getattr, 70),
+                (RpcProbe::Null, 120),
+                (RpcProbe::Getattr, 170),
+                (RpcProbe::Null, 220),
+                (RpcProbe::Getattr, 270),
             ]
         );
     }

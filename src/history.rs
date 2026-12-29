@@ -299,6 +299,19 @@ impl History {
         self.seconds = self.seconds.split_off(&second);
     }
 
+    /// Returns the layers of one second, computed from the medians of that
+    /// second alone. A second without samples has no layers.
+    pub fn layers_of(&self, second: u64) -> Layers {
+        match self.seconds.get(&second) {
+            Some(second) => Layers::from_boundaries(second.boundaries()),
+            None => Layers {
+                network: None,
+                rpc: None,
+                metadata: None,
+            },
+        }
+    }
+
     /// Returns one column for every second of `seconds`, oldest first.
     pub fn columns(&self, seconds: RangeInclusive<u64>) -> Vec<Column> {
         let mut columns = Vec::new();
@@ -577,6 +590,24 @@ mod tests {
             [segment(Band::Network, 300), segment(Band::Metadata, 400)]
         );
         assert_eq!(columns[0].height(), micros(700));
+    }
+
+    #[test]
+    fn the_layers_of_one_second_come_from_that_second_alone() {
+        let mut history = one_healthy_second();
+        history.record(&sample(ProbeKind::Handshake, 1_000, answered(90)));
+        history.record(&sample(ProbeKind::Null, 1_000, answered(920)));
+        history.record(&sample(ProbeKind::Getattr, 1_000, answered(1_100)));
+
+        let slow_second = history.layers_of(1);
+        assert_eq!(slow_second.network, Some(micros(90)));
+        assert_eq!(slow_second.rpc, Some(micros(830)));
+        assert_eq!(slow_second.metadata, Some(micros(180)));
+
+        let no_second = history.layers_of(7);
+        assert_eq!(no_second.network, None);
+        assert_eq!(no_second.rpc, None);
+        assert_eq!(no_second.metadata, None);
     }
 
     #[test]

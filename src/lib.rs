@@ -20,6 +20,7 @@
 //! - [`statistics`] turns the samples of a whole run into numbers, and
 //!   [`output`] turns the numbers into text. [`history`] keeps the samples
 //!   of the last minute, second by second, for the live display.
+//!   [`slowness`] decides which endpoint stands out from the others.
 //! - [`options`], [`endpoint`] and [`run`] turn a command line into a
 //!   running set of probes.
 //! - [`headless`] and [`ui`] are the two ways to show a run: as a summary
@@ -45,6 +46,7 @@ pub mod rpc_client;
 pub mod run;
 pub mod sample;
 pub mod schedule;
+pub mod slowness;
 pub mod statistics;
 pub mod ui;
 pub mod xdr;

@@ -3,6 +3,32 @@
 //!
 //! The crate speaks the needed parts of ONC RPC and NFS version 3 itself, from
 //! user space. It never mounts anything and never writes to a server.
+//!
+//! The modules, from the wire upwards:
+//!
+//! - [`xdr`] and [`rpc`] encode and decode messages. They do no I/O.
+//! - [`nfs3`] defines the procedures that are called.
+//! - [`connection`] opens sockets, and [`rpc_client`] makes simple blocking
+//!   calls over them.
+//! - [`schedule`] and [`prober`] send the probes and time them.
+//! - [`sample`] and [`event`] carry results from the probing threads to the
+//!   main thread.
+//! - [`statistics`] turns samples into numbers, and [`output`] turns the
+//!   numbers into text.
+//! - [`options`], [`endpoint`] and [`headless`] tie these together for the
+//!   command line.
 
+pub mod connection;
+pub mod endpoint;
+pub mod event;
+pub mod headless;
+pub mod nfs3;
+pub mod options;
+pub mod output;
+pub mod prober;
 pub mod rpc;
+pub mod rpc_client;
+pub mod sample;
+pub mod schedule;
+pub mod statistics;
 pub mod xdr;

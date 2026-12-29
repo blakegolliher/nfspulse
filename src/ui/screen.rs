@@ -7,13 +7,14 @@
 //! ┌ 10.0.0.1 ───────────────────────────── p50 0.31  p99 0.42 ms ┐
 //! │ ...                                                          │
 //! └ net 0.09  rpc 0.05  meta 0.17                       loss 0.0% ┘
-//!  ↑↓ select   enter zoom   s sort   l log   ? help   q quit
+//!  ↑↓ select   enter zoom   s sort   h heatmap   l log   ? help   q quit
 //! ```
 //!
 //! Between the legend and the hints there is one of three things, chosen
 //! by [`layout_for`]: a panel for every endpoint, the compact list with the
-//! panel of the selected endpoint, or that panel alone. The help screen
-//! takes the place of all of it.
+//! panel of the selected endpoint, or that panel alone. The heatmap is the
+//! panel of the selected endpoint alone, with the other graph inside. The
+//! help screen takes the place of all of it.
 //!
 //! Everything here is computed from the size of the area and plain data, so
 //! the same code draws on the terminal and in the tests.
@@ -32,11 +33,13 @@ use crate::ui::axis::{Scale, ScaleKind};
 use crate::ui::compact_list;
 use crate::ui::compact_list::Row;
 use crate::ui::endpoint_title::{EndpointTitle, Selection};
+use crate::ui::heatmap;
+use crate::ui::heatmap::HeatColumn;
 use crate::ui::help;
 use crate::ui::layer_graph::UNANSWERED_MARK;
 use crate::ui::order::SortOrder;
 use crate::ui::panel;
-use crate::ui::panel::Panel;
+use crate::ui::panel::{Graph, Panel};
 use crate::ui::theme::Theme;
 
 /// Rows above the endpoints: the title and the legend.
@@ -96,6 +99,16 @@ pub enum Focus {
     SelectedEndpoint,
 }
 
+/// Which of the two graphs the user wants to see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphKind {
+    /// The median latency of each second, divided into its layers.
+    Layers,
+    /// Every sample of the selected endpoint's deepest probe. It is always
+    /// shown alone, because a tail needs rows to show in.
+    Heatmap,
+}
+
 /// Everything the display shows at one moment.
 #[derive(Debug, Clone)]
 pub struct Screen<'run> {
@@ -110,12 +123,34 @@ pub struct Screen<'run> {
     pub has_metadata_layer: bool,
     /// Which endpoints the user wants to look at.
     pub focus: Focus,
+    /// Which graph the user wants to see.
+    pub graph_kind: GraphKind,
     /// The first line of the help text to show, if the help is open.
     pub help_first_line: Option<usize>,
-    /// The kind of scale the graphs use.
+    /// The kind of scale the layer graphs use.
     pub scale_kind: ScaleKind,
     /// The order that `endpoints` is in, to say so in the title row.
     pub sort_order: SortOrder,
+}
+
+impl Screen<'_> {
+    /// Returns which endpoints are shown. The heatmap is of the selected
+    /// endpoint alone, whatever the user looked at before asking for it.
+    fn shown_focus(&self) -> Focus {
+        match self.graph_kind {
+            GraphKind::Layers => self.focus,
+            GraphKind::Heatmap => Focus::SelectedEndpoint,
+        }
+    }
+
+    /// Returns the name of the probe whose samples the heatmap shows.
+    fn deepest_probe_name(&self) -> &'static str {
+        if self.has_metadata_layer {
+            "GETATTR"
+        } else {
+            "NULL"
+        }
+    }
 }
 
 /// How the room between the legend and the key hints is used.
@@ -196,7 +231,7 @@ pub fn render(area: Rect, buffer: &mut Buffer, screen: &Screen<'_>, theme: &Them
         area.width,
         area.height,
         screen.endpoints.len(),
-        screen.focus,
+        screen.shown_focus(),
     );
     if layout == Layout::TooSmall {
         render_too_small(area, buffer);
@@ -213,7 +248,12 @@ pub fn render(area: Rect, buffer: &mut Buffer, screen: &Screen<'_>, theme: &Them
         &status_text(screen, layout, area.width),
         theme,
     );
-    render_legend(area, buffer, screen.has_metadata_layer, theme);
+    match screen.graph_kind {
+        GraphKind::Layers => render_legend(area, buffer, screen.has_metadata_layer, theme),
+        GraphKind::Heatmap => {
+            render_heatmap_legend(area, buffer, screen.deepest_probe_name(), theme);
+        }
+    }
     let body = Rect {
         x: area.x,
         y: area.y + HEADER_HEIGHT,
@@ -221,17 +261,22 @@ pub fn render(area: Rect, buffer: &mut Buffer, screen: &Screen<'_>, theme: &Them
         height: area.height - HEADER_HEIGHT - FOOTER_HEIGHT,
     };
     let seconds = visible_seconds(screen.newest_second, area.width);
-    match layout {
-        Layout::Panels { panel_height } => {
+    match (layout, screen.graph_kind) {
+        (Layout::Panels { panel_height }, _) => {
             render_panels(body, buffer, screen, panel_height, &seconds, theme);
         }
-        Layout::Compact { list_height } => {
+        (Layout::Compact { list_height }, _) => {
             let (list_area, panel_area) = split_rows(body, list_height);
             render_list(list_area, buffer, screen, &seconds, theme);
             render_selected_panel(panel_area, buffer, screen, &seconds, theme);
         }
-        Layout::Single => render_selected_panel(body, buffer, screen, &seconds, theme),
-        Layout::TooSmall => {}
+        (Layout::Single, GraphKind::Layers) => {
+            render_selected_panel(body, buffer, screen, &seconds, theme);
+        }
+        (Layout::Single, GraphKind::Heatmap) => {
+            render_selected_heatmap(body, buffer, screen, &seconds, theme);
+        }
+        (Layout::TooSmall, _) => {}
     }
     render_hints(area, buffer, &hints_for(screen, layout), theme);
 }
@@ -303,8 +348,13 @@ fn status_text(screen: &Screen<'_>, layout: Layout, width: u16) -> String {
     if endpoint_count > 1 && screen.sort_order == SortOrder::WorstFirst {
         parts.push("worst first".to_string());
     }
-    if screen.scale_kind == ScaleKind::Logarithmic {
-        parts.push("log scale".to_string());
+    match screen.graph_kind {
+        GraphKind::Heatmap => parts.push("heatmap".to_string()),
+        GraphKind::Layers => {
+            if screen.scale_kind == ScaleKind::Logarithmic {
+                parts.push("log scale".to_string());
+            }
+        }
     }
     parts.push(format!("last {}s", window_length(width)));
     format!("{} ", parts.join(", "))
@@ -429,6 +479,37 @@ fn legend_entries(has_metadata_layer: bool, theme: &Theme) -> Vec<LegendEntry> {
     entries
 }
 
+/// Explains the heatmap in the row of the legend: what the shades mean and
+/// what the row marked `×` counts. A row too short for the whole sentence
+/// gets a shorter one.
+fn render_heatmap_legend(area: Rect, buffer: &mut Buffer, probe_name: &str, theme: &Theme) {
+    let shades = heatmap::SHADES.concat();
+    let texts = [
+        format!(" few to many {probe_name} probes in a second  "),
+        " few to many probes  ".to_string(),
+        " few to many  ".to_string(),
+    ];
+    let no_answer = " no answer";
+    // A space, the shades, the text, the mark and its meaning.
+    let fixed_width = 1 + heatmap::SHADES.len() + 1 + no_answer.chars().count();
+    let room = usize::from(area.width);
+    let mut chosen = &texts[texts.len() - 1];
+    for text in &texts {
+        if fixed_width + text.chars().count() <= room {
+            chosen = text;
+            break;
+        }
+    }
+    let line = Line::from(vec![
+        Span::raw(" "),
+        Span::raw(shades),
+        Span::raw(chosen.as_str()),
+        Span::styled(UNANSWERED_MARK, theme.lost_style()),
+        Span::raw(no_answer),
+    ]);
+    buffer.set_line(area.x, area.y + 1, &line, area.width);
+}
+
 /// A key and what it does, for the row of hints at the bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Hint {
@@ -447,23 +528,36 @@ impl Hint {
 /// Returns the hints for the keys that do something in the present state
 /// of the display, in the order they are shown.
 fn hints_for(screen: &Screen<'_>, layout: Layout) -> Vec<Hint> {
+    let has_several_endpoints = screen.endpoints.len() > 1;
     let mut hints = Vec::new();
-    if screen.endpoints.len() > 1 {
-        hints.push(Hint::new("↑↓ select", 4));
-        let enter = match screen.focus {
-            Focus::AllEndpoints => "enter zoom",
-            Focus::SelectedEndpoint => "enter back",
-        };
-        // Where the terminal shows one endpoint for lack of room, the key
-        // changes nothing that can be seen.
-        if layout != Layout::Single || screen.focus == Focus::SelectedEndpoint {
-            hints.push(Hint::new(enter, 3));
-        }
-        hints.push(Hint::new("s sort", 1));
+    if has_several_endpoints {
+        hints.push(Hint::new("↑↓ select", 5));
     }
-    hints.push(Hint::new("l log", 2));
-    hints.push(Hint::new("? help", 5));
-    hints.push(Hint::new("q quit", 6));
+    if screen.graph_kind == GraphKind::Heatmap {
+        // The heatmap has a scale of its own, so the key for the scale of
+        // the layer graphs is not offered here.
+        hints.push(Hint::new("h back", 4));
+        if has_several_endpoints {
+            hints.push(Hint::new("s sort", 1));
+        }
+    } else {
+        if has_several_endpoints {
+            let enter = match screen.focus {
+                Focus::AllEndpoints => "enter zoom",
+                Focus::SelectedEndpoint => "enter back",
+            };
+            // Where the terminal shows one endpoint for lack of room, the
+            // key changes nothing that can be seen.
+            if layout != Layout::Single || screen.focus == Focus::SelectedEndpoint {
+                hints.push(Hint::new(enter, 4));
+            }
+            hints.push(Hint::new("s sort", 1));
+        }
+        hints.push(Hint::new("h heatmap", 3));
+        hints.push(Hint::new("l log", 2));
+    }
+    hints.push(Hint::new("? help", 6));
+    hints.push(Hint::new("q quit", 7));
     hints
 }
 
@@ -556,7 +650,7 @@ fn render_panels(
         let panel = Panel {
             title: title_of(screen, position, SelectionMarks::Shown),
             note: endpoint.note,
-            columns,
+            graph: Graph::Layers(columns),
             summary: endpoint.history.summarize(seconds.clone()),
             has_metadata_layer: screen.has_metadata_layer,
         };
@@ -614,11 +708,46 @@ fn render_selected_panel(
     let panel = Panel {
         title: title_of(screen, screen.selected, SelectionMarks::Hidden),
         note: endpoint.note,
-        columns: &columns,
+        graph: Graph::Layers(&columns),
         summary: endpoint.history.summarize(seconds.clone()),
         has_metadata_layer: screen.has_metadata_layer,
     };
     panel::render(area, buffer, &panel, scale, theme);
+}
+
+/// Draws the panel of the selected endpoint into the whole of `area`, with
+/// the heatmap of its deepest probe inside.
+///
+/// The frame and its figures are those of the layer graph. The median and
+/// the 99th percentile in the title are of the same samples that the
+/// heatmap shows one by one.
+fn render_selected_heatmap(
+    area: Rect,
+    buffer: &mut Buffer,
+    screen: &Screen<'_>,
+    seconds: &RangeInclusive<u64>,
+    theme: &Theme,
+) {
+    let Some(endpoint) = screen.endpoints.get(screen.selected) else {
+        return;
+    };
+    let deepest_probe = endpoint.history.deepest_probe();
+    let mut columns = Vec::new();
+    for number in seconds.clone() {
+        let column = match endpoint.history.second(number) {
+            Some(second) => HeatColumn::from_probe_second(second.probe(deepest_probe)),
+            None => HeatColumn::default(),
+        };
+        columns.push(column);
+    }
+    let panel = Panel {
+        title: title_of(screen, screen.selected, SelectionMarks::Hidden),
+        note: endpoint.note,
+        graph: Graph::Heatmap(&columns),
+        summary: endpoint.history.summarize(seconds.clone()),
+        has_metadata_layer: screen.has_metadata_layer,
+    };
+    panel::render(area, buffer, &panel, heatmap::scale_for(&columns), theme);
 }
 
 /// Returns the scale for graphs that show the given columns.
@@ -753,6 +882,7 @@ mod tests {
             has_metadata_layer: true,
             selected: 0,
             focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Layers,
             help_first_line: None,
             scale_kind: ScaleKind::Linear,
             sort_order: SortOrder::AsGiven,
@@ -786,7 +916,7 @@ mod tests {
                 "│  0.50 ┤                    ▇▇▇▇▇▇▇▇▇▇                                        │",
                 "│  0.00 ┤▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▁▁▁▁▁▁▁▁▁▁                                        │",
                 "└ net 0.09  rpc 0.05  meta 0.17 ──────────────────────────────────── loss 0.0% ┘",
-                " ↑↓ select   enter zoom   s sort   l log   ? help   q quit                      ",
+                " ↑↓ select   enter zoom   s sort   h heatmap   l log   ? help   q quit          ",
             ]
         );
 
@@ -831,6 +961,7 @@ mod tests {
             has_metadata_layer: true,
             selected: 0,
             focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Layers,
             help_first_line: None,
             scale_kind: ScaleKind::Linear,
             sort_order: SortOrder::AsGiven,
@@ -859,6 +990,7 @@ mod tests {
             has_metadata_layer: true,
             selected: 0,
             focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Layers,
             help_first_line: None,
             scale_kind: ScaleKind::Linear,
             sort_order: SortOrder::AsGiven,
@@ -881,6 +1013,7 @@ mod tests {
             has_metadata_layer: true,
             selected: 0,
             focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Layers,
             help_first_line: None,
             scale_kind: ScaleKind::Linear,
             sort_order: SortOrder::AsGiven,
@@ -901,7 +1034,7 @@ mod tests {
                 "│ 0.125 ┤▁▁▁▁▁▁                        │",
                 "│ 0.000 ┤▆▆▆▆▆▆                        │",
                 "└ net 0.09  rpc 0.05  meta ─ loss 0.0% ┘",
-                " l log   ? help   q quit                ",
+                " h heatmap   l log   ? help   q quit    ",
             ]
         );
     }
@@ -924,6 +1057,7 @@ mod tests {
             newest_second: 5,
             has_metadata_layer: true,
             focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Layers,
             help_first_line: None,
             scale_kind: ScaleKind::Linear,
             sort_order: SortOrder::AsGiven,
@@ -958,7 +1092,7 @@ mod tests {
                 "│  0.22 ┤██████                                                                │",
                 "│  0.00 ┤▃▃▃▃▃▃                                                                │",
                 "└ net 0.09  rpc 0.83  meta 0.18 ──────────────────────────────────── loss 0.0% ┘",
-                " ↑↓ select   enter zoom   s sort   l log   ? help   q quit                      ",
+                " ↑↓ select   enter zoom   s sort   h heatmap   l log   ? help   q quit          ",
             ]
         );
     }
@@ -1018,6 +1152,7 @@ mod tests {
             newest_second: 5,
             has_metadata_layer: true,
             focus: Focus::SelectedEndpoint,
+            graph_kind: GraphKind::Layers,
             help_first_line: None,
             scale_kind: ScaleKind::Linear,
             sort_order: SortOrder::AsGiven,
@@ -1034,7 +1169,7 @@ mod tests {
         assert!(rows[3].starts_with("│ 0.375 ┤"), "{}", rows[3]);
         assert_eq!(
             rows[8].trim_end(),
-            " ↑↓ select   enter back   s sort   l log   ? help   q quit"
+            " ↑↓ select   enter back   s sort   h heatmap   l log   ? help   q quit"
         );
 
         screen.selected = 1;
@@ -1061,6 +1196,7 @@ mod tests {
             newest_second: 5,
             has_metadata_layer: true,
             focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Layers,
             help_first_line: None,
             scale_kind: ScaleKind::Logarithmic,
             sort_order: SortOrder::AsGiven,
@@ -1098,6 +1234,7 @@ mod tests {
             newest_second: 5,
             has_metadata_layer: true,
             focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Layers,
             help_first_line: Some(0),
             scale_kind: ScaleKind::Linear,
             sort_order: SortOrder::AsGiven,
@@ -1113,7 +1250,7 @@ mod tests {
         assert!(rows.iter().all(|row| !row.starts_with('┌')));
 
         // Scrolled down by nine lines, the text starts at its second part.
-        screen.help_first_line = Some(8);
+        screen.help_first_line = Some(9);
         let rows = rows_of(&draw(&screen, 80, 12, ColorMode::TrueColor));
         assert_eq!(rows[1].trim_end(), " The graph");
     }
@@ -1127,6 +1264,7 @@ mod tests {
             newest_second: 5,
             has_metadata_layer: true,
             focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Layers,
             help_first_line: None,
             scale_kind: ScaleKind::Linear,
             sort_order: SortOrder::AsGiven,
@@ -1135,17 +1273,23 @@ mod tests {
             let rows = rows_of(&draw(&screen, width, 15, ColorMode::TrueColor));
             rows[14].trim_end().to_string()
         };
-        // All six hints are 58 cells wide.
+        // All seven hints are 70 cells wide.
         assert_eq!(
-            hints(58),
-            " ↑↓ select   enter zoom   s sort   l log   ? help   q quit"
+            hints(70),
+            " ↑↓ select   enter zoom   s sort   h heatmap   l log   ? help   q quit"
         );
-        // The first to go are the ones the help screen also explains.
+        // The first to go are the keys that change how the endpoints are
+        // shown, then the ones that change which are shown. The way to the
+        // help, which explains them all, and the way out stay.
         assert_eq!(
-            hints(57),
-            " ↑↓ select   enter zoom   l log   ? help   q quit"
+            hints(69),
+            " ↑↓ select   enter zoom   h heatmap   l log   ? help   q quit"
         );
-        assert_eq!(hints(48), " ↑↓ select   enter zoom   ? help   q quit");
+        assert_eq!(
+            hints(60),
+            " ↑↓ select   enter zoom   h heatmap   ? help   q quit"
+        );
+        assert_eq!(hints(52), " ↑↓ select   enter zoom   ? help   q quit");
         assert_eq!(hints(40), " ↑↓ select   ? help   q quit");
     }
 
@@ -1162,6 +1306,7 @@ mod tests {
             has_metadata_layer: true,
             selected: 0,
             focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Layers,
             help_first_line: None,
             scale_kind: ScaleKind::Linear,
             sort_order: SortOrder::AsGiven,
@@ -1186,6 +1331,7 @@ mod tests {
             has_metadata_layer: true,
             selected: 0,
             focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Layers,
             help_first_line: None,
             scale_kind: ScaleKind::Linear,
             sort_order: SortOrder::AsGiven,
@@ -1213,6 +1359,7 @@ mod tests {
             has_metadata_layer: true,
             selected: 0,
             focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Layers,
             help_first_line: None,
             scale_kind: ScaleKind::Linear,
             sort_order: SortOrder::AsGiven,
@@ -1233,6 +1380,7 @@ mod tests {
             newest_second: 5,
             has_metadata_layer: true,
             focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Layers,
             help_first_line: None,
             scale_kind: ScaleKind::Linear,
             sort_order: SortOrder::WorstFirst,
@@ -1266,6 +1414,7 @@ mod tests {
             has_metadata_layer: true,
             selected: 0,
             focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Layers,
             help_first_line: None,
             scale_kind: ScaleKind::Linear,
             sort_order: SortOrder::AsGiven,
@@ -1294,6 +1443,7 @@ mod tests {
             has_metadata_layer: false,
             selected: 0,
             focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Layers,
             help_first_line: None,
             scale_kind: ScaleKind::Linear,
             sort_order: SortOrder::AsGiven,
@@ -1315,6 +1465,7 @@ mod tests {
             has_metadata_layer: true,
             selected: 0,
             focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Layers,
             help_first_line: None,
             scale_kind: ScaleKind::Linear,
             sort_order: SortOrder::AsGiven,
@@ -1335,5 +1486,176 @@ mod tests {
             assert_eq!(cell.fg, Color::Reset);
             assert_eq!(cell.bg, Color::Reset);
         }
+    }
+
+    /// Builds the history of an endpoint whose GETATTR probes take about
+    /// 0.3 ms, ten in each of the seconds 0 to 5. One probe of second 3
+    /// took 45 ms, and half the probes of second 4 were lost.
+    fn history_with_a_tail() -> History {
+        let mut history = History::new(ProbeKind::Getattr);
+        for second in 0..=5 {
+            history.record(&sample(ProbeKind::Handshake, second, answered(90)));
+            for probe in 0..10 {
+                history.record(&sample(ProbeKind::Null, second, answered(140)));
+                let outcome = match (second, probe) {
+                    (3, 9) => answered(45_000),
+                    (4, 5..) => ProbeOutcome::Lost,
+                    _ => answered(300 + probe),
+                };
+                history.record(&sample(ProbeKind::Getattr, second, outcome));
+            }
+        }
+        history
+    }
+
+    /// Returns a row of a panel without the right side of its frame and
+    /// the empty cells before it.
+    fn without_frame_end(row: &str) -> &str {
+        row.trim_end_matches('│').trim_end()
+    }
+
+    fn heatmap_screen<'run>(history: &'run History, other: &'run History) -> Screen<'run> {
+        Screen {
+            endpoints: vec![
+                view("vip1", "10.0.0.1", history),
+                view("vip2", "10.0.0.2", other),
+            ],
+            selected: 0,
+            newest_second: 5,
+            has_metadata_layer: true,
+            focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Heatmap,
+            help_first_line: None,
+            scale_kind: ScaleKind::Linear,
+            sort_order: SortOrder::AsGiven,
+        }
+    }
+
+    #[test]
+    fn the_heatmap_shows_one_slow_probe_that_the_medians_hide() {
+        let history = history_with_a_tail();
+        let other = steady_history(0..=5, 90, 140, 310);
+        let screen = heatmap_screen(&history, &other);
+        let buffer = draw(&screen, 80, 12, ColorMode::TrueColor);
+        let rows = rows_of(&buffer);
+
+        // The selected endpoint is alone, though the user had all in view.
+        assert_eq!(
+            rows[0],
+            format!(
+                "{:<45}{}",
+                " nfspulse v3/tcp", "endpoint 1 of 2, heatmap, last 60s "
+            )
+        );
+        assert_eq!(
+            rows[1].trim_end(),
+            " ░▒▓█ few to many GETATTR probes in a second  × no answer"
+        );
+        // The median of the minute is that of a healthy endpoint. The slow
+        // probe is in the 99th percentile, and in a cell of its own.
+        assert_eq!(
+            rows[2],
+            "┌ vip1 ──────────────────────────────────────────────── p50 0.30  p99 45.00 ms ┐"
+        );
+        // The samples lie between 0.3 and 45 ms, so the scale runs from 0.1
+        // to 100 ms: three powers of ten on six rows, half a power to a row.
+        let mut graph = Vec::new();
+        for row in &rows[3..10] {
+            graph.push(without_frame_end(row));
+        }
+        assert_eq!(
+            graph,
+            [
+                "│     × ┤    ▒", // second 4: five probes without an answer
+                "│  31.6 ┤   ░",  // second 3: the probe that took 45 ms
+                "│  10.0 ┤",
+                "│  3.16 ┤",
+                "│  1.00 ┤",
+                "│ 0.316 ┤",
+                "│ 0.100 ┤████▒█", // ten probes, nine in second 3, five in 4
+            ]
+        );
+        assert_eq!(
+            rows[11].trim_end(),
+            " ↑↓ select   h back   s sort   ? help   q quit"
+        );
+
+        // The probes without an answer have the color of a lost probe, and
+        // the cells of the scale the terminal's own color.
+        let theme = Theme::new(ColorMode::TrueColor);
+        assert_eq!(buffer[(6, 3)].symbol(), "×");
+        assert_eq!(Some(buffer[(6, 3)].fg), theme.lost_style().fg);
+        assert_eq!(Some(buffer[(9 + 4, 3)].fg), theme.lost_style().fg);
+        assert_eq!(buffer[(9 + 3, 4)].fg, ratatui::style::Color::Reset);
+    }
+
+    #[test]
+    fn the_heatmap_looks_the_same_without_color() {
+        let history = history_with_a_tail();
+        let other = steady_history(0..=5, 90, 140, 310);
+        let screen = heatmap_screen(&history, &other);
+        let colored = draw(&screen, 80, 12, ColorMode::TrueColor);
+        let plain = draw(&screen, 80, 12, ColorMode::Monochrome);
+        assert_eq!(rows_of(&colored), rows_of(&plain));
+        for cell in plain.content() {
+            assert_eq!(cell.fg, ratatui::style::Color::Reset);
+        }
+    }
+
+    #[test]
+    fn the_heatmap_of_a_run_without_an_export_is_of_the_null_probes() {
+        let mut history = History::new(ProbeKind::Null);
+        for second in 0..=5 {
+            history.record(&sample(ProbeKind::Handshake, second, answered(90)));
+            history.record(&sample(ProbeKind::Null, second, answered(140)));
+        }
+        let screen = Screen {
+            endpoints: vec![view("vip1", "10.0.0.1", &history)],
+            selected: 0,
+            newest_second: 5,
+            has_metadata_layer: false,
+            focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Heatmap,
+            help_first_line: None,
+            scale_kind: ScaleKind::Linear,
+            sort_order: SortOrder::AsGiven,
+        };
+        let rows = rows_of(&draw(&screen, 60, 9, ColorMode::TrueColor));
+        assert_eq!(
+            rows[0],
+            format!(
+                "{:<30}{}",
+                " nfspulse v3/tcp", "1 endpoint, heatmap, last 49s "
+            )
+        );
+        assert_eq!(
+            rows[1].trim_end(),
+            " ░▒▓█ few to many NULL probes in a second  × no answer"
+        );
+        // One probe a second at 0.14 ms: a scale of one power of ten, on
+        // the three rows a panel of the smallest height has for it.
+        assert_eq!(without_frame_end(&rows[3]), "│     × ┤");
+        assert_eq!(without_frame_end(&rows[4]), "│ 0.464 ┤");
+        assert_eq!(without_frame_end(&rows[5]), "│ 0.215 ┤");
+        assert_eq!(without_frame_end(&rows[6]), "│ 0.100 ┤██████");
+        // With one endpoint there is nothing to select or to sort.
+        assert_eq!(rows[8].trim_end(), " h back   ? help   q quit");
+    }
+
+    #[test]
+    fn a_narrow_terminal_gets_a_shorter_legend_for_the_heatmap() {
+        let history = history_with_a_tail();
+        let other = steady_history(0..=5, 90, 140, 310);
+        let screen = heatmap_screen(&history, &other);
+        let legend = |width: u16| {
+            let rows = rows_of(&draw(&screen, width, 12, ColorMode::TrueColor));
+            rows[1].trim_end().to_string()
+        };
+        assert_eq!(
+            legend(57),
+            " ░▒▓█ few to many GETATTR probes in a second  × no answer"
+        );
+        assert_eq!(legend(56), " ░▒▓█ few to many probes  × no answer");
+        assert_eq!(legend(40), " ░▒▓█ few to many probes  × no answer");
     }
 }

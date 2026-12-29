@@ -13,6 +13,9 @@
 //! The 99th percentile is a number in the title and not a line in the graph.
 //! A single spike would set the scale and flatten everything else.
 //!
+//! Inside the frame is one of two graphs, see [`Graph`]: the layers of each
+//! second, or the [`heatmap`] of every sample.
+//!
 //! An endpoint that needs attention says so three times over: in words next
 //! to its name (`▼ down`, `▲ rpc slow`; see
 //! [`endpoint_title`]), in the figures, and in the color of its frame. The
@@ -31,7 +34,10 @@ use crate::ui::axis;
 use crate::ui::axis::Scale;
 use crate::ui::endpoint_title;
 use crate::ui::endpoint_title::EndpointTitle;
+use crate::ui::heatmap;
+use crate::ui::heatmap::HeatColumn;
 use crate::ui::layer_graph;
+use crate::ui::layer_graph::UNANSWERED_MARK;
 use crate::ui::theme::Theme;
 
 /// Fewest rows a panel can have and still be worth reading: the two rows of
@@ -51,6 +57,17 @@ const RIGHT_MARGIN: u16 = 1;
 /// The tick mark that joins a label of the axis to its row of the graph.
 const AXIS_TICK: &str = "┤";
 
+/// What a panel draws inside its frame. Either way there is one column
+/// for each second, oldest first, and no more columns than [`graph_width`]
+/// allows.
+#[derive(Debug, Clone, Copy)]
+pub enum Graph<'run> {
+    /// The median latency of each second, divided into its layers.
+    Layers(&'run [Column]),
+    /// Every sample of the deepest probe, by second and by latency.
+    Heatmap(&'run [HeatColumn<'run>]),
+}
+
 /// Everything a panel shows.
 #[derive(Debug, Clone)]
 pub struct Panel<'run> {
@@ -59,9 +76,8 @@ pub struct Panel<'run> {
     /// A sentence about the endpoint to show in place of the layer figures,
     /// such as the reason it is down.
     pub note: Option<&'run str>,
-    /// The seconds to draw, oldest first, no more than
-    /// [`graph_width`] allows.
-    pub columns: &'run [Column],
+    /// The seconds to draw.
+    pub graph: Graph<'run>,
     /// The figures for the same seconds.
     pub summary: WindowSummary,
     /// Whether the run probes an export and so has a metadata layer.
@@ -102,14 +118,22 @@ pub fn render(area: Rect, buffer: &mut Buffer, panel: &Panel<'_>, scale: Scale, 
         &loss_line(&panel.summary, theme),
     );
 
-    render_axis(inside, buffer, scale, theme);
     let graph_area = Rect {
         x: inside.x.saturating_add(AXIS_WIDTH),
         y: inside.y,
         width: graph_width(area.width),
         height: inside.height,
     };
-    layer_graph::render(graph_area, buffer, panel.columns, scale, theme);
+    match panel.graph {
+        Graph::Layers(columns) => {
+            render_axis(inside, buffer, scale, theme);
+            layer_graph::render(graph_area, buffer, columns, scale, theme);
+        }
+        Graph::Heatmap(columns) => {
+            render_heatmap_axis(inside, buffer, scale, theme);
+            heatmap::render(graph_area, buffer, columns, scale, theme);
+        }
+    }
 }
 
 /// Writes one text at the left and one at the right of a row of the frame.
@@ -232,6 +256,29 @@ pub fn format_latency(latency: Option<Duration>) -> String {
     }
 }
 
+/// Draws the axis of a heatmap: the mark of the probes without an answer
+/// next to the top row, which counts them, and the latency scale next to
+/// the rows below it.
+fn render_heatmap_axis(inside: Rect, buffer: &mut Buffer, scale: Scale, theme: &Theme) {
+    if inside.width < AXIS_WIDTH || inside.height <= heatmap::UNANSWERED_ROWS {
+        return;
+    }
+    let mark = format!("{UNANSWERED_MARK:>width$}", width = axis::LABEL_WIDTH);
+    buffer.set_string(inside.x + 1, inside.y, mark, theme.lost_style());
+    buffer.set_string(
+        inside.x + AXIS_WIDTH - 1,
+        inside.y,
+        AXIS_TICK,
+        theme.muted_style(),
+    );
+    let scale_rows = Rect {
+        y: inside.y + heatmap::UNANSWERED_ROWS,
+        height: inside.height - heatmap::UNANSWERED_ROWS,
+        ..inside
+    };
+    render_axis(scale_rows, buffer, scale, theme);
+}
+
 /// Draws the axis: for each row, the latency at the bottom of the row.
 fn render_axis(inside: Rect, buffer: &mut Buffer, scale: Scale, theme: &Theme) {
     if inside.width < AXIS_WIDTH {
@@ -306,7 +353,7 @@ mod tests {
                 selection: Selection::NotSelected,
             },
             note: None,
-            columns,
+            graph: Graph::Layers(columns),
             summary,
             has_metadata_layer: true,
         }

@@ -4,9 +4,10 @@
 //! draw. [`screen`] decides what the terminal has room for and lays it
 //! out: a [`panel`] for each endpoint, or the [`compact_list`] when there
 //! are too many, or the [`help`]. A panel is a frame with the endpoint's
-//! [`endpoint_title`] and figures around a [`layer_graph`], which takes its
-//! scale from [`axis`] and its colors from [`theme`]. [`order`] says which
-//! endpoint comes first.
+//! [`endpoint_title`] and figures around a graph: the [`layer_graph`] of
+//! medians, or the [`heatmap`] of every sample. Both take their scale from
+//! [`axis`] and their colors from [`theme`]. [`order`] says which endpoint
+//! comes first.
 //!
 //! All of that is plain code that draws into a buffer, so it is tested
 //! without a terminal. Only [`terminal`] touches the real one.
@@ -15,6 +16,7 @@ pub mod app;
 pub mod axis;
 pub mod compact_list;
 pub mod endpoint_title;
+pub mod heatmap;
 pub mod help;
 pub mod layer_graph;
 pub mod order;

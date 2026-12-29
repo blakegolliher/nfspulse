@@ -23,7 +23,7 @@ use crate::ui::help;
 use crate::ui::order;
 use crate::ui::order::SortOrder;
 use crate::ui::screen;
-use crate::ui::screen::{EndpointView, Focus, Layout, Screen};
+use crate::ui::screen::{EndpointView, Focus, GraphKind, Layout, Screen};
 
 /// How long a note about an endpoint stays on screen. A note about an
 /// endpoint that is down stays for as long as it is down.
@@ -78,6 +78,7 @@ pub struct App {
     /// the graph below it then shows the worst one without a key pressed.
     chosen: Option<usize>,
     focus: Focus,
+    graph_kind: GraphKind,
     /// The first line of the help text in sight, if the help is open.
     help_first_line: Option<usize>,
     /// The order the user asked for with the sort key. `None` until then,
@@ -126,6 +127,7 @@ impl App {
             height: 0,
             chosen: None,
             focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Layers,
             help_first_line: None,
             sort_choice: None,
             scale_kind: ScaleKind::Linear,
@@ -212,6 +214,21 @@ impl App {
             KeyCode::Char('?') => self.help_first_line = Some(0),
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(Step::Up),
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(Step::Down),
+            KeyCode::Char('s') => {
+                self.sort_choice = Some(self.sort_order().toggled());
+            }
+            code => match self.graph_kind {
+                GraphKind::Layers => self.handle_key_at_layer_graphs(code),
+                GraphKind::Heatmap => self.handle_key_at_heatmap(code),
+            },
+        }
+    }
+
+    /// Reacts to the keys that only mean something while the layer graphs
+    /// are shown.
+    fn handle_key_at_layer_graphs(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Char('h') => self.graph_kind = GraphKind::Heatmap,
             KeyCode::Enter => {
                 self.focus = match self.focus {
                     Focus::AllEndpoints => Focus::SelectedEndpoint,
@@ -219,9 +236,6 @@ impl App {
                 };
             }
             KeyCode::Esc => self.focus = Focus::AllEndpoints,
-            KeyCode::Char('s') => {
-                self.sort_choice = Some(self.sort_order().toggled());
-            }
             KeyCode::Char('l') => {
                 self.scale_kind = match self.scale_kind {
                     ScaleKind::Linear => ScaleKind::Logarithmic,
@@ -229,6 +243,17 @@ impl App {
                 };
             }
             _ => {}
+        }
+    }
+
+    /// Reacts to the keys that only mean something while the heatmap is
+    /// shown: those that lead back to what was shown before it.
+    ///
+    /// The key for the scale does nothing here. The heatmap is always
+    /// logarithmic, and a key should not change what cannot be seen.
+    fn handle_key_at_heatmap(&mut self, code: KeyCode) {
+        if matches!(code, KeyCode::Char('h') | KeyCode::Enter | KeyCode::Esc) {
+            self.graph_kind = GraphKind::Layers;
         }
     }
 
@@ -313,6 +338,7 @@ impl App {
             newest_second: self.newest_second(now),
             has_metadata_layer: self.has_metadata_layer,
             focus: self.focus,
+            graph_kind: self.graph_kind,
             help_first_line: self.help_first_line,
             scale_kind: self.scale_kind,
             sort_order: self.sort_order(),
@@ -1079,5 +1105,121 @@ mod tests {
         }
         let now = start + Duration::from_secs(100);
         assert_eq!(app.screen(now).endpoints[2].slow_layers, [Band::Rpc]);
+    }
+
+    #[test]
+    fn h_shows_the_heatmap_of_the_selected_endpoint_and_leads_back() {
+        let (mut app, start) = app_with(3);
+        app.tick(start, 80, 24);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.screen(start).graph_kind, GraphKind::Layers);
+
+        press(&mut app, KeyCode::Char('h'));
+        let screen = app.screen(start);
+        assert_eq!(screen.graph_kind, GraphKind::Heatmap);
+        assert_eq!(screen.endpoints[screen.selected].address, "127.0.0.2");
+        // The arrows still change the endpoint.
+        press(&mut app, KeyCode::Down);
+        let screen = app.screen(start);
+        assert_eq!(screen.graph_kind, GraphKind::Heatmap);
+        assert_eq!(screen.endpoints[screen.selected].address, "127.0.0.3");
+
+        // Back to all endpoints, which is what was shown before.
+        press(&mut app, KeyCode::Char('h'));
+        let screen = app.screen(start);
+        assert_eq!(screen.graph_kind, GraphKind::Layers);
+        assert_eq!(screen.focus, Focus::AllEndpoints);
+    }
+
+    #[test]
+    fn enter_and_escape_leave_the_heatmap_for_what_was_shown_before() {
+        let (mut app, start) = app_with(3);
+        app.tick(start, 80, 24);
+        // From the zoomed panel into the heatmap and back to the panel.
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.screen(start).graph_kind, GraphKind::Heatmap);
+        press(&mut app, KeyCode::Enter);
+        let screen = app.screen(start);
+        assert_eq!(screen.graph_kind, GraphKind::Layers);
+        assert_eq!(screen.focus, Focus::SelectedEndpoint);
+
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::Esc);
+        let screen = app.screen(start);
+        assert_eq!(screen.graph_kind, GraphKind::Layers);
+        assert_eq!(screen.focus, Focus::SelectedEndpoint);
+        assert!(!app.should_quit());
+    }
+
+    #[test]
+    fn the_key_for_the_scale_does_nothing_while_the_heatmap_is_shown() {
+        let (mut app, start) = app();
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::Char('l'));
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.screen(start).scale_kind, ScaleKind::Linear);
+        // The key for the order works everywhere: the title row shows it.
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.screen(start).sort_order, SortOrder::WorstFirst);
+    }
+
+    #[test]
+    fn the_heatmap_of_a_run_drawn_from_its_events_shows_the_slow_probe() {
+        // Thirty seconds of probes at ten a second. One GETATTR probe of
+        // second 20 takes 80 ms, and the median of no second shows it.
+        let (mut app, start) = app();
+        for second in 0..30 {
+            for tenth in 0..10 {
+                let scheduled_ms = second * 1000 + tenth * 100;
+                let getattr = if (second, tenth) == (20, 4) {
+                    80_000
+                } else {
+                    310
+                };
+                app.handle_event(sample(0, ProbeKind::Null, scheduled_ms, 140), start);
+                app.handle_event(sample(0, ProbeKind::Getattr, scheduled_ms, getattr), start);
+            }
+        }
+        let now = start + Duration::from_millis(29_900);
+        app.tick(now, 80, 12);
+        // The rows inside the frame of the panel, each without the right
+        // side of the frame and the empty cells before it.
+        let graph_rows = |app: &App| {
+            let buffer = draw(app, now, 80, 12);
+            let mut rows = Vec::new();
+            for y in 3..10 {
+                let row = row_of(&buffer, y);
+                rows.push(row.trim_end_matches('│').trim_end().to_string());
+            }
+            rows
+        };
+        // The layer graph of the first endpoint alone: in every row, the
+        // column of second 20 looks like all the others.
+        press(&mut app, KeyCode::Enter);
+        let layers = graph_rows(&app);
+        assert_eq!(layers[6].chars().count(), 9 + 30);
+        for row in &layers {
+            let cells: Vec<char> = row.chars().skip(9).collect();
+            for &cell in &cells {
+                assert_eq!(cell, cells[0], "{row}");
+            }
+        }
+
+        press(&mut app, KeyCode::Char('h'));
+        let heatmap = graph_rows(&app);
+        assert_eq!(
+            heatmap,
+            [
+                "│     × ┤".to_string(),
+                format!("│  31.6 ┤{}░", " ".repeat(20)),
+                "│  10.0 ┤".to_string(),
+                "│  3.16 ┤".to_string(),
+                "│  1.00 ┤".to_string(),
+                "│ 0.316 ┤".to_string(),
+                format!("│ 0.100 ┤{}", "█".repeat(30)),
+            ]
+        );
     }
 }

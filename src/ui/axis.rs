@@ -107,18 +107,44 @@ impl Scale {
     /// lowest edge, so that every band has room. The scale covers at least
     /// one power of ten and at most four.
     pub fn logarithmic(lowest_edge: Option<Duration>, tallest: Option<Duration>) -> Self {
-        let (Some(lowest_edge), Some(tallest)) = (lowest_edge, tallest) else {
+        Self::powers_of_ten(lowest_edge, tallest, Some(MOST_POWERS_OF_TEN))
+    }
+
+    /// Returns the logarithmic scale that covers every latency from
+    /// `lowest` to `highest`, however many powers of ten lie between them.
+    /// `None` means there is no latency yet.
+    ///
+    /// The heatmap uses it. Each of its rows is a range of latency that
+    /// collects the samples falling into it, so a row that stands for less
+    /// than a power of ten is no loss there, while a sample drawn in a row
+    /// it does not belong to would be.
+    pub fn logarithmic_covering(lowest: Option<Duration>, highest: Option<Duration>) -> Self {
+        Self::powers_of_ten(lowest, highest, None)
+    }
+
+    /// Returns the logarithmic scale from the largest power of ten that is
+    /// not above `lowest` to the smallest that is not below `highest`. With
+    /// `most_powers`, the bottom is no further below the top than that
+    /// many powers of ten.
+    fn powers_of_ten(
+        lowest: Option<Duration>,
+        highest: Option<Duration>,
+        most_powers: Option<u32>,
+    ) -> Self {
+        let (Some(lowest), Some(highest)) = (lowest, highest) else {
             return Self::Logarithmic {
                 bottom: DEFAULT_LOG_BOTTOM,
                 top: DEFAULT_TOP,
             };
         };
-        let top = round_up(tallest.max(SMALLEST_TOP), &POWER_OF_TEN_DIGITS);
-        let highest_bottom = top / 10;
-        let lowest_bottom = (top / 10_u32.pow(MOST_POWERS_OF_TEN)).max(LOWEST_LOG_BOTTOM);
+        let top = round_up(highest.max(SMALLEST_TOP), &POWER_OF_TEN_DIGITS);
+        let lowest_bottom = match most_powers {
+            Some(most_powers) => (top / 10_u32.pow(most_powers)).max(LOWEST_LOG_BOTTOM),
+            None => LOWEST_LOG_BOTTOM,
+        };
 
-        let mut bottom = highest_bottom;
-        while bottom > lowest_edge && bottom > lowest_bottom {
+        let mut bottom = top / 10;
+        while bottom > lowest && bottom > lowest_bottom {
             bottom /= 10;
         }
         Self::Logarithmic { bottom, top }
@@ -411,5 +437,42 @@ mod tests {
         assert_eq!(scale.label(micros(3_162)), " 3.16");
         assert_eq!(scale.label(micros(31_623)), " 31.6");
         assert_eq!(scale.label(micros(316_228)), "  316");
+    }
+
+    #[test]
+    fn a_covering_logarithmic_scale_has_no_limit_of_powers_of_ten() {
+        // From 0.02 ms to 3 s there are more than five powers of ten. The
+        // scale for graphs would stop four below its top, at 1 ms.
+        assert_eq!(
+            Scale::logarithmic_covering(Some(micros(20)), Some(micros(3_000_000))),
+            Scale::Logarithmic {
+                bottom: micros(10),
+                top: micros(10_000_000),
+            }
+        );
+        assert_eq!(
+            Scale::logarithmic(Some(micros(20)), Some(micros(3_000_000))),
+            Scale::Logarithmic {
+                bottom: micros(1_000),
+                top: micros(10_000_000),
+            }
+        );
+    }
+
+    #[test]
+    fn a_covering_logarithmic_scale_spans_at_least_one_power_of_ten() {
+        // Every sample is between 0.25 and 0.9 ms: the scale is 0.1 to 1 ms.
+        assert_eq!(
+            Scale::logarithmic_covering(Some(micros(250)), Some(micros(900))),
+            Scale::Logarithmic {
+                bottom: micros(100),
+                top: micros(1_000),
+            }
+        );
+        // Without a sample it is the same scale as for graphs.
+        assert_eq!(
+            Scale::logarithmic_covering(None, None),
+            Scale::logarithmic(None, None)
+        );
     }
 }

@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 
 use crate::history::Band;
 use crate::slowness::{MIN_ENDPOINTS, SLOW_FACTOR, SLOW_MARGIN, SLOW_SECONDS};
+use crate::ui::heatmap;
 use crate::ui::layer_graph::UNANSWERED_MARK;
 use crate::ui::theme::{ColorMode, Theme};
 
@@ -40,6 +41,7 @@ pub fn lines(theme: &Theme) -> Vec<Line<'static>> {
         plain("   ↑ ↓  or  k j   select an endpoint"),
         plain("   enter          show the selected endpoint alone, and all again"),
         plain("   s              sort: worst first, or as given on the command line"),
+        plain("   h              heatmap of the selected endpoint, and back"),
         plain("   l              linear or logarithmic scale"),
         plain("   ?              this help"),
         plain("   q  or  Ctrl-C  quit and print the summary of the run"),
@@ -67,6 +69,21 @@ pub fn lines(theme: &Theme) -> Vec<Line<'static>> {
         plain("   not measurements. p50 and p99 are exact, from the samples on screen."),
         plain("   On a logarithmic scale the thickness of a band says nothing. Read"),
         plain("   where its edges are, and the figures at the bottom of the panel."),
+        plain(""),
+        heading(" The heatmap"),
+        plain("   Every GETATTR probe of the selected endpoint, or NULL without"),
+        plain("   --export, and not one median for each second. One column is one"),
+        plain("   second. A row is a range of latency on a logarithmic scale. A"),
+        plain("   cell is the denser, the more probes of its second fell into its"),
+        Line::raw(format!(
+            "   range: {}. One slow probe among many fast ones shows here.",
+            heatmap::SHADES.join(" ")
+        )),
+        Line::from(vec![
+            Span::raw("   "),
+            Span::styled(UNANSWERED_MARK, theme.lost_style()),
+            Span::raw(" row        probes that got no answer, counted the same way"),
+        ]),
         plain(""),
         heading(" The marks"),
         plain("   ▼ down       the connection failed; the bottom of the panel says why"),
@@ -153,7 +170,16 @@ mod tests {
         assert!(text.contains("░ network"), "{text}");
         assert!(text.contains("▒ rpc"), "{text}");
         assert!(text.contains("▓ metadata"), "{text}");
-        assert!(!text.contains(BAND_BLOCK), "{text}");
+        assert!(text.contains("? unknown"), "{text}");
+        // With color, every band has the same character and its own color.
+        let colored = super::tests::text(ColorMode::TrueColor).join("\n");
+        for name in ["network", "rpc", "metadata", "unknown"] {
+            assert!(
+                colored.contains(&format!("{BAND_BLOCK} {name}")),
+                "{colored}"
+            );
+            assert!(!text.contains(&format!("{BAND_BLOCK} {name}")), "{text}");
+        }
     }
 
     #[test]

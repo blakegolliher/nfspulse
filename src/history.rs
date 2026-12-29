@@ -35,15 +35,42 @@ pub struct ProbeSecond {
     lost: u64,
     /// Number of probes that the server answered with a refusal or an error.
     error_replies: u64,
+    /// Number of probes, whatever became of them, that were sent late.
+    late_sends: u64,
 }
 
 impl ProbeSecond {
-    fn record(&mut self, outcome: ProbeOutcome) {
-        match outcome {
+    fn record(&mut self, sample: &Sample) {
+        match sample.outcome {
             ProbeOutcome::Answered { latency } => self.latencies.push(latency),
             ProbeOutcome::Lost => self.lost += 1,
             ProbeOutcome::ErrorReply => self.error_replies += 1,
         }
+        if sample.sent_late {
+            self.late_sends += 1;
+        }
+    }
+
+    /// Returns the latency of every probe that was answered, in the order
+    /// the answers arrived.
+    pub fn latencies(&self) -> &[Duration] {
+        &self.latencies
+    }
+
+    /// Returns the number of probes that were lost.
+    pub fn lost(&self) -> u64 {
+        self.lost
+    }
+
+    /// Returns the number of probes that the server answered with a refusal
+    /// or an error.
+    pub fn error_replies(&self) -> u64 {
+        self.error_replies
+    }
+
+    /// Returns the number of probes that were sent late.
+    pub fn late_sends(&self) -> u64 {
+        self.late_sends
     }
 
     /// Returns the median latency of the answered probes, or `None` if none
@@ -287,7 +314,18 @@ impl History {
             .entry(second)
             .or_default()
             .probe_mut(sample.kind)
-            .record(sample.outcome);
+            .record(sample);
+    }
+
+    /// Returns the probe that reaches furthest into the server in this run.
+    pub fn deepest_probe(&self) -> ProbeKind {
+        self.deepest_probe
+    }
+
+    /// Returns everything known about one second, or `None` if no probe
+    /// scheduled in it has an outcome yet.
+    pub fn second(&self, number: u64) -> Option<&Second> {
+        self.seconds.get(&number)
     }
 
     /// Forgets every second before the given one.
@@ -730,5 +768,41 @@ mod tests {
         assert_eq!(second_of(Duration::from_millis(999)), 0);
         assert_eq!(second_of(Duration::from_secs(1)), 1);
         assert_eq!(second_of(Duration::from_millis(61_500)), 61);
+    }
+
+    #[test]
+    fn a_second_keeps_every_latency_and_counts_what_has_none() {
+        let mut history = History::new(ProbeKind::Null);
+        history.record(&sample(ProbeKind::Null, 1_000, answered(200)));
+        history.record(&sample(ProbeKind::Null, 1_100, ProbeOutcome::Lost));
+        history.record(&sample(ProbeKind::Null, 1_200, answered(150)));
+        history.record(&sample(ProbeKind::Null, 1_300, ProbeOutcome::ErrorReply));
+        history.record(&sample(ProbeKind::Null, 1_400, ProbeOutcome::Lost));
+
+        let second = history.second(1).expect("second 1 has samples");
+        let null = second.probe(ProbeKind::Null);
+        assert_eq!(null.latencies(), [micros(200), micros(150)]);
+        assert_eq!(null.lost(), 2);
+        assert_eq!(null.error_replies(), 1);
+        assert_eq!(null.probes(), 5);
+        assert_eq!(second.probe(ProbeKind::Handshake).probes(), 0);
+        assert!(history.second(0).is_none());
+        assert_eq!(history.deepest_probe(), ProbeKind::Null);
+    }
+
+    #[test]
+    fn late_sends_are_counted_whatever_became_of_the_probe() {
+        let mut history = History::new(ProbeKind::Null);
+        let late = |scheduled_ms: u64, outcome: ProbeOutcome| Sample {
+            sent_late: true,
+            ..sample(ProbeKind::Null, scheduled_ms, outcome)
+        };
+        history.record(&late(2_000, answered(200)));
+        history.record(&late(2_100, ProbeOutcome::Lost));
+        history.record(&sample(ProbeKind::Null, 2_200, answered(210)));
+
+        let second = history.second(2).expect("second 2 has samples");
+        assert_eq!(second.probe(ProbeKind::Null).late_sends(), 2);
+        assert_eq!(second.probe(ProbeKind::Null).probes(), 3);
     }
 }

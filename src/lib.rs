@@ -7,9 +7,11 @@
 //! The modules, from the wire upwards:
 //!
 //! - [`xdr`] and [`rpc`] encode and decode messages. They do no I/O.
-//! - [`nfs3`] defines the procedures that are called.
+//! - [`nfs3`], [`mount`] and [`portmap`] define the procedures that are
+//!   called, one module per protocol.
 //! - [`connection`] opens sockets, and [`rpc_client`] makes simple blocking
 //!   calls over them.
+//! - [`identity`] reads the credential that MOUNT and GETATTR calls carry.
 //! - [`schedule`], [`prober`] and [`handshake`] send the probes and time
 //!   them, and [`monitor`] starts a thread for each.
 //! - [`sample`] and [`event`] carry results from the probing threads to the
@@ -24,10 +26,13 @@ pub mod endpoint;
 pub mod event;
 pub mod handshake;
 pub mod headless;
+pub mod identity;
 pub mod monitor;
+pub mod mount;
 pub mod nfs3;
 pub mod options;
 pub mod output;
+pub mod portmap;
 pub mod prober;
 pub mod rpc;
 pub mod rpc_client;

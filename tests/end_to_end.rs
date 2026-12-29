@@ -685,9 +685,9 @@ fn the_endpoints_of_a_run_are_probed_at_staggered_times() {
         export: Some(export_settings(MountPort::Fixed(port))),
     };
     let (sender, receiver) = mpsc::channel();
-    let thread_count =
+    let started =
         monitor::start(&endpoints, &plan, &sender).expect("every fake server is in reach");
-    let events = collect_events(&receiver, thread_count);
+    let events = collect_events(&receiver, started.thread_count);
 
     // Half the interval, 30 ms, is shared by three endpoints, so each has a
     // part of 10 ms: it sends NULL at the start of its part, GETATTR half an

@@ -78,11 +78,18 @@ struct Preparation {
     root_handle: Option<FileHandle>,
 }
 
+/// What [`start`] set in motion.
+#[derive(Debug, Clone, Copy)]
+pub struct StartedProbes {
+    /// The moment from which every probe's scheduled time is counted.
+    pub start: Instant,
+    /// Number of threads started. With a `count` in the plan, each of them
+    /// sends one [`Event::Finished`] when it is done.
+    pub thread_count: usize,
+}
+
 /// Prepares every endpoint and starts its probing threads. The threads
 /// report to `events`.
-///
-/// Returns the number of threads started. With a `count` in the plan, each
-/// thread sends one [`Event::Finished`] when it is done.
 ///
 /// An endpoint that is out of reach is not an error: a note says why, and
 /// its prober starts in the down state and keeps trying.
@@ -96,7 +103,7 @@ pub fn start(
     endpoints: &[Endpoint],
     plan: &ProbePlan,
     events: &Sender<Event>,
-) -> Result<usize, StartError> {
+) -> Result<StartedProbes, StartError> {
     let mut preparations = Vec::with_capacity(endpoints.len());
     for endpoint in endpoints {
         preparations.push(prepare(endpoint, plan, events)?);
@@ -113,7 +120,10 @@ pub fn start(
         start_handshake_probe(endpoint, plan, timing, events)?;
         thread_count += 2;
     }
-    Ok(thread_count)
+    Ok(StartedProbes {
+        start,
+        thread_count,
+    })
 }
 
 fn prepare(

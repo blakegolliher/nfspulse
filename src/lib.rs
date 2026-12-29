@@ -20,8 +20,9 @@
 //! - [`statistics`] turns the samples of a whole run into numbers, and
 //!   [`output`] turns the numbers into text. [`history`] keeps the samples
 //!   of the last minute, second by second, for a live display.
-//! - [`options`], [`endpoint`] and [`headless`] tie these together for the
-//!   command line.
+//! - [`options`], [`endpoint`] and [`run`] turn a command line into a
+//!   running set of probes.
+//! - [`headless`] shows a run as a summary at its end.
 
 pub mod connection;
 pub mod endpoint;
@@ -40,6 +41,7 @@ pub mod prober;
 pub mod root_handle;
 pub mod rpc;
 pub mod rpc_client;
+pub mod run;
 pub mod sample;
 pub mod schedule;
 pub mod statistics;

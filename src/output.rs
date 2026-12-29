@@ -12,7 +12,7 @@ use crate::statistics::{EndpointStatistics, ProbeStatistics, RunStatistics};
 
 /// The text shown in place of a number that does not exist, such as the
 /// median of a probe that was never answered.
-const NOT_AVAILABLE: &str = "n/a";
+pub const NOT_AVAILABLE: &str = "n/a";
 
 /// The summary printed at the end of a run: one table per endpoint with one
 /// row per kind of probe, followed by the layers computed from them.
@@ -53,18 +53,24 @@ impl fmt::Display for Summary<'_> {
             write_layers_row(formatter, statistics)?;
         }
         writeln!(formatter)?;
-        writeln!(
-            formatter,
-            "Latencies are in milliseconds and cover answered probes only. 'late' counts probes \
-             sent more than 1 ms behind schedule, which means the client was short of CPU."
-        )?;
-        writeln!(
-            formatter,
-            "Layers are estimates: network is the handshake's median (p50), rpc is what the \
-             null median adds to it, and metadata is what the getattr median adds to that."
-        )
+        for line in EXPLANATION {
+            writeln!(formatter, "{line}")?;
+        }
+        Ok(())
     }
 }
+
+/// What the figures of the summary mean. The lines are broken by hand to fit
+/// a terminal of 80 columns, because a terminal breaks a line that is too
+/// long in the middle of a word.
+const EXPLANATION: [&str; 6] = [
+    "Latencies are in milliseconds and cover answered probes only.",
+    "'late' counts probes sent more than 1 ms behind schedule, which means the",
+    "client was short of CPU.",
+    "Layers are estimates: network is the handshake's median (p50), rpc is what",
+    "the null median adds to it, and metadata is what the getattr median adds to",
+    "that.",
+];
 
 fn write_table_header(formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     writeln!(
@@ -221,6 +227,13 @@ mod tests {
                 "layers", "network", "1.000", "rpc", "2.000", "metadata", "n/a"
             ]
         );
+    }
+
+    #[test]
+    fn the_explanation_fits_a_terminal_of_80_columns() {
+        for line in EXPLANATION {
+            assert!(line.chars().count() <= 80, "{line}");
+        }
     }
 
     #[test]

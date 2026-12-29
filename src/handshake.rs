@@ -45,7 +45,7 @@ pub const HANDSHAKE_INTERVAL: Duration = Duration::from_secs(1);
 /// slip. The bound costs nothing: Linux resends an unanswered SYN after one
 /// second, so a handshake that is not complete after 900 ms has lost its
 /// first SYN or SYN-ACK, and "lost" is the right word for it.
-const MAX_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(900);
+pub const MAX_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(900);
 
 /// What the handshake probe needs to know to probe one endpoint.
 #[derive(Debug, Clone)]

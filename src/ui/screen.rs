@@ -39,6 +39,8 @@ use crate::ui::endpoint_title::{EndpointTitle, Selection};
 use crate::ui::heatmap;
 use crate::ui::heatmap::HeatColumn;
 use crate::ui::help;
+use crate::ui::hints;
+use crate::ui::hints::Hint;
 use crate::ui::legend;
 use crate::ui::order::SortOrder;
 use crate::ui::panel;
@@ -77,9 +79,6 @@ const TITLE_GAP: usize = 2;
 /// Columns left empty between the status and the right end of the title
 /// row.
 const STATUS_MARGIN: usize = 1;
-
-/// The text between two key hints.
-const HINT_SEPARATOR: &str = "   ";
 
 /// What the display shows about one endpoint.
 #[derive(Debug, Clone, Copy)]
@@ -306,12 +305,8 @@ fn render_help(area: Rect, buffer: &mut Buffer, first_line: usize, theme: &Theme
 
     render_title_row(title_area, buffer, "help", theme);
     help::render(text_area, buffer, first_line, theme);
-    let hints = [
-        Hint::new("↑↓ scroll", 1),
-        Hint::new("? back", 2),
-        Hint::new("q quit", 3),
-    ];
-    render_hints(hints_area, buffer, &hints, theme);
+    let hints = [Hint::Scroll, Hint::HelpBack, Hint::Quit];
+    hints::render(hints_area, buffer, &hints, theme);
 }
 
 /// Draws the endpoints with what belongs to them: the title row, the
@@ -339,7 +334,7 @@ fn render_endpoints(
         }
     }
     render_body(body_area, buffer, screen, layout, theme);
-    render_hints(hints_area, buffer, &hints_for(screen, layout), theme);
+    hints::render(hints_area, buffer, &hints_for(screen, layout), theme);
 }
 
 /// Divides `area` into its top `top_height` rows and the rest.
@@ -411,90 +406,42 @@ fn render_title_row(area: Rect, buffer: &mut Buffer, status: &str, theme: &Theme
     }
 }
 
-/// A key and what it does, for the row of hints at the bottom.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Hint {
-    text: &'static str,
-    /// How long the hint stays when the row is too short for all of them.
-    /// The hint with the lowest number goes first.
-    keep: u8,
-}
-
-impl Hint {
-    fn new(text: &'static str, keep: u8) -> Self {
-        Self { text, keep }
-    }
-}
-
 /// Returns the hints for the keys that do something in the present state
 /// of the display, in the order they are shown.
 fn hints_for(screen: &Screen<'_>, layout: Layout) -> Vec<Hint> {
     let has_several_endpoints = screen.endpoints.len() > 1;
     let mut hints = Vec::new();
     if has_several_endpoints {
-        hints.push(Hint::new("↑↓ select", 5));
+        hints.push(Hint::Select);
     }
-    if screen.graph_kind == GraphKind::Heatmap {
-        // The heatmap has a scale of its own, so the key for the scale of
-        // the layer graphs is not offered here.
-        hints.push(Hint::new("h back", 4));
-        if has_several_endpoints {
-            hints.push(Hint::new("s sort", 1));
-        }
-    } else {
-        if has_several_endpoints {
-            let enter = match screen.focus {
-                Focus::AllEndpoints => "enter zoom",
-                Focus::SelectedEndpoint => "enter back",
-            };
-            // Where the terminal shows one endpoint for lack of room, the
-            // key changes nothing that can be seen.
-            if layout != Layout::Single || screen.focus == Focus::SelectedEndpoint {
-                hints.push(Hint::new(enter, 4));
+    match screen.graph_kind {
+        GraphKind::Layers => {
+            if has_several_endpoints {
+                // Where the terminal shows one endpoint for lack of room,
+                // the key changes nothing that can be seen.
+                if layout != Layout::Single || screen.focus == Focus::SelectedEndpoint {
+                    hints.push(match screen.focus {
+                        Focus::AllEndpoints => Hint::Zoom,
+                        Focus::SelectedEndpoint => Hint::ZoomBack,
+                    });
+                }
+                hints.push(Hint::Sort);
             }
-            hints.push(Hint::new("s sort", 1));
+            hints.push(Hint::Heatmap);
+            hints.push(Hint::Scale);
         }
-        hints.push(Hint::new("h heatmap", 3));
-        hints.push(Hint::new("l log", 2));
+        GraphKind::Heatmap => {
+            // The heatmap has a scale of its own, so the key for the scale
+            // of the layer graphs is not offered here.
+            hints.push(Hint::HeatmapBack);
+            if has_several_endpoints {
+                hints.push(Hint::Sort);
+            }
+        }
     }
-    hints.push(Hint::new("? help", 6));
-    hints.push(Hint::new("q quit", 7));
+    hints.push(Hint::Help);
+    hints.push(Hint::Quit);
     hints
-}
-
-/// Draws the key hints into the row `area`. If they do not all fit, the
-/// ones that matter least are left out, whole.
-fn render_hints(area: Rect, buffer: &mut Buffer, hints: &[Hint], theme: &Theme) {
-    let mut hints = hints.to_vec();
-    let room = usize::from(area.width);
-    while hints.len() > 1 && hints_width(&hints) > room {
-        let mut least = 0;
-        for (position, hint) in hints.iter().enumerate() {
-            if hint.keep < hints[least].keep {
-                least = position;
-            }
-        }
-        hints.remove(least);
-    }
-    let mut texts = Vec::with_capacity(hints.len());
-    for hint in &hints {
-        texts.push(hint.text);
-    }
-    let row = format!(" {}", texts.join(HINT_SEPARATOR));
-    buffer.set_stringn(area.x, area.y, row, room, theme.muted_style());
-}
-
-/// Returns the width of a row of hints: a space, then the hints with the
-/// separator between them.
-fn hints_width(hints: &[Hint]) -> usize {
-    let mut width = 1;
-    for (position, hint) in hints.iter().enumerate() {
-        if position > 0 {
-            width += HINT_SEPARATOR.chars().count();
-        }
-        width += hint.text.chars().count();
-    }
-    width
 }
 
 /// Returns the title of an endpoint. `position` is its place in the
@@ -1155,44 +1102,6 @@ mod tests {
         screen.help_first_line = Some(9);
         let rows = rows_of(&draw(&screen, 80, 12, ColorMode::TrueColor));
         assert_eq!(rows[1].trim_end(), " The graph");
-    }
-
-    #[test]
-    fn hints_that_do_not_fit_are_left_out_whole() {
-        let history = steady_history(0..=5, 90, 140, 310);
-        let screen = Screen {
-            endpoints: vec![view("vip", "10.0.0.1", &history); 2],
-            selected: 0,
-            newest_second: 5,
-            deepest_probe: DeepestProbe::Getattr,
-            focus: Focus::AllEndpoints,
-            graph_kind: GraphKind::Layers,
-            help_first_line: None,
-            scale_kind: ScaleKind::Linear,
-            sort_order: SortOrder::AsGiven,
-        };
-        let hints = |width: u16| {
-            let rows = rows_of(&draw(&screen, width, 15, ColorMode::TrueColor));
-            rows[14].trim_end().to_string()
-        };
-        // All seven hints are 70 cells wide.
-        assert_eq!(
-            hints(70),
-            " ↑↓ select   enter zoom   s sort   h heatmap   l log   ? help   q quit"
-        );
-        // The first to go are the keys that change how the endpoints are
-        // shown, then the ones that change which are shown. The way to the
-        // help, which explains them all, and the way out stay.
-        assert_eq!(
-            hints(69),
-            " ↑↓ select   enter zoom   h heatmap   l log   ? help   q quit"
-        );
-        assert_eq!(
-            hints(60),
-            " ↑↓ select   enter zoom   h heatmap   ? help   q quit"
-        );
-        assert_eq!(hints(52), " ↑↓ select   enter zoom   ? help   q quit");
-        assert_eq!(hints(40), " ↑↓ select   ? help   q quit");
     }
 
     #[test]

@@ -265,7 +265,7 @@ struct Prober {
     connector: Connector,
     link: Link,
     /// How long to wait before the next attempt to connect; see
-    /// [`Prober::go_down`].
+    /// [`Prober::take_reconnect_delay`].
     reconnect_delay: Duration,
     read_buffer: Vec<u8>,
     /// The last note sent, so that the same sentence is not repeated every
@@ -304,19 +304,6 @@ impl Prober {
         }
     }
 
-    /// Drops the connection, if there is one, and schedules the next attempt
-    /// to connect. Returns the link as it was and the delay until the
-    /// attempt. Each call doubles the delay of the one after it, until an
-    /// answered probe resets it.
-    fn go_down(&mut self) -> (Link, Duration) {
-        let delay = self.reconnect_delay;
-        self.reconnect_delay = next_reconnect_delay(delay);
-        let down = Link::Down {
-            retry_at: Instant::now() + delay,
-        };
-        (mem::replace(&mut self.link, down), delay)
-    }
-
     /// The loop described in the module documentation.
     fn probe_until_finished(&mut self) -> Result<(), ReceiverGone> {
         self.report_link_state()?;
@@ -346,6 +333,8 @@ impl Prober {
     }
 
     /// Sends a probe for every slot of the two timetables that has come due.
+    /// While there is no connection, each of them is reported as lost
+    /// instead.
     fn send_due_probes(&mut self) -> Result<(), ReceiverGone> {
         let now = Instant::now();
         while let Some((kind, slot)) = self.take_due_slot(now) {
@@ -374,13 +363,28 @@ impl Prober {
         }
     }
 
+    /// Sends the probe of one slot and keeps it as outstanding. Without a
+    /// connection the probe is reported as lost at once.
     fn send_probe(&mut self, kind: RpcProbeKind, slot: Slot) -> Result<(), ReceiverGone> {
+        let Link::Up(connection) = &mut self.link else {
+            return self.emit_unsent(kind, slot);
+        };
+
         let xid = self.xids.allocate();
-        let request = self.encode_request(kind, xid);
-        let (Link::Up(connection), Some(request)) = (&mut self.link, request) else {
-            // Without a connection the probe cannot be sent. It still counts:
-            // the endpoint failed to answer at this moment.
-            return self.emit_sample(kind, slot.offset, false, ProbeOutcome::Lost);
+        let request = encode_request(
+            kind,
+            xid,
+            self.settings.export.as_ref(),
+            self.root_handle.as_ref(),
+        );
+        // While the link is up, every request can be encoded. Only a GETATTR
+        // request needs anything: an export, without which no GETATTR slot
+        // ever comes due, and the root handle, without which the link does
+        // not come up (see `initial_link` and `open_connection`). Should a
+        // request be missing all the same, the probe is lost like any other
+        // that cannot be sent.
+        let Some(request) = request else {
+            return self.emit_unsent(kind, slot);
         };
 
         // The latency counts from here, just before the request is written.
@@ -403,29 +407,6 @@ impl Prober {
             Err(error) => {
                 self.emit_sample(kind, slot.offset, sent_late, ProbeOutcome::Lost)?;
                 self.disconnect(&format!("cannot send a request: {error}"))
-            }
-        }
-    }
-
-    /// Encodes the request of a probe. Returns `None` for a GETATTR probe
-    /// while the file handle to ask about is not known, which is only the
-    /// case while the endpoint is down.
-    fn encode_request(&self, kind: RpcProbeKind, xid: Xid) -> Option<Vec<u8>> {
-        match kind {
-            // NULL carries no credential: it does nothing a server would
-            // need to authorize, and the probe should measure the bare RPC
-            // layer.
-            RpcProbeKind::Null => Some(rpc::encode_call(xid, nfs3::NULL, &Credential::None, &[])),
-            RpcProbeKind::Getattr => {
-                let export = self.settings.export.as_ref()?;
-                let root_handle = self.root_handle.as_ref()?;
-                let arguments = nfs3::encode_getattr_arguments(root_handle);
-                Some(rpc::encode_call(
-                    xid,
-                    nfs3::GETATTR,
-                    &export.credential,
-                    &arguments,
-                ))
             }
         }
     }
@@ -464,9 +445,9 @@ impl Prober {
 
         // The attempt blocks until the server answers or a timeout expires.
         // The slots that came due meanwhile had no connection, so they are
-        // lost. They are recorded now, while the link is still down, and not
-        // sent late in a burst.
-        self.send_due_probes()?;
+        // lost. Sending them on a connection that has just come up would
+        // turn them into a burst of late probes.
+        self.lose_due_probes()?;
 
         match attempt {
             Ok(opened) => {
@@ -479,7 +460,10 @@ impl Prober {
                 }
             }
             Err(reason) => {
-                let (_, delay) = self.go_down();
+                let delay = self.take_reconnect_delay();
+                self.link = Link::Down {
+                    retry_at: Instant::now() + delay,
+                };
                 self.note(format!(
                     "{reason}; trying again in {} ms",
                     delay.as_millis()
@@ -515,6 +499,16 @@ impl Prober {
             connection,
             unmount_failure,
         })
+    }
+
+    /// Reports every slot of the two timetables that has come due as a lost
+    /// probe, without sending anything.
+    fn lose_due_probes(&mut self) -> Result<(), ReceiverGone> {
+        let now = Instant::now();
+        while let Some((kind, slot)) = self.take_due_slot(now) {
+            self.emit_unsent(kind, slot)?;
+        }
+        Ok(())
     }
 
     /// Waits until a reply arrives or the next thing is due, then handles
@@ -640,7 +634,11 @@ impl Prober {
     /// Gives up the connection: every outstanding probe is lost, and the
     /// first attempt to reconnect is scheduled.
     fn disconnect(&mut self, reason: &str) -> Result<(), ReceiverGone> {
-        let (previous_link, delay) = self.go_down();
+        let delay = self.take_reconnect_delay();
+        let down = Link::Down {
+            retry_at: Instant::now() + delay,
+        };
+        let previous_link = mem::replace(&mut self.link, down);
         if let Link::Up(connection) = previous_link {
             for unanswered in &connection.outstanding {
                 self.emit_lost(unanswered)?;
@@ -651,6 +649,16 @@ impl Prober {
             "{reason}; reconnecting in {} ms",
             delay.as_millis()
         ))
+    }
+
+    /// Returns how long to wait before the next attempt to connect, and
+    /// doubles the wait before the attempt after it, up to
+    /// [`MAX_RECONNECT_DELAY`]. An answered probe makes the wait short
+    /// again.
+    fn take_reconnect_delay(&mut self) -> Duration {
+        let delay = self.reconnect_delay;
+        self.reconnect_delay = next_reconnect_delay(delay);
+        delay
     }
 
     fn report_link_state(&self) -> Result<(), ReceiverGone> {
@@ -674,6 +682,16 @@ impl Prober {
             endpoint: self.settings.endpoint,
             text,
         })
+    }
+
+    /// Reports a probe that could not be sent as lost. It still counts: the
+    /// endpoint failed to answer at this moment.
+    fn emit_unsent(&self, kind: RpcProbeKind, slot: Slot) -> Result<(), ReceiverGone> {
+        // A request that was never written was not written late either. A
+        // late send says that the client is struggling, and this loss is
+        // not the client's doing.
+        let sent_late = false;
+        self.emit_sample(kind, slot.offset, sent_late, ProbeOutcome::Lost)
     }
 
     /// Reports a probe that was sent and got no answer in time.
@@ -712,6 +730,35 @@ impl Prober {
 /// as long, up to [`MAX_RECONNECT_DELAY`].
 fn next_reconnect_delay(delay: Duration) -> Duration {
     delay.saturating_mul(2).min(MAX_RECONNECT_DELAY)
+}
+
+/// Encodes the request of a probe.
+///
+/// A GETATTR request states who is asking and names the export's root by its
+/// file handle, so it needs the settings of the export and the root handle.
+/// Returns `None` if one of the two is missing.
+fn encode_request(
+    kind: RpcProbeKind,
+    xid: Xid,
+    export: Option<&ExportSettings>,
+    root_handle: Option<&FileHandle>,
+) -> Option<Vec<u8>> {
+    match kind {
+        // NULL carries no credential: it does nothing a server would need to
+        // authorize, and the probe should measure the bare RPC layer.
+        RpcProbeKind::Null => Some(rpc::encode_call(xid, nfs3::NULL, &Credential::None, &[])),
+        RpcProbeKind::Getattr => {
+            let export = export?;
+            let root_handle = root_handle?;
+            let arguments = nfs3::encode_getattr_arguments(root_handle);
+            Some(rpc::encode_call(
+                xid,
+                nfs3::GETATTR,
+                &export.credential,
+                &arguments,
+            ))
+        }
+    }
 }
 
 /// Checks that a reply is a proper answer to a probe. Returns a sentence for

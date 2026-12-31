@@ -332,6 +332,86 @@ impl Prober {
             && !has_outstanding_probes
     }
 
+    /// Tries to connect if there is no connection and the time for the next
+    /// attempt has come.
+    fn reconnect_if_due(&mut self) -> Result<(), ReceiverGone> {
+        let Link::Down { retry_at } = self.link else {
+            return Ok(());
+        };
+        if Instant::now() < retry_at {
+            return Ok(());
+        }
+
+        let attempt = self.open_connection();
+
+        // The attempt blocks until the server answers or a timeout expires.
+        // The slots that came due meanwhile had no connection, so they are
+        // lost. Sending them on a connection that has just come up would
+        // turn them into a burst of late probes.
+        self.lose_due_probes()?;
+
+        match attempt {
+            Ok(opened) => {
+                self.link = Link::Up(opened.connection);
+                self.report_link_state()?;
+                self.note("connected".to_string())?;
+                match opened.unmount_failure {
+                    Some(failure) => self.note(failure),
+                    None => Ok(()),
+                }
+            }
+            Err(reason) => {
+                let delay = self.take_reconnect_delay();
+                self.link = Link::Down {
+                    retry_at: Instant::now() + delay,
+                };
+                self.note(format!(
+                    "{reason}; trying again in {} ms",
+                    delay.as_millis()
+                ))
+            }
+        }
+    }
+
+    /// Opens the RPC connection. If GETATTR probes are wanted and the file
+    /// handle they ask about is not known yet, fetches that as well: an
+    /// endpoint that was out of reach when nfspulse started has had no chance
+    /// to hand it out.
+    ///
+    /// Returns a sentence for the user if either step fails.
+    fn open_connection(&mut self) -> Result<OpenedConnection, String> {
+        let stream = self
+            .connector
+            .connect()
+            .map_err(|error| error.to_string())?;
+
+        let mut unmount_failure = None;
+        if let Some(export) = &self.settings.export
+            && self.root_handle.is_none()
+        {
+            let fetched = root_handle::fetch(self.settings.address, export, self.settings.timeout)
+                .map_err(|error| error.to_string())?;
+            self.root_handle = Some(fetched.handle);
+            unmount_failure = fetched.unmount_failure;
+        }
+
+        let connection = Connection::try_new(stream).map_err(|error| error.to_string())?;
+        Ok(OpenedConnection {
+            connection,
+            unmount_failure,
+        })
+    }
+
+    /// Reports every slot of the two timetables that has come due as a lost
+    /// probe, without sending anything.
+    fn lose_due_probes(&mut self) -> Result<(), ReceiverGone> {
+        let now = Instant::now();
+        while let Some((kind, slot)) = self.take_due_slot(now) {
+            self.emit_unsent(kind, slot)?;
+        }
+        Ok(())
+    }
+
     /// Sends a probe for every slot of the two timetables that has come due.
     /// While there is no connection, each of them is reported as lost
     /// instead.
@@ -429,86 +509,6 @@ impl Prober {
             return None;
         }
         connection.outstanding.pop_front()
-    }
-
-    /// Tries to connect if there is no connection and the time for the next
-    /// attempt has come.
-    fn reconnect_if_due(&mut self) -> Result<(), ReceiverGone> {
-        let Link::Down { retry_at } = self.link else {
-            return Ok(());
-        };
-        if Instant::now() < retry_at {
-            return Ok(());
-        }
-
-        let attempt = self.open_connection();
-
-        // The attempt blocks until the server answers or a timeout expires.
-        // The slots that came due meanwhile had no connection, so they are
-        // lost. Sending them on a connection that has just come up would
-        // turn them into a burst of late probes.
-        self.lose_due_probes()?;
-
-        match attempt {
-            Ok(opened) => {
-                self.link = Link::Up(opened.connection);
-                self.report_link_state()?;
-                self.note("connected".to_string())?;
-                match opened.unmount_failure {
-                    Some(failure) => self.note(failure),
-                    None => Ok(()),
-                }
-            }
-            Err(reason) => {
-                let delay = self.take_reconnect_delay();
-                self.link = Link::Down {
-                    retry_at: Instant::now() + delay,
-                };
-                self.note(format!(
-                    "{reason}; trying again in {} ms",
-                    delay.as_millis()
-                ))
-            }
-        }
-    }
-
-    /// Opens the RPC connection. If GETATTR probes are wanted and the file
-    /// handle they ask about is not known yet, fetches that as well: an
-    /// endpoint that was out of reach when nfspulse started has had no chance
-    /// to hand it out.
-    ///
-    /// Returns a sentence for the user if either step fails.
-    fn open_connection(&mut self) -> Result<OpenedConnection, String> {
-        let stream = self
-            .connector
-            .connect()
-            .map_err(|error| error.to_string())?;
-
-        let mut unmount_failure = None;
-        if let Some(export) = &self.settings.export
-            && self.root_handle.is_none()
-        {
-            let fetched = root_handle::fetch(self.settings.address, export, self.settings.timeout)
-                .map_err(|error| error.to_string())?;
-            self.root_handle = Some(fetched.handle);
-            unmount_failure = fetched.unmount_failure;
-        }
-
-        let connection = Connection::try_new(stream).map_err(|error| error.to_string())?;
-        Ok(OpenedConnection {
-            connection,
-            unmount_failure,
-        })
-    }
-
-    /// Reports every slot of the two timetables that has come due as a lost
-    /// probe, without sending anything.
-    fn lose_due_probes(&mut self) -> Result<(), ReceiverGone> {
-        let now = Instant::now();
-        while let Some((kind, slot)) = self.take_due_slot(now) {
-            self.emit_unsent(kind, slot)?;
-        }
-        Ok(())
     }
 
     /// Waits until a reply arrives or the next thing is due, then handles

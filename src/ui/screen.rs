@@ -39,7 +39,7 @@ use crate::event::LinkState;
 use crate::history::{Band, Column, History, WINDOW_SECONDS};
 use crate::sample::DeepestProbe;
 use crate::ui::compact_list;
-use crate::ui::compact_list::Row;
+use crate::ui::compact_list::{List, Row};
 use crate::ui::endpoint_title::{EndpointTitle, Selection};
 use crate::ui::heatmap;
 use crate::ui::heatmap::HeatColumn;
@@ -473,7 +473,11 @@ fn render_panels(
     }
 }
 
-/// Draws the compact list of all endpoints.
+/// Draws the compact list: the lines of the endpoints there is room for,
+/// the selected one among them.
+///
+/// Only those lines are worked out. A run may have hundreds of endpoints,
+/// and the display is drawn several times a second.
 fn render_list(
     area: Rect,
     buffer: &mut Buffer,
@@ -481,19 +485,57 @@ fn render_list(
     seconds: &RangeInclusive<u64>,
     theme: &Theme,
 ) {
-    let mut rows = Vec::with_capacity(screen.endpoints.len());
-    for (position, endpoint) in screen.endpoints.iter().enumerate() {
+    let endpoint_count = screen.endpoints.len();
+    let in_sight = compact_list::rows_in_sight(area.height, screen.selected, endpoint_count);
+    let graph_width = compact_list::graph_width(area.width, screen.deepest_probe);
+    let graph_seconds = latest_seconds(seconds, graph_width);
+
+    let mut columns_of_each = Vec::with_capacity(in_sight.len());
+    for endpoint in &screen.endpoints[in_sight.clone()] {
+        columns_of_each.push(endpoint.history.columns(graph_seconds.clone()));
+    }
+    // One scale for the graphs of all lines in sight, as for panels: a
+    // block of the same height then means the same latency in every line.
+    let scale = scale_for(screen.scale_kind, &columns_of_each);
+
+    let mut rows = Vec::with_capacity(in_sight.len());
+    for (position, columns) in in_sight.clone().zip(columns_of_each) {
         rows.push(Row {
             title: title_of(screen, position, SelectionMarks::Shown),
-            summary: endpoint.history.summarize(seconds.clone()),
+            columns,
+            summary: screen.endpoints[position]
+                .history
+                .summarize(seconds.clone()),
         });
     }
-    compact_list::render(area, buffer, &rows, screen.deepest_probe, theme);
+    let list = List {
+        rows,
+        first_position: in_sight.start,
+        endpoint_count,
+        scale,
+        deepest_probe: screen.deepest_probe,
+    };
+    compact_list::render(area, buffer, &list, theme);
+}
+
+/// Returns the latest `count` of the given seconds, or all of them if
+/// they are fewer.
+fn latest_seconds(seconds: &RangeInclusive<u64>, count: u16) -> RangeInclusive<u64> {
+    let newest = *seconds.end();
+    // With a count of zero the range begins after it ends, which is how a
+    // range of this type is empty.
+    let oldest = (newest + 1)
+        .saturating_sub(u64::from(count))
+        .max(*seconds.start());
+    oldest..=newest
 }
 
 /// Draws the panel of the selected endpoint into the whole of `area`.
 ///
-/// It is the only graph in sight, so its scale is its own.
+/// It is the only panel in sight, so its scale is its own. Below a list
+/// that means it does not share the scale of the list's graphs. Those are
+/// there to compare the endpoints, and the panel is there to show one of
+/// them as large as it can.
 fn render_selected_panel(
     area: Rect,
     buffer: &mut Buffer,
@@ -929,6 +971,9 @@ mod tests {
         // would need 30. The list takes a row for its heading and one for
         // each endpoint, and the panel of the selected endpoint the rest.
         //
+        // The graphs of the list share a scale of 2 ms, on which 0.31 ms
+        // is one eighth of a row and 1.10 ms is four.
+        //
         // The panel is alone, so its scale is its own: 2 ms on nine rows.
         // The column ends at 1.10 ms, at the top of the fifth row. That
         // row is metadata but for a sliver of RPC, which ends at 0.92 ms.
@@ -938,12 +983,12 @@ mod tests {
             [
                 " nfspulse v3/tcp                                          5 endpoints, last 60s ",
                 " █ network  █ rpc  █ metadata  × no answer  █ unknown                           ",
-                "  endpoint                                p50    p99    net    rpc   meta   loss",
-                "  10.0.0.1                               0.31   0.31   0.09   0.05   0.17   0.0%",
-                "▶ 10.0.0.2 ▲ rpc slow                    1.10   1.10   0.09   0.83   0.18   0.0%",
-                "  10.0.0.3                               0.31   0.31   0.09   0.05   0.17   0.0%",
-                "  10.0.0.4                               0.31   0.31   0.09   0.05   0.17   0.0%",
-                "  10.0.0.5                               0.31   0.31   0.09   0.05   0.17   0.0%",
+                "  endpoint                 last 10s       p50    p99    net    rpc   meta   loss",
+                "  10.0.0.1                 ▁▁▁▁▁▁        0.31   0.31   0.09   0.05   0.17   0.0%",
+                "▶ 10.0.0.2 ▲ rpc slow      ▄▄▄▄▄▄        1.10   1.10   0.09   0.83   0.18   0.0%",
+                "  10.0.0.3                 ▁▁▁▁▁▁        0.31   0.31   0.09   0.05   0.17   0.0%",
+                "  10.0.0.4                 ▁▁▁▁▁▁        0.31   0.31   0.09   0.05   0.17   0.0%",
+                "  10.0.0.5                 ▁▁▁▁▁▁        0.31   0.31   0.09   0.05   0.17   0.0%",
                 "┌ 10.0.0.2 ▲ rpc slow ────────────────────────────────── p50 1.10  p99 1.10 ms ┐",
                 "│  1.78 ┤                                                                      │",
                 "│  1.56 ┤                                                                      │",
@@ -958,6 +1003,56 @@ mod tests {
                 " ↑↓ select   enter zoom   s sort   h heatmap   l log   ? help   q quit          ",
             ]
         );
+    }
+
+    #[test]
+    fn the_graphs_of_the_list_show_the_latest_seconds_on_one_scale_for_the_lines_in_sight() {
+        // GETATTR on the first endpoint took 0.31 ms for 25 seconds and has
+        // taken 0.45 ms for the last five.
+        let mut changing = steady_history(0..=24, 90, 140, 310);
+        for second in 25..=29 {
+            changing.record(&sample(ProbeKind::Handshake, second, answered(90)));
+            changing.record(&sample(ProbeKind::Null, second, answered(140)));
+            changing.record(&sample(ProbeKind::Getattr, second, answered(450)));
+        }
+        let healthy = steady_history(0..=29, 90, 140, 310);
+        let very_slow = steady_history(0..=29, 90, 140, 10_000);
+        let mut endpoints = vec![view("10.0.0.1", "10.0.0.1", &changing)];
+        for _ in 0..7 {
+            endpoints.push(view("10.0.0.2", "10.0.0.2", &healthy));
+        }
+        endpoints.push(view("10.0.0.9", "10.0.0.9", &very_slow));
+        let screen = screen_of(endpoints, 29);
+
+        // 13 rows leave ten between the legend and the hints: six for the
+        // panel, one for the heading of the list and three for its lines.
+        let rows = rows_of(&draw(&screen, 80, 13, ColorMode::TrueColor));
+        assert_eq!(
+            rows[2],
+            "  endpoints 1 to 3 of 9    last 10s       p50    p99    net    rpc   meta   loss"
+        );
+        // A list of 80 cells has graphs of ten, which begin after the 27
+        // cells of the names. They show the last ten of the thirty seconds.
+        //
+        // The slowest of the three lines in sight reaches 0.45 ms, so the
+        // scale of their graphs ends at 0.5 ms: 0.31 ms is five eighths of
+        // a row and 0.45 ms is seven. The endpoint that takes 10 ms is not
+        // in sight and does not flatten them.
+        let graph_of = |row: &str| -> String { row.chars().skip(27).take(10).collect() };
+        assert_eq!(graph_of(&rows[3]), "▅▅▅▅▅▇▇▇▇▇");
+        assert_eq!(graph_of(&rows[4]), "▅▅▅▅▅▅▅▅▅▅");
+        assert_eq!(graph_of(&rows[5]), "▅▅▅▅▅▅▅▅▅▅");
+    }
+
+    #[test]
+    fn the_latest_seconds_are_the_end_of_the_seconds_on_screen() {
+        assert_eq!(latest_seconds(&(0..=59), 10), 50..=59);
+        assert_eq!(latest_seconds(&(100..=159), 60), 100..=159);
+        // A run that is younger has fewer seconds.
+        assert_eq!(latest_seconds(&(0..=5), 10), 0..=5);
+        // A graph without cells shows none of them.
+        assert!(latest_seconds(&(0..=59), 0).is_empty());
+        assert!(latest_seconds(&(0..=0), 0).is_empty());
     }
 
     #[test]

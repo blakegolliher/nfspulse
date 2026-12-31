@@ -1,13 +1,24 @@
-//! The compact list: one line of figures for each endpoint.
+//! The compact list: one line for each endpoint, with its name, its last
+//! seconds as a graph of one row, and its figures.
 //!
 //! ```text
-//!   endpoint                        p50    p99    net    rpc   meta   loss
-//! ▶ 10.0.0.3 ▲ rpc slow            1.10   4.80   0.09   0.83   0.18   0.0%
-//!   10.0.0.1                       0.31   0.42   0.09   0.05   0.17   0.0%
+//!   endpoint             last 20s                p50    p99    net    rpc   meta   loss
+//! ▶ 10.0.0.3 ▲ rpc slow  ▂▂▂▂▂▂▂▂▂▂▇▇█▇▇▇▇█▇▇   1.10   4.80   0.09   0.83   0.18   0.0%
+//!   10.0.0.1             ▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂▂   0.31   0.42   0.09   0.05   0.17   0.0%
 //! ```
 //!
 //! The display switches to this list when there are too many endpoints to
-//! give each a panel. The graph of the selected endpoint is drawn below it.
+//! give each a panel. The panel of the selected endpoint is drawn below it.
+//!
+//! The graph of a line is a [`sparkline`]. All of them share one scale, so
+//! that a slow endpoint looks slow next to the others. The figures of a line
+//! cover all the time on screen. Its graph shows the latest of those
+//! seconds, as many as it has cells, and the heading above the graphs says
+//! how many that is.
+//!
+//! A list with more lines than rows scrolls. Its caller asks
+//! [`rows_in_sight`] which lines there is room for and passes only those,
+//! so drawing costs the same however many endpoints there are.
 
 use std::ops::Range;
 
@@ -15,12 +26,14 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 
-use crate::history::{Band, WindowSummary};
+use crate::history::{Band, Column, WINDOW_SECONDS, WindowSummary};
 use crate::output::NOT_AVAILABLE;
 use crate::sample::DeepestProbe;
 use crate::ui::endpoint_title;
 use crate::ui::endpoint_title::{EndpointTitle, Selection};
 use crate::ui::panel;
+use crate::ui::scale::Scale;
+use crate::ui::sparkline;
 use crate::ui::theme::Theme;
 
 /// Width of one column of figures: six characters, as in `123.45` or
@@ -30,6 +43,22 @@ const FIGURE_WIDTH: u16 = 7;
 /// Width the name of an endpoint should have at least. An IPv4 address with
 /// the mark of the selection and the mark of a state fits.
 const MIN_NAME_WIDTH: u16 = 20;
+
+/// Width the names get before the graphs get more than their smallest
+/// width. An IPv4 address with the mark of the selection and one slow layer
+/// named in words fits, as in `▶ 255.255.255.255 ▲ meta slow`.
+const NAME_WIDTH_WITH_STATE: u16 = 30;
+
+/// Fewest seconds a graph is drawn for. A list with less room has none.
+const MIN_GRAPH_WIDTH: u16 = 10;
+
+/// Most seconds a graph shows: as many as the display keeps, which are
+/// few enough for a `u16`.
+const MAX_GRAPH_WIDTH: u16 = WINDOW_SECONDS as u16;
+
+/// Cells left empty between a graph and the figures. Left of the graph,
+/// the name ends with an empty cell of its own.
+const GRAPH_MARGIN: u16 = 1;
 
 /// Rows the heading takes at the top of the list.
 const HEADING_HEIGHT: u16 = 1;
@@ -42,8 +71,28 @@ pub const MIN_HEIGHT: u16 = HEADING_HEIGHT + 1;
 pub struct Row<'run> {
     /// The endpoint's name and state.
     pub title: EndpointTitle<'run>,
+    /// The latest seconds of the endpoint, oldest first, for the graph of
+    /// the line: no more of them than [`graph_width`] has cells.
+    pub columns: Vec<Column>,
     /// The endpoint's figures for the time on screen.
     pub summary: WindowSummary,
+}
+
+/// Everything the list shows.
+#[derive(Debug, Clone)]
+pub struct List<'run> {
+    /// The lines in sight, from the top; see [`rows_in_sight`].
+    pub rows: Vec<Row<'run>>,
+    /// The position of the first of `rows` among the lines of all
+    /// endpoints.
+    pub first_position: usize,
+    /// How many endpoints there are, in sight or not.
+    pub endpoint_count: usize,
+    /// Which latencies the bottom and the top of every graph stand for.
+    pub scale: Scale,
+    /// The deepest probe of the run. Only a run that reaches GETATTR has
+    /// a column for the metadata layer.
+    pub deepest_probe: DeepestProbe,
 }
 
 /// A column of figures.
@@ -84,6 +133,55 @@ impl Figure {
     }
 }
 
+/// How the width of the list is divided. From the left, a line has the
+/// name, the graph, an empty margin if there is a graph, and the figures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Division {
+    /// Width of the names, with the empty cell that ends them.
+    name_width: u16,
+    /// Width of the graphs. It is zero if there is no room for them.
+    graph_width: u16,
+    /// The columns of figures.
+    figures: Vec<Figure>,
+}
+
+impl Division {
+    /// Divides a list `width` cells wide.
+    ///
+    /// The figures are settled first, and the graphs get what the figures
+    /// and the shortest name leave. So a graph never costs a figure.
+    fn of(width: u16, deepest_probe: DeepestProbe) -> Self {
+        let figures = figures_for(width, deepest_probe);
+        let left_of_figures = width.saturating_sub(figures_width(&figures));
+        let graph_width = graph_width_beside_names(left_of_figures);
+        let margin = if graph_width > 0 { GRAPH_MARGIN } else { 0 };
+        Self {
+            name_width: left_of_figures.saturating_sub(graph_width + margin),
+            graph_width,
+            figures,
+        }
+    }
+
+    /// Returns the cells of the graph in the row `y` of a list drawn into
+    /// `area`.
+    fn graph_area(&self, area: Rect, y: u16) -> Rect {
+        Rect {
+            x: area.x + self.name_width,
+            y,
+            width: self.graph_width,
+            height: 1,
+        }
+    }
+
+    /// Returns the column in which the figures begin in a list drawn into
+    /// `area`.
+    fn figures_x(&self, area: Rect) -> u16 {
+        area.right()
+            .saturating_sub(figures_width(&self.figures))
+            .max(area.x)
+    }
+}
+
 /// Returns the columns of figures for a list `width` cells wide.
 ///
 /// A narrow list drops the layers first, because a slow layer is also named
@@ -120,6 +218,43 @@ fn figures_width(figures: &[Figure]) -> u16 {
     FIGURE_WIDTH * u16::try_from(figures.len()).unwrap_or(u16::MAX)
 }
 
+/// Returns the width of the graphs when names and graphs have `room` cells
+/// between them.
+///
+/// The room goes to whichever needs it most, in this order:
+///
+/// 1. The names, up to [`MIN_NAME_WIDTH`]. Below that and the smallest
+///    graph, there are no graphs.
+/// 2. The graphs, up to [`MIN_GRAPH_WIDTH`].
+/// 3. The names, up to [`NAME_WIDTH_WITH_STATE`].
+/// 4. The graphs, up to [`MAX_GRAPH_WIDTH`].
+/// 5. The names.
+fn graph_width_beside_names(room: u16) -> u16 {
+    let beside_shortest_name = room.saturating_sub(MIN_NAME_WIDTH + GRAPH_MARGIN);
+    if beside_shortest_name < MIN_GRAPH_WIDTH {
+        return 0;
+    }
+    let beside_name_with_state = room.saturating_sub(NAME_WIDTH_WITH_STATE + GRAPH_MARGIN);
+    beside_name_with_state
+        .clamp(MIN_GRAPH_WIDTH, MAX_GRAPH_WIDTH)
+        .min(beside_shortest_name)
+}
+
+/// Returns how many seconds the graph of each line shows in a list `width`
+/// cells wide: one for each of its cells. It is zero if the list has no
+/// room for graphs.
+pub fn graph_width(width: u16, deepest_probe: DeepestProbe) -> u16 {
+    Division::of(width, deepest_probe).graph_width
+}
+
+/// Returns the positions of the lines that a list `height` rows high shows
+/// of `row_count` lines, so that the line at `selected` is among them.
+pub fn rows_in_sight(height: u16, selected: usize, row_count: usize) -> Range<usize> {
+    let visible = usize::from(height.saturating_sub(HEADING_HEIGHT));
+    let first = first_visible_row(selected, row_count, visible);
+    first..(first + visible).min(row_count)
+}
+
 /// Returns the position of the first row to show, so that the selected row
 /// is in sight when only `visible` of `row_count` rows fit. The selected
 /// row is kept near the middle, and the list never scrolls past its ends.
@@ -130,96 +265,83 @@ fn first_visible_row(selected: usize, row_count: usize, visible: usize) -> usize
         .min(last_possible_start)
 }
 
-/// Returns the position of the row whose title says that it is selected, or
-/// of the first row if none does.
-fn selected_row(rows: &[Row<'_>]) -> usize {
-    for (position, row) in rows.iter().enumerate() {
-        if row.title.selection == Selection::Selected {
-            return position;
-        }
-    }
-    0
-}
-
-/// Draws the list into `area`: a heading, then the rows.
+/// Draws the list into `area`: a heading, then the lines.
 ///
-/// If not all rows fit, the row whose title says that it is selected is
-/// kept in sight, and the heading says which rows are in sight.
-pub fn render(
-    area: Rect,
-    buffer: &mut Buffer,
-    rows: &[Row<'_>],
-    deepest_probe: DeepestProbe,
-    theme: &Theme,
-) {
+/// If the list holds fewer lines than there are endpoints, the heading
+/// says which ones these are.
+pub fn render(area: Rect, buffer: &mut Buffer, list: &List<'_>, theme: &Theme) {
     if area.height < MIN_HEIGHT || area.width == 0 {
         return;
     }
-    let figures = figures_for(area.width, deepest_probe);
-    let name_width = area.width.saturating_sub(figures_width(&figures));
-
-    let visible = usize::from(area.height - HEADING_HEIGHT);
-    let first = first_visible_row(selected_row(rows), rows.len(), visible);
-    let in_sight: Range<usize> = first..(first + visible).min(rows.len());
-
-    let heading = heading_text(&in_sight, rows.len());
-    render_heading(area, buffer, &heading, &figures, name_width, theme);
+    let division = Division::of(area.width, list.deepest_probe);
+    render_heading(area, buffer, list, &division, theme);
 
     let rows_below_heading = area.y + HEADING_HEIGHT..area.bottom();
-    for (y, row) in rows_below_heading.zip(&rows[in_sight]) {
-        render_row(area, y, buffer, row, &figures, name_width, theme);
+    for (y, row) in rows_below_heading.zip(&list.rows) {
+        render_row(area, y, buffer, row, &division, list.scale, theme);
     }
 }
 
-/// Returns the words of the heading that stand above the names. If only
-/// the rows at the positions `in_sight` of all `row_count` rows fit, the
-/// words say which ones these are.
-fn heading_text(in_sight: &Range<usize>, row_count: usize) -> String {
+/// Returns the words of the heading that stand above the names. If the
+/// list holds fewer lines than there are endpoints, the words say which
+/// ones these are.
+fn heading_text(list: &List<'_>) -> String {
     // The heading starts in the column of the names, which leave room in
     // front for the mark of the selection.
     let indent = " ".repeat(usize::from(endpoint_title::SELECTED_MARK_WIDTH));
-    if in_sight.len() < row_count {
-        let first = in_sight.start + 1;
-        let last = in_sight.end;
-        format!("{indent}endpoints {first} to {last} of {row_count}")
+    let endpoint_count = list.endpoint_count;
+    if list.rows.len() < endpoint_count {
+        let first = list.first_position + 1;
+        let last = list.first_position + list.rows.len();
+        format!("{indent}endpoints {first} to {last} of {endpoint_count}")
     } else {
         format!("{indent}endpoint")
     }
 }
 
-/// Draws the heading in the top row of `area`: `text` above the names, and
+/// Draws the heading in the top row of `area`: above the names which
+/// endpoints these are, above the graphs how many seconds they show, and
 /// above each column of figures what the column holds.
 fn render_heading(
     area: Rect,
     buffer: &mut Buffer,
-    text: &str,
-    figures: &[Figure],
-    name_width: u16,
+    list: &List<'_>,
+    division: &Division,
     theme: &Theme,
 ) {
     buffer.set_stringn(
         area.x,
         area.y,
-        text,
-        usize::from(name_width),
+        heading_text(list),
+        usize::from(division.name_width),
         theme.muted_style(),
     );
-    let mut x = area.x + name_width;
-    for figure in figures {
+
+    let graph_area = division.graph_area(area, area.y);
+    buffer.set_stringn(
+        graph_area.x,
+        graph_area.y,
+        format!("last {}s", division.graph_width),
+        usize::from(graph_area.width),
+        theme.muted_style(),
+    );
+
+    let mut x = division.figures_x(area);
+    for figure in &division.figures {
         write_figure(buffer, x, area.y, figure.heading(), theme.muted_style());
         x += FIGURE_WIDTH;
     }
 }
 
-/// Draws one endpoint in row `y`: its title, and its value in each column
-/// of figures.
+/// Draws one endpoint in row `y`: its title, its graph on `scale`, and its
+/// value in each column of figures.
 fn render_row(
     area: Rect,
     y: u16,
     buffer: &mut Buffer,
     row: &Row<'_>,
-    figures: &[Figure],
-    name_width: u16,
+    division: &Division,
+    scale: Scale,
     theme: &Theme,
 ) {
     // The title of the selected row begins with the mark. The other rows
@@ -228,13 +350,16 @@ fn render_row(
         Selection::Selected => 0,
         Selection::NotSelected => endpoint_title::SELECTED_MARK_WIDTH,
     };
-    // One cell stays free between the name and the first figure.
-    let room = name_width.saturating_sub(indent + 1);
+    // One cell stays free between the name and what follows it.
+    let room = division.name_width.saturating_sub(indent + 1);
     let title = row.title.line(room, theme);
     buffer.set_line(area.x + indent, y, &title, room);
 
-    let mut x = area.x + name_width;
-    for figure in figures {
+    let graph_area = division.graph_area(area, y);
+    sparkline::render(graph_area, buffer, &row.columns, scale, theme);
+
+    let mut x = division.figures_x(area);
+    for figure in &division.figures {
         let style = if *figure == Figure::Loss && row.summary.lost > 0 {
             theme.lost_style()
         } else {
@@ -258,9 +383,14 @@ mod tests {
 
     use super::*;
     use crate::event::LinkState;
-    use crate::history::Band;
+    use crate::history::{Band, Segment};
     use crate::statistics::Layers;
     use crate::ui::theme::ColorMode;
+
+    /// The scale of the graphs in these tests: linear, from zero to 2 ms.
+    const SCALE: Scale = Scale::Linear {
+        top: Duration::from_millis(2),
+    };
 
     fn micros(value: u64) -> Duration {
         Duration::from_micros(value)
@@ -281,6 +411,7 @@ mod tests {
         }
     }
 
+    /// A line without seconds to draw, so its graph stays empty.
     fn row<'run>(address: &'run str, summary: WindowSummary) -> Row<'run> {
         Row {
             title: EndpointTitle {
@@ -290,30 +421,62 @@ mod tests {
                 slow_layers: &[],
                 selection: Selection::NotSelected,
             },
+            columns: Vec::new(),
             summary,
+        }
+    }
+
+    /// The column of a second with the given layers, in microseconds.
+    fn column(network: u64, rpc: u64, metadata: u64) -> Column {
+        let segment = |band: Band, thickness: u64| Segment {
+            band,
+            thickness: micros(thickness),
+        };
+        Column {
+            segments: vec![
+                segment(Band::Network, network),
+                segment(Band::Rpc, rpc),
+                segment(Band::Metadata, metadata),
+            ],
+            is_unanswered: false,
         }
     }
 
     /// Draws the list as [`draw_buffer`] does and returns the rows of text.
     fn draw(rows: &[Row<'_>], selected: usize, width: u16, height: u16) -> Vec<String> {
-        rows_of(&draw_buffer(rows, selected, width, height))
+        rows_of(&draw_buffer(
+            rows,
+            selected,
+            width,
+            height,
+            DeepestProbe::Getattr,
+        ))
     }
 
-    /// Draws the list of a run with an export into a buffer of the given
-    /// size. The row at `selected` carries the mark of the selection, which
-    /// also makes it the row that is kept in sight.
-    fn draw_buffer(rows: &[Row<'_>], selected: usize, width: u16, height: u16) -> Buffer {
+    /// Draws the list of a run whose endpoints have the lines `rows` into a
+    /// buffer of the given size, as the display does: the line at
+    /// `selected` carries the mark of the selection, and the list is given
+    /// the lines that [`rows_in_sight`] names.
+    fn draw_buffer(
+        rows: &[Row<'_>],
+        selected: usize,
+        width: u16,
+        height: u16,
+        deepest_probe: DeepestProbe,
+    ) -> Buffer {
         let area = Rect::new(0, 0, width, height);
         let mut buffer = Buffer::empty(area);
         let mut rows = rows.to_vec();
         rows[selected].title.selection = Selection::Selected;
-        render(
-            area,
-            &mut buffer,
-            &rows,
-            DeepestProbe::Getattr,
-            &Theme::new(ColorMode::TrueColor),
-        );
+        let in_sight = rows_in_sight(height, selected, rows.len());
+        let list = List {
+            rows: rows[in_sight.clone()].to_vec(),
+            first_position: in_sight.start,
+            endpoint_count: rows.len(),
+            scale: SCALE,
+            deepest_probe,
+        };
+        render(area, &mut buffer, &list, &Theme::new(ColorMode::TrueColor));
         buffer
     }
 
@@ -346,6 +509,79 @@ mod tests {
     }
 
     #[test]
+    fn a_list_with_room_shows_the_last_seconds_of_each_endpoint_as_a_graph() {
+        // The RPC layer of one endpoint became slow five seconds ago.
+        let mut slow = row("10.0.0.3", summary(90, 830, 180, 4_800));
+        slow.title.slow_layers = &[Band::Rpc];
+        slow.columns = [vec![column(90, 50, 170); 5], vec![column(90, 830, 180); 5]].concat();
+        let mut healthy = row("10.0.0.1", summary(90, 50, 170, 420));
+        healthy.columns = vec![column(90, 50, 170); 10];
+
+        // 80 cells are 42 of figures, 27 for the names, 10 of graph and
+        // one between the graph and the figures. On a scale of 2 ms,
+        // 0.31 ms is one eighth of a row and 1.10 ms is four.
+        let buffer = draw_buffer(&[slow, healthy], 0, 80, 3, DeepestProbe::Getattr);
+        assert_eq!(
+            rows_of(&buffer),
+            [
+                "  endpoint                 last 10s       p50    p99    net    rpc   meta   loss",
+                "▶ 10.0.0.3 ▲ rpc slow      ▁▁▁▁▁▄▄▄▄▄    1.10   4.80   0.09   0.83   0.18   0.0%",
+                "  10.0.0.1                 ▁▁▁▁▁▁▁▁▁▁    0.31   0.42   0.09   0.05   0.17   0.0%",
+            ]
+        );
+
+        // A block has the color of the band that is most of its second.
+        let theme = Theme::new(ColorMode::TrueColor);
+        assert_eq!(buffer[(27, 1)].fg, theme.band_color(Band::Metadata));
+        assert_eq!(buffer[(36, 1)].fg, theme.band_color(Band::Rpc));
+    }
+
+    #[test]
+    fn a_young_run_fills_the_graphs_from_the_left() {
+        let mut young = row("10.0.0.1", summary(90, 50, 170, 420));
+        young.columns = vec![column(90, 50, 170); 3];
+        let lines = draw(&[young], 0, 80, 2);
+        assert_eq!(
+            lines[1],
+            "▶ 10.0.0.1                 ▁▁▁           0.31   0.42   0.09   0.05   0.17   0.0%"
+        );
+    }
+
+    #[test]
+    fn names_and_graphs_take_the_room_in_turn() {
+        // No graph until the shortest name, the margin and the smallest
+        // graph fit.
+        assert_eq!(graph_width_beside_names(0), 0);
+        assert_eq!(graph_width_beside_names(30), 0);
+        assert_eq!(graph_width_beside_names(31), 10);
+        // The names grow to the width that holds a state in words.
+        assert_eq!(graph_width_beside_names(41), 10);
+        // Then the graphs grow until they show every second there is.
+        assert_eq!(graph_width_beside_names(42), 11);
+        assert_eq!(graph_width_beside_names(91), 60);
+        // What is left after that is for the names.
+        assert_eq!(graph_width_beside_names(200), 60);
+
+        let name_width_of = |width: u16| Division::of(width + 42, DeepestProbe::Getattr).name_width;
+        assert_eq!(name_width_of(30), 30);
+        assert_eq!(name_width_of(31), 20);
+        assert_eq!(name_width_of(41), 30);
+        assert_eq!(name_width_of(91), 30);
+        assert_eq!(name_width_of(200), 139);
+    }
+
+    #[test]
+    fn the_caller_learns_how_many_seconds_a_graph_shows() {
+        // With an export there are six columns of figures, 42 cells.
+        assert_eq!(graph_width(72, DeepestProbe::Getattr), 0);
+        assert_eq!(graph_width(80, DeepestProbe::Getattr), 10);
+        assert_eq!(graph_width(120, DeepestProbe::Getattr), 47);
+        assert_eq!(graph_width(200, DeepestProbe::Getattr), 60);
+        // Without one there are five, and the graph gets the seven cells.
+        assert_eq!(graph_width(120, DeepestProbe::Null), 54);
+    }
+
+    #[test]
     fn a_narrow_list_drops_the_layers_and_then_the_high_percentile() {
         let rows = [row("10.0.0.1", summary(90, 50, 170, 420))];
         // Six columns of figures, seven cells each, and a name of 20 need
@@ -357,14 +593,18 @@ mod tests {
                 "  endpoint", "p50", "p99", "net", "rpc", "meta", "loss"
             )
         );
-        // With one cell less the layers go, and the name gets their room.
+        // With one cell less the layers go. Their room is enough for the
+        // smallest graph, and the name gets the rest.
         assert_eq!(
             draw(&rows, 0, 61, 2),
             [
-                format!("{:<40}{:>7}{:>7}{:>7}", "  endpoint", "p50", "p99", "loss"),
                 format!(
-                    "{:<40}{:>7}{:>7}{:>7}",
-                    "▶ 10.0.0.1", "0.31", "0.42", "0.0%"
+                    "{:<29}{:<11}{:>7}{:>7}{:>7}",
+                    "  endpoint", "last 10s", "p50", "p99", "loss"
+                ),
+                format!(
+                    "{:<29}{:<11}{:>7}{:>7}{:>7}",
+                    "▶ 10.0.0.1", "", "0.31", "0.42", "0.0%"
                 ),
             ]
         );
@@ -381,15 +621,7 @@ mod tests {
     #[test]
     fn without_an_export_there_is_no_metadata_column() {
         let rows = [row("10.0.0.1", summary(90, 50, 0, 200))];
-        let area = Rect::new(0, 0, 60, 2);
-        let mut buffer = Buffer::empty(area);
-        render(
-            area,
-            &mut buffer,
-            &rows,
-            DeepestProbe::Null,
-            &Theme::new(ColorMode::TrueColor),
-        );
+        let buffer = draw_buffer(&rows, 0, 60, 2, DeepestProbe::Null);
         assert_eq!(
             rows_of(&buffer)[0],
             format!(
@@ -449,6 +681,19 @@ mod tests {
     }
 
     #[test]
+    fn the_rows_in_sight_are_those_around_the_selected_one() {
+        // A list of four rows has a heading and three lines.
+        assert_eq!(rows_in_sight(4, 0, 9), 0..3);
+        assert_eq!(rows_in_sight(4, 4, 9), 3..6);
+        assert_eq!(rows_in_sight(4, 8, 9), 6..9);
+        // Everything fits.
+        assert_eq!(rows_in_sight(10, 2, 3), 0..3);
+        // No line fits under the heading, or not even the heading does.
+        assert_eq!(rows_in_sight(1, 0, 5), 0..0);
+        assert_eq!(rows_in_sight(0, 0, 5), 0..0);
+    }
+
+    #[test]
     fn the_first_visible_row_keeps_the_selection_near_the_middle() {
         assert_eq!(first_visible_row(0, 9, 3), 0);
         assert_eq!(first_visible_row(1, 9, 3), 0);
@@ -465,7 +710,7 @@ mod tests {
         lossy.lost = 573;
         let mut down = row("10.0.0.6", lossy);
         down.title.link = Some(LinkState::Down);
-        let buffer = draw_buffer(&[down], 0, 72, 2);
+        let buffer = draw_buffer(&[down], 0, 72, 2, DeepestProbe::Getattr);
         assert_eq!(
             rows_of(&buffer)[1],
             "▶ 10.0.0.6 ▼ down                0.31   0.42   0.09   0.05   0.17  57.3%"
@@ -479,15 +724,7 @@ mod tests {
     #[test]
     fn an_area_without_room_for_a_row_is_left_alone() {
         let rows = [row("10.0.0.1", summary(90, 50, 170, 420))];
-        let area = Rect::new(0, 0, 40, 1);
-        let mut buffer = Buffer::empty(area);
-        render(
-            area,
-            &mut buffer,
-            &rows,
-            DeepestProbe::Getattr,
-            &Theme::new(ColorMode::TrueColor),
-        );
-        assert_eq!(buffer, Buffer::empty(area));
+        let buffer = draw_buffer(&rows, 0, 40, 1, DeepestProbe::Getattr);
+        assert_eq!(buffer, Buffer::empty(Rect::new(0, 0, 40, 1)));
     }
 }

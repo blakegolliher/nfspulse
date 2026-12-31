@@ -188,9 +188,22 @@ a row. This needs at least three endpoints.
 | `q` or `Ctrl-C` | Quit and print the summary of the run |
 
 **Many endpoints.** When the terminal has no room for a panel of six rows
-for each endpoint, the endpoints become a list with one line of figures
-each, sorted worst first, with the panel of the selected endpoint below it.
-Worst means the largest share of probes lost, and then the highest median.
+for each endpoint, the endpoints become a list with one line each, sorted
+worst first, with the panel of the selected endpoint below it. Worst means
+the largest share of probes lost, and then the highest median.
+
+```text
+  endpoints 1 to 30 of 100   last 17s             p50    p99    net    rpc   meta   loss
+▶ 10.0.0.73 ▼ down           ×××××××××××××××××    n/a    n/a    n/a    n/a    n/a  95.2%
+  10.0.0.37 ▲ rpc slow       ▂▂▂▂▂▂▂▅▅▅▅▅▅▅▅▅▅   2.39   7.03   0.08   2.10   0.22   0.0%
+  10.0.0.42                  ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁   0.62   6.51   0.06   0.25   0.31   0.0%
+```
+
+A line has the endpoint's figures for the time on screen and, where there
+is room, a graph of its last seconds. One cell is one second. A block is as
+high as the column that the second has in a panel, and has the color of the
+layer that is most of its latency. The lines in sight share one scale, and
+the heading says how many seconds the graphs show.
 
 **The heatmap.** The layer graph draws one median for each second, and a
 median hides the tail: nine fast probes and one that took a hundred times

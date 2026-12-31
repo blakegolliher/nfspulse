@@ -1124,12 +1124,12 @@ mod tests {
         press(&mut app, KeyCode::Char('l'));
         assert_eq!(app.screen(start).scale_kind, ScaleKind::Linear);
 
-        // Ten of the text's lines fit in twelve rows. A page down goes to
-        // the end and not past it.
+        // Ten of the text's lines fit in twelve rows. Paging down goes to
+        // the end and not past it, however often the key is pressed.
         let last_first_line = help::line_count() - 10;
-        press(&mut app, KeyCode::PageDown);
-        press(&mut app, KeyCode::PageDown);
-        press(&mut app, KeyCode::PageDown);
+        for _ in 0..help::line_count() {
+            press(&mut app, KeyCode::PageDown);
+        }
         assert_eq!(app.screen(start).help_first_line, Some(last_first_line));
         press(&mut app, KeyCode::PageUp);
         assert_eq!(

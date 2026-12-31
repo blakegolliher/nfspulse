@@ -37,11 +37,11 @@ use crate::ui::theme::{Theme, UNANSWERED_MARK};
 /// The characters that fill a cell from the bottom, by the number of eighths
 /// they fill: from `BLOCKS[0]`, which fills nothing, to `BLOCKS[8]`, which
 /// fills the cell.
-const BLOCKS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+pub const BLOCKS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
 /// Number of levels the block characters give one cell. It is the last
 /// position in [`BLOCKS`].
-const EIGHTHS: f64 = 8.0;
+pub const EIGHTHS: f64 = 8.0;
 
 /// The block that fills a whole cell.
 const FULL_BLOCK: &str = BLOCKS[8];

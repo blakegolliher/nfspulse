@@ -488,14 +488,7 @@ fn render_list(
             summary: endpoint.history.summarize(seconds.clone()),
         });
     }
-    compact_list::render(
-        area,
-        buffer,
-        &rows,
-        screen.selected,
-        screen.deepest_probe,
-        theme,
-    );
+    compact_list::render(area, buffer, &rows, screen.deepest_probe, theme);
 }
 
 /// Draws the panel of the selected endpoint into the whole of `area`.

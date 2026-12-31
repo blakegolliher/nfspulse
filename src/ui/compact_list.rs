@@ -130,18 +130,25 @@ fn first_visible_row(selected: usize, row_count: usize, visible: usize) -> usize
         .min(last_possible_start)
 }
 
+/// Returns the position of the row whose title says that it is selected, or
+/// of the first row if none does.
+fn selected_row(rows: &[Row<'_>]) -> usize {
+    for (position, row) in rows.iter().enumerate() {
+        if row.title.selection == Selection::Selected {
+            return position;
+        }
+    }
+    0
+}
+
 /// Draws the list into `area`: a heading, then the rows.
 ///
-/// `selected` is the position in `rows` of the row to keep in sight, and
-/// does nothing but scroll the list. The mark `▶` is drawn for every row
-/// whose title says that it is selected, so a caller that marks a row
-/// passes the position of that row here. If not all rows fit, the heading
-/// says which ones are in sight.
+/// If not all rows fit, the row whose title says that it is selected is
+/// kept in sight, and the heading says which rows are in sight.
 pub fn render(
     area: Rect,
     buffer: &mut Buffer,
     rows: &[Row<'_>],
-    selected: usize,
     deepest_probe: DeepestProbe,
     theme: &Theme,
 ) {
@@ -152,7 +159,7 @@ pub fn render(
     let name_width = area.width.saturating_sub(figures_width(&figures));
 
     let visible = usize::from(area.height - HEADING_HEIGHT);
-    let first = first_visible_row(selected, rows.len(), visible);
+    let first = first_visible_row(selected_row(rows), rows.len(), visible);
     let in_sight: Range<usize> = first..(first + visible).min(rows.len());
 
     let heading = heading_text(&in_sight, rows.len());
@@ -293,8 +300,8 @@ mod tests {
     }
 
     /// Draws the list of a run with an export into a buffer of the given
-    /// size. The row at `selected` carries the mark of the selection and is
-    /// the one kept in sight, as the screen draws it.
+    /// size. The row at `selected` carries the mark of the selection, which
+    /// also makes it the row that is kept in sight.
     fn draw_buffer(rows: &[Row<'_>], selected: usize, width: u16, height: u16) -> Buffer {
         let area = Rect::new(0, 0, width, height);
         let mut buffer = Buffer::empty(area);
@@ -304,7 +311,6 @@ mod tests {
             area,
             &mut buffer,
             &rows,
-            selected,
             DeepestProbe::Getattr,
             &Theme::new(ColorMode::TrueColor),
         );
@@ -381,7 +387,6 @@ mod tests {
             area,
             &mut buffer,
             &rows,
-            0,
             DeepestProbe::Null,
             &Theme::new(ColorMode::TrueColor),
         );
@@ -480,7 +485,6 @@ mod tests {
             area,
             &mut buffer,
             &rows,
-            0,
             DeepestProbe::Getattr,
             &Theme::new(ColorMode::TrueColor),
         );

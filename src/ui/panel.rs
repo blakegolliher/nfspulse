@@ -199,22 +199,24 @@ fn foot_line<'run>(panel: &Panel<'run>, theme: &Theme) -> Line<'run> {
     }
 
     let layers = panel.summary.layers;
-    let mut spans = vec![
-        Span::raw(" "),
-        Span::styled(Band::Network.short_name(), theme.band_style(Band::Network)),
-        Span::raw(format!(" {}  ", format_latency(layers.network))),
-        Span::styled(Band::Rpc.short_name(), theme.band_style(Band::Rpc)),
-        Span::raw(format!(" {} ", format_latency(layers.rpc))),
-    ];
+    let mut spans = Vec::new();
+    spans.extend(layer_figure(Band::Network, layers.network, theme));
+    spans.extend(layer_figure(Band::Rpc, layers.rpc, theme));
     if panel.deepest_probe == DeepestProbe::Getattr {
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled(
-            Band::Metadata.short_name(),
-            theme.band_style(Band::Metadata),
-        ));
-        spans.push(Span::raw(format!(" {} ", format_latency(layers.metadata))));
+        spans.extend(layer_figure(Band::Metadata, layers.metadata, theme));
     }
     Line::from(spans)
+}
+
+/// Builds the figure of one layer for the foot: the short name of its band
+/// in the band's color, and its thickness. A space on either side sets it
+/// off from the frame's line and from the next figure.
+fn layer_figure(band: Band, thickness: Option<Duration>, theme: &Theme) -> [Span<'static>; 3] {
+    [
+        Span::raw(" "),
+        Span::styled(band.short_name(), theme.band_style(band)),
+        Span::raw(format!(" {} ", format_latency(thickness))),
+    ]
 }
 
 /// Builds the right text of the bottom row: the share of probes lost, and

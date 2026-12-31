@@ -180,6 +180,22 @@ impl App {
         }
     }
 
+    /// Keeps the help text from being scrolled past its end.
+    ///
+    /// This is done after every key, so that the next key scrolls from the
+    /// line that is in sight, and at every tick, because the end moves when
+    /// the terminal becomes taller.
+    fn clamp_help(&mut self) {
+        if let Some(first_line) = self.help_first_line {
+            let height = screen::help_height(self.height);
+            self.help_first_line = Some(help::clamp_first_line(
+                first_line,
+                help::line_count(),
+                height,
+            ));
+        }
+    }
+
     /// Does the work that is due once a second and not for every frame:
     /// works out the slow layers and the order from worst to best, and
     /// discards the seconds that nothing needs any more.
@@ -189,6 +205,82 @@ impl App {
         self.refresh_slow_layers(first_unsettled_second);
         self.refresh_worst_first(newest_second);
         self.discard_unneeded_seconds(newest_second, first_unsettled_second);
+    }
+
+    /// Returns the number of the second that is in progress at `now`.
+    fn newest_second(&self, now: Instant) -> u64 {
+        history::second_of(now.saturating_duration_since(self.start))
+    }
+
+    /// Returns the number of the first second of the run that is not
+    /// settled at `now`. A second is settled when it is over, and over for
+    /// long enough that each of its probes has been answered or given up as
+    /// lost. The settled seconds are those numbered below the result.
+    fn first_unsettled_second(&self, now: Instant) -> u64 {
+        let elapsed = now.saturating_duration_since(self.start);
+        history::second_of(elapsed.saturating_sub(self.timeout))
+    }
+
+    /// Works out which layers of which endpoints are slow, from the latest
+    /// settled seconds.
+    ///
+    /// A second that is not settled can still gain samples: the answers to
+    /// its last probes may be on their way. An endpoint whose answers take
+    /// more than a second has no median at all in the newest seconds, and
+    /// judged by those it would never be called slow. The settled seconds
+    /// do not change any more, at the price that the label follows the
+    /// graph by the length of the timeout.
+    fn refresh_slow_layers(&mut self, first_unsettled_second: u64) {
+        let Some(judged_seconds) = Self::judged_seconds(first_unsettled_second) else {
+            return;
+        };
+        let mut recent = Vec::with_capacity(self.endpoints.len());
+        for endpoint in &self.endpoints {
+            let mut layers = Vec::with_capacity(SLOW_SECONDS);
+            for second in judged_seconds.clone() {
+                layers.push(endpoint.history.layers_of(second));
+            }
+            recent.push(layers);
+        }
+        let slow = slowness::slow_layers(&recent);
+        for (endpoint, slow_layers) in self.endpoints.iter_mut().zip(slow) {
+            endpoint.slow_layers = slow_layers;
+        }
+    }
+
+    /// Returns the seconds by which the slow layers are judged: the latest
+    /// [`SLOW_SECONDS`] settled ones. Returns `None` as long as the run has
+    /// fewer settled seconds than that.
+    fn judged_seconds(first_unsettled_second: u64) -> Option<Range<u64>> {
+        let oldest_judged = first_unsettled_second.checked_sub(SLOW_SECONDS as u64)?;
+        Some(oldest_judged..first_unsettled_second)
+    }
+
+    /// Works out the order of the endpoints from worst to best, from the
+    /// seconds that the graphs show.
+    fn refresh_worst_first(&mut self, newest_second: u64) {
+        let seconds = screen::visible_seconds(newest_second, self.width);
+        let mut summaries = Vec::with_capacity(self.endpoints.len());
+        for endpoint in &self.endpoints {
+            summaries.push(endpoint.history.summarize(seconds.clone()));
+        }
+        self.worst_first = order::worst_first(&summaries);
+    }
+
+    /// Discards the seconds that nothing needs any more. The graphs need
+    /// the last minute. The slow layers need the seconds they are judged
+    /// by, which lie further back if the timeout is long.
+    fn discard_unneeded_seconds(&mut self, newest_second: u64, first_unsettled_second: u64) {
+        let Some(judged_seconds) = Self::judged_seconds(first_unsettled_second) else {
+            // The first seconds to be judged are the first of the run, so
+            // until they are settled every second is needed.
+            return;
+        };
+        let oldest_shown = newest_second.saturating_sub(WINDOW_SECONDS - 1);
+        let oldest_needed = oldest_shown.min(judged_seconds.start);
+        for endpoint in &mut self.endpoints {
+            endpoint.history.discard_before(oldest_needed);
+        }
     }
 
     /// Reacts to a key.
@@ -220,6 +312,22 @@ impl App {
                 GraphKind::Heatmap => self.handle_key_at_heatmap(code),
             },
         }
+    }
+
+    /// Reacts to a key while the help is open, with `first_line` as the
+    /// first line of its text in sight: the arrows scroll the text, and the
+    /// keys that mean "back" close it.
+    fn handle_key_in_help(&mut self, code: KeyCode, first_line: usize) {
+        let page = usize::from(screen::help_height(self.height)).max(1);
+        self.help_first_line = match code {
+            KeyCode::Char('?') | KeyCode::Esc | KeyCode::Enter => None,
+            KeyCode::Up | KeyCode::Char('k') => Some(first_line.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => Some(first_line + 1),
+            KeyCode::PageUp => Some(first_line.saturating_sub(page)),
+            KeyCode::PageDown => Some(first_line + page),
+            _ => Some(first_line),
+        };
+        self.clamp_help();
     }
 
     /// Reacts to the keys that only mean something while the layer graphs
@@ -259,38 +367,6 @@ impl App {
         }
     }
 
-    /// Reacts to a key while the help is open, with `first_line` as the
-    /// first line of its text in sight: the arrows scroll the text, and the
-    /// keys that mean "back" close it.
-    fn handle_key_in_help(&mut self, code: KeyCode, first_line: usize) {
-        let page = usize::from(screen::help_height(self.height)).max(1);
-        self.help_first_line = match code {
-            KeyCode::Char('?') | KeyCode::Esc | KeyCode::Enter => None,
-            KeyCode::Up | KeyCode::Char('k') => Some(first_line.saturating_sub(1)),
-            KeyCode::Down | KeyCode::Char('j') => Some(first_line + 1),
-            KeyCode::PageUp => Some(first_line.saturating_sub(page)),
-            KeyCode::PageDown => Some(first_line + page),
-            _ => Some(first_line),
-        };
-        self.clamp_help();
-    }
-
-    /// Keeps the help text from being scrolled past its end.
-    ///
-    /// This is done after every key, so that the next key scrolls from the
-    /// line that is in sight, and at every tick, because the end moves when
-    /// the terminal becomes taller.
-    fn clamp_help(&mut self) {
-        if let Some(first_line) = self.help_first_line {
-            let height = screen::help_height(self.height);
-            self.help_first_line = Some(help::clamp_first_line(
-                first_line,
-                help::line_count(),
-                height,
-            ));
-        }
-    }
-
     /// Moves the selection one endpoint up or down in the order the
     /// endpoints are shown in. At either end it stays where it is.
     fn move_selection(&mut self, step: Step) {
@@ -316,20 +392,6 @@ impl App {
         if let Some(&selected) = order.get(self.selected_position(&order)) {
             self.chosen_endpoint = Some(selected);
         }
-    }
-
-    /// Returns the place in `order` of the selected endpoint: the one the
-    /// user chose, or the first as long as the user has not chosen.
-    fn selected_position(&self, order: &[EndpointId]) -> usize {
-        let Some(chosen) = self.chosen_endpoint else {
-            return 0;
-        };
-        order.iter().position(|&id| id == chosen).unwrap_or(0)
-    }
-
-    /// Returns true once the user has asked to leave the display.
-    pub fn should_quit(&self) -> bool {
-        self.quit_requested
     }
 
     /// Returns what the display shows at `now`.
@@ -361,84 +423,12 @@ impl App {
         }
     }
 
-    /// Returns the statistics of the whole run so far.
-    pub fn statistics(&self) -> &RunStatistics {
-        &self.statistics
-    }
-
-    /// Returns the number of the second that is in progress at `now`.
-    fn newest_second(&self, now: Instant) -> u64 {
-        history::second_of(now.saturating_duration_since(self.start))
-    }
-
-    /// Returns the number of the first second of the run that is not
-    /// settled at `now`. A second is settled when it is over, and over for
-    /// long enough that each of its probes has been answered or given up as
-    /// lost. The settled seconds are those numbered below the result.
-    fn first_unsettled_second(&self, now: Instant) -> u64 {
-        let elapsed = now.saturating_duration_since(self.start);
-        history::second_of(elapsed.saturating_sub(self.timeout))
-    }
-
-    /// Returns the seconds by which the slow layers are judged: the latest
-    /// [`SLOW_SECONDS`] settled ones. Returns `None` as long as the run has
-    /// fewer settled seconds than that.
-    fn judged_seconds(first_unsettled_second: u64) -> Option<Range<u64>> {
-        let oldest_judged = first_unsettled_second.checked_sub(SLOW_SECONDS as u64)?;
-        Some(oldest_judged..first_unsettled_second)
-    }
-
-    /// Works out which layers of which endpoints are slow, from the latest
-    /// settled seconds.
-    ///
-    /// A second that is not settled can still gain samples: the answers to
-    /// its last probes may be on their way. An endpoint whose answers take
-    /// more than a second has no median at all in the newest seconds, and
-    /// judged by those it would never be called slow. The settled seconds
-    /// do not change any more, at the price that the label follows the
-    /// graph by the length of the timeout.
-    fn refresh_slow_layers(&mut self, first_unsettled_second: u64) {
-        let Some(judged_seconds) = Self::judged_seconds(first_unsettled_second) else {
-            return;
-        };
-        let mut recent = Vec::with_capacity(self.endpoints.len());
-        for endpoint in &self.endpoints {
-            let mut layers = Vec::with_capacity(SLOW_SECONDS);
-            for second in judged_seconds.clone() {
-                layers.push(endpoint.history.layers_of(second));
-            }
-            recent.push(layers);
-        }
-        let slow = slowness::slow_layers(&recent);
-        for (endpoint, slow_layers) in self.endpoints.iter_mut().zip(slow) {
-            endpoint.slow_layers = slow_layers;
-        }
-    }
-
-    /// Works out the order of the endpoints from worst to best, from the
-    /// seconds that the graphs show.
-    fn refresh_worst_first(&mut self, newest_second: u64) {
-        let seconds = screen::visible_seconds(newest_second, self.width);
-        let mut summaries = Vec::with_capacity(self.endpoints.len());
-        for endpoint in &self.endpoints {
-            summaries.push(endpoint.history.summarize(seconds.clone()));
-        }
-        self.worst_first = order::worst_first(&summaries);
-    }
-
-    /// Discards the seconds that nothing needs any more. The graphs need
-    /// the last minute. The slow layers need the seconds they are judged
-    /// by, which lie further back if the timeout is long.
-    fn discard_unneeded_seconds(&mut self, newest_second: u64, first_unsettled_second: u64) {
-        let Some(judged_seconds) = Self::judged_seconds(first_unsettled_second) else {
-            // The first seconds to be judged are the first of the run, so
-            // until they are settled every second is needed.
-            return;
-        };
-        let oldest_shown = newest_second.saturating_sub(WINDOW_SECONDS - 1);
-        let oldest_needed = oldest_shown.min(judged_seconds.start);
-        for endpoint in &mut self.endpoints {
-            endpoint.history.discard_before(oldest_needed);
+    /// Returns the endpoints in the sequence they are shown in, which
+    /// follows the rule that [`App::sort_order`] returns.
+    fn display_order(&self) -> Vec<EndpointId> {
+        match self.sort_order() {
+            SortOrder::AsGiven => (0..self.endpoints.len()).map(EndpointId).collect(),
+            SortOrder::WorstFirst => self.worst_first.clone(),
         }
     }
 
@@ -466,13 +456,23 @@ impl App {
         }
     }
 
-    /// Returns the endpoints in the sequence they are shown in, which
-    /// follows the rule that [`App::sort_order`] returns.
-    fn display_order(&self) -> Vec<EndpointId> {
-        match self.sort_order() {
-            SortOrder::AsGiven => (0..self.endpoints.len()).map(EndpointId).collect(),
-            SortOrder::WorstFirst => self.worst_first.clone(),
-        }
+    /// Returns the place in `order` of the selected endpoint: the one the
+    /// user chose, or the first as long as the user has not chosen.
+    fn selected_position(&self, order: &[EndpointId]) -> usize {
+        let Some(chosen) = self.chosen_endpoint else {
+            return 0;
+        };
+        order.iter().position(|&id| id == chosen).unwrap_or(0)
+    }
+
+    /// Returns true once the user has asked to leave the display.
+    pub fn should_quit(&self) -> bool {
+        self.quit_requested
+    }
+
+    /// Returns the statistics of the whole run so far.
+    pub fn statistics(&self) -> &RunStatistics {
+        &self.statistics
     }
 }
 

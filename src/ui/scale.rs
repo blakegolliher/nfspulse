@@ -15,8 +15,8 @@
 //! latency. One endpoint that is a hundred times slower than the others
 //! turns the others into a line at the bottom, though, and a logarithmic
 //! scale keeps all of them readable. The price is that the thickness of a
-//! band no longer says how large it is: on that scale only the positions of
-//! the edges mean something, and the figures in the frame say the rest.
+//! band does not say how large it is there: on that scale only the positions
+//! of the edges mean something, and the figures in the frame say the rest.
 //!
 //! The heatmap has a scale of its own, which is always logarithmic; see
 //! [`Scale::logarithmic_for_samples`]. Its rows count samples and have no
@@ -33,7 +33,7 @@ pub const LABEL_WIDTH: usize = 5;
 const DEFAULT_TOP: Duration = Duration::from_millis(1);
 
 /// The smallest top the scale may have. Below 0.01 ms the labels of the rows,
-/// which have three decimals, would no longer differ.
+/// which have three decimals, would not differ.
 const SMALLEST_TOP: Duration = Duration::from_micros(10);
 
 /// The leading digits the top of a linear scale may have.

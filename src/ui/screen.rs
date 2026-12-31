@@ -13,8 +13,11 @@
 //! Between the legend and the hints there is one of three things, chosen
 //! by [`layout_for`]: a panel for every endpoint, the compact list with the
 //! panel of the selected endpoint, or that panel alone. The heatmap is the
-//! panel of the selected endpoint alone, with the other graph inside. The
-//! help screen takes the place of all of it.
+//! panel of the selected endpoint alone, with the other graph inside.
+//!
+//! The help screen keeps the title row. Its text takes the place of the
+//! legend and the endpoints, and it has key hints of its own. A terminal
+//! that is too small for any of this gets a message that says so.
 //!
 //! Everything here is computed from the size of the area and plain data, so
 //! the same code draws on the terminal and in the tests.
@@ -152,8 +155,6 @@ impl Screen<'_> {
 /// How the room between the legend and the key hints is used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
-    /// The terminal is too small to show anything but a message.
-    TooSmall,
     /// Every endpoint has a panel.
     Panels {
         /// Rows of each panel.
@@ -170,35 +171,43 @@ pub enum Layout {
 }
 
 /// Decides how a terminal of `width` by `height` cells shows
-/// `endpoint_count` endpoints.
+/// `endpoint_count` endpoints, of which the user wants to see those that
+/// `focus` names.
 ///
-/// Every endpoint gets a panel if all panels fit at a height of
-/// [`panel::MIN_HEIGHT`] rows or more. Otherwise the compact list takes
-/// their place. The list gets a row for every endpoint if it can, but
-/// always leaves the panel below it its smallest height.
-pub fn layout_for(width: u16, height: u16, endpoint_count: usize, focus: Focus) -> Layout {
+/// The answer is the first of these that applies:
+///
+/// 1. `None`, if the terminal is too small to show anything but a message.
+/// 2. [`Layout::Single`], if the user wants the selected endpoint alone, or
+///    if there is only one endpoint.
+/// 3. [`Layout::Panels`], if a panel for every endpoint fits at a height of
+///    [`panel::MIN_HEIGHT`] rows or more.
+/// 4. [`Layout::Compact`], if a list of at least one endpoint fits above a
+///    panel of that height. The list gets a row for every endpoint if it
+///    can, but always leaves the panel below it its smallest height.
+/// 5. [`Layout::Single`], because a panel is all there is room for.
+pub fn layout_for(width: u16, height: u16, endpoint_count: usize, focus: Focus) -> Option<Layout> {
     if width < MIN_WIDTH || height < MIN_HEIGHT {
-        return Layout::TooSmall;
+        return None;
     }
     if focus == Focus::SelectedEndpoint || endpoint_count <= 1 {
-        return Layout::Single;
+        return Some(Layout::Single);
     }
     let body_height = height - HEADER_HEIGHT - FOOTER_HEIGHT;
     // More endpoints than a `u16` can count do not fit on any terminal.
     let count = u16::try_from(endpoint_count).unwrap_or(u16::MAX);
     let panel_height = body_height / count;
     if panel_height >= panel::MIN_HEIGHT {
-        return Layout::Panels { panel_height };
+        return Some(Layout::Panels { panel_height });
     }
     let room_for_list = body_height - panel::MIN_HEIGHT;
     if room_for_list < compact_list::MIN_HEIGHT {
-        // Not even a list of one line fits above a panel.
-        return Layout::Single;
+        // Not even a list of one endpoint fits above a panel.
+        return Some(Layout::Single);
     }
     let heading_and_all_rows = count.saturating_add(1);
-    Layout::Compact {
+    Some(Layout::Compact {
         list_height: heading_and_all_rows.min(room_for_list),
-    }
+    })
 }
 
 /// Returns the rows the help text has on a terminal `height` rows high:
@@ -229,10 +238,10 @@ pub fn render(area: Rect, buffer: &mut Buffer, screen: &Screen<'_>, theme: &Them
         screen.endpoints.len(),
         screen.shown_focus(),
     );
-    if layout == Layout::TooSmall {
+    let Some(layout) = layout else {
         render_too_small(area, buffer);
         return;
-    }
+    };
     if let Some(first_line) = screen.help_first_line {
         render_help(area, buffer, first_line, theme);
         return;
@@ -256,25 +265,41 @@ pub fn render(area: Rect, buffer: &mut Buffer, screen: &Screen<'_>, theme: &Them
         width: area.width,
         height: area.height - HEADER_HEIGHT - FOOTER_HEIGHT,
     };
+    render_body(body, buffer, screen, layout, theme);
+    render_hints(area, buffer, &hints_for(screen, layout), theme);
+}
+
+/// Draws the endpoints into `area`, the room between the legend and the
+/// key hints, in the given layout.
+///
+/// Only the layout of a single endpoint has to ask which graph is wanted.
+/// The heatmap is always of the selected endpoint alone, so
+/// [`Screen::shown_focus`] has seen to it that the layout is that one
+/// whenever the heatmap is wanted.
+fn render_body(
+    area: Rect,
+    buffer: &mut Buffer,
+    screen: &Screen<'_>,
+    layout: Layout,
+    theme: &Theme,
+) {
     let seconds = visible_seconds(screen.newest_second, area.width);
-    match (layout, screen.graph_kind) {
-        (Layout::Panels { panel_height }, _) => {
-            render_panels(body, buffer, screen, panel_height, &seconds, theme);
+    match layout {
+        Layout::Panels { panel_height } => {
+            render_panels(area, buffer, screen, panel_height, &seconds, theme);
         }
-        (Layout::Compact { list_height }, _) => {
-            let (list_area, panel_area) = split_rows(body, list_height);
+        Layout::Compact { list_height } => {
+            let (list_area, panel_area) = split_rows(area, list_height);
             render_list(list_area, buffer, screen, &seconds, theme);
             render_selected_panel(panel_area, buffer, screen, &seconds, theme);
         }
-        (Layout::Single, GraphKind::Layers) => {
-            render_selected_panel(body, buffer, screen, &seconds, theme);
-        }
-        (Layout::Single, GraphKind::Heatmap) => {
-            render_selected_heatmap(body, buffer, screen, &seconds, theme);
-        }
-        (Layout::TooSmall, _) => {}
+        Layout::Single => match screen.graph_kind {
+            GraphKind::Layers => render_selected_panel(area, buffer, screen, &seconds, theme),
+            GraphKind::Heatmap => {
+                render_selected_heatmap(area, buffer, screen, &seconds, theme);
+            }
+        },
     }
-    render_hints(area, buffer, &hints_for(screen, layout), theme);
 }
 
 /// Says that the terminal is too small, in as much room as there is.
@@ -1077,39 +1102,40 @@ mod tests {
         // Three endpoints need 18 rows for panels, and 3 more around them.
         assert_eq!(
             layout_for(80, 21, 3, all),
-            Layout::Panels { panel_height: 6 }
+            Some(Layout::Panels { panel_height: 6 })
         );
         assert_eq!(
             layout_for(80, 30, 3, all),
-            Layout::Panels { panel_height: 9 }
+            Some(Layout::Panels { panel_height: 9 })
         );
         // One row less: a list of a heading and three rows, and 8 rows for
         // the panel.
         assert_eq!(
             layout_for(80, 20, 3, all),
-            Layout::Compact { list_height: 4 }
+            Some(Layout::Compact { list_height: 4 })
         );
         // A long list leaves the panel its six rows and no more.
         assert_eq!(
             layout_for(80, 24, 100, all),
-            Layout::Compact { list_height: 15 }
+            Some(Layout::Compact { list_height: 15 })
         );
         // 11 rows have room for the panel and a list of one endpoint.
         assert_eq!(
             layout_for(80, 11, 3, all),
-            Layout::Compact { list_height: 2 }
+            Some(Layout::Compact { list_height: 2 })
         );
         // 10 rows have not, so the selected endpoint is shown alone.
-        assert_eq!(layout_for(80, 10, 3, all), Layout::Single);
-        assert_eq!(layout_for(80, 9, 3, all), Layout::Single);
-        assert_eq!(layout_for(80, 8, 3, all), Layout::TooSmall);
-        assert_eq!(layout_for(39, 30, 3, all), Layout::TooSmall);
+        assert_eq!(layout_for(80, 10, 3, all), Some(Layout::Single));
+        assert_eq!(layout_for(80, 9, 3, all), Some(Layout::Single));
+        // A row or a column less is too small for anything.
+        assert_eq!(layout_for(80, 8, 3, all), None);
+        assert_eq!(layout_for(39, 30, 3, all), None);
         // One endpoint always has the whole room, and so has the selected
         // one when the user asks for it.
-        assert_eq!(layout_for(80, 30, 1, all), Layout::Single);
+        assert_eq!(layout_for(80, 30, 1, all), Some(Layout::Single));
         assert_eq!(
             layout_for(80, 30, 3, Focus::SelectedEndpoint),
-            Layout::Single
+            Some(Layout::Single)
         );
     }
 

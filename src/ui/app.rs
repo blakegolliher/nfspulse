@@ -451,8 +451,8 @@ impl App {
             Focus::AllEndpoints,
         );
         match layout {
-            Layout::Compact { .. } => SortOrder::WorstFirst,
-            Layout::Panels { .. } | Layout::Single | Layout::TooSmall => SortOrder::AsGiven,
+            Some(Layout::Compact { .. }) => SortOrder::WorstFirst,
+            Some(Layout::Panels { .. } | Layout::Single) | None => SortOrder::AsGiven,
         }
     }
 

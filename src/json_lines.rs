@@ -724,8 +724,8 @@ mod tests {
     #[test]
     fn the_time_of_a_line_is_the_start_of_the_run_plus_its_second() {
         let mut log = log_with_export(1);
-        for second in 0..3 {
-            record_healthy_second(&mut log, 0, second);
+        for number in 0..3 {
+            record_healthy_second(&mut log, 0, number);
         }
         let lines = log.take_complete();
         assert_eq!(lines[0].timestamp_ms, Some(1_798_545_600_370));
@@ -827,8 +827,8 @@ mod tests {
     #[test]
     fn lines_are_written_one_object_to_a_line() {
         let mut log = log_without_export(1);
-        for second in 0..2 {
-            let begin = second * 1000;
+        for number in 0..2 {
+            let begin = number * 1000;
             log.record(&sample(
                 0,
                 ProbeKind::Handshake,

@@ -57,8 +57,17 @@ const AUTH_FLAVOR_NONE: u32 = 0;
 /// `auth_flavor` value `AUTH_SYS` (RFC 5531 section 8.2).
 const AUTH_FLAVOR_SYS: u32 = 1;
 
-/// `auth_stat` value `AUTH_TOOWEAK` (RFC 5531 section 9). Servers commonly
-/// send it when a request comes from a source port of 1024 or above.
+/// `auth_stat` value `AUTH_BADCRED` (RFC 5531 section 9).
+const AUTH_STATUS_BAD_CREDENTIAL: u32 = 1;
+/// `auth_stat` value `AUTH_REJECTEDCRED` (RFC 5531 section 9).
+const AUTH_STATUS_REJECTED_CREDENTIAL: u32 = 2;
+/// `auth_stat` value `AUTH_BADVERF` (RFC 5531 section 9).
+const AUTH_STATUS_BAD_VERIFIER: u32 = 3;
+/// `auth_stat` value `AUTH_REJECTEDVERF` (RFC 5531 section 9).
+const AUTH_STATUS_REJECTED_VERIFIER: u32 = 4;
+/// `auth_stat` value `AUTH_TOOWEAK` (RFC 5531 section 9). It is one of the
+/// values that a server may send when a request comes from a source port of
+/// 1024 or above; see [`Rejection::may_need_reserved_port`].
 const AUTH_STATUS_TOO_WEAK: u32 = 5;
 
 /// Largest body of an `opaque_auth` in bytes (RFC 5531 section 8.2).
@@ -467,6 +476,12 @@ impl Rejection {
     /// Many servers refuse requests from ports of 1024 and above, because on
     /// Unix only root can use the ports below. Some of them say so with an
     /// authentication error instead of a protocol-specific status.
+    ///
+    /// Every authentication error counts, whatever its `auth_stat`. Servers
+    /// differ in which value they send to a client on an unprivileged port,
+    /// so testing for `AUTH_TOOWEAK` alone would miss some of them. The price
+    /// is small: the advice built on this only says that the port may be the
+    /// cause.
     pub fn may_need_reserved_port(&self) -> bool {
         matches!(self, Rejection::AuthenticationError { .. })
     }
@@ -507,10 +522,10 @@ impl fmt::Display for Rejection {
             ),
             Rejection::AuthenticationError { status } => {
                 let name = match *status {
-                    1 => "AUTH_BADCRED",
-                    2 => "AUTH_REJECTEDCRED",
-                    3 => "AUTH_BADVERF",
-                    4 => "AUTH_REJECTEDVERF",
+                    AUTH_STATUS_BAD_CREDENTIAL => "AUTH_BADCRED",
+                    AUTH_STATUS_REJECTED_CREDENTIAL => "AUTH_REJECTEDCRED",
+                    AUTH_STATUS_BAD_VERIFIER => "AUTH_BADVERF",
+                    AUTH_STATUS_REJECTED_VERIFIER => "AUTH_REJECTEDVERF",
                     AUTH_STATUS_TOO_WEAK => "AUTH_TOOWEAK",
                     _ => "unknown reason",
                 };
@@ -826,6 +841,33 @@ mod tests {
         assert_eq!(rejection, Rejection::AuthenticationError { status: 5 });
         assert!(rejection.may_need_reserved_port());
         assert!(rejection.to_string().contains("AUTH_TOOWEAK"));
+    }
+
+    #[test]
+    fn an_authentication_error_may_need_a_reserved_port_whatever_its_status() {
+        // AUTH_BADCRED, AUTH_TOOWEAK, and a value that RFC 5531 does not
+        // define.
+        for status in [1, 5, 99] {
+            let rejection = Rejection::AuthenticationError { status };
+            assert!(rejection.may_need_reserved_port(), "auth_stat {status}");
+        }
+        assert!(!Rejection::ProgramUnavailable.may_need_reserved_port());
+    }
+
+    #[test]
+    fn names_each_authentication_status_of_the_rfc() {
+        let cases = [
+            (1, "AUTH_BADCRED"),
+            (2, "AUTH_REJECTEDCRED"),
+            (3, "AUTH_BADVERF"),
+            (4, "AUTH_REJECTEDVERF"),
+            (5, "AUTH_TOOWEAK"),
+            (99, "unknown reason"),
+        ];
+        for (status, name) in cases {
+            let message = Rejection::AuthenticationError { status }.to_string();
+            assert!(message.contains(name), "auth_stat {status}: {message}");
+        }
     }
 
     #[test]

@@ -81,6 +81,10 @@ const MAX_MACHINE_NAME_LENGTH: usize = 255;
 /// section 11). The other 31 bits hold the fragment length.
 const LAST_FRAGMENT_FLAG: u32 = 0x8000_0000;
 
+/// Largest fragment in bytes: the largest number that the 31 length bits of
+/// a record mark can hold (RFC 5531 section 11).
+const MAX_FRAGMENT_LENGTH: usize = 0x7fff_ffff;
+
 /// Size in bytes of a record mark (RFC 5531 section 11).
 const RECORD_MARK_SIZE: usize = 4;
 
@@ -317,10 +321,12 @@ fn write_credential(message: &mut XdrWriter, credential: &Credential) {
 // fragment data. The header's top bit marks the last fragment and its low 31
 // bits are the length of the data.
 fn frame_as_single_fragment(message: &[u8]) -> Vec<u8> {
+    assert!(
+        message.len() <= MAX_FRAGMENT_LENGTH,
+        "a call message is at most a few kilobytes, far below the 2 GiB fragment limit"
+    );
     let length = u32::try_from(message.len())
-        .ok()
-        .filter(|length| length & LAST_FRAGMENT_FLAG == 0)
-        .expect("a call message is at most a few kilobytes, far below the 2 GiB fragment limit");
+        .expect("a length within the fragment limit takes 31 bits, so it fits in 32");
     let mut record = Vec::with_capacity(RECORD_MARK_SIZE + message.len());
     record.extend_from_slice(&(LAST_FRAGMENT_FLAG | length).to_be_bytes());
     record.extend_from_slice(message);
@@ -636,6 +642,9 @@ impl RecordAssembler {
             };
             let mark = u32::from_be_bytes(*mark_bytes);
             let is_last_fragment = mark & LAST_FRAGMENT_FLAG != 0;
+            // The conversion can only fail where `usize` is narrower than 32
+            // bits. `usize::MAX` then stands for a length that is too large,
+            // and the size check below rejects it.
             let fragment_length = usize::try_from(mark & !LAST_FRAGMENT_FLAG).unwrap_or(usize::MAX);
 
             // The check uses the announced length, before the data arrives, so

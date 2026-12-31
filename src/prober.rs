@@ -43,7 +43,7 @@ use crate::endpoint::EndpointId;
 use crate::event;
 use crate::event::{Event, LinkState, ReceiverGone};
 use crate::nfs3;
-use crate::nfs3::FileHandle;
+use crate::nfs3::{FileHandle, GetattrOutcome};
 use crate::root_handle;
 use crate::root_handle::ExportSettings;
 use crate::rpc;
@@ -790,8 +790,8 @@ fn check_reply(kind: RpcProbeKind, result: Result<&[u8], Rejection>) -> Result<(
         RpcProbeKind::Getattr => {
             let results = result.map_err(|rejection| format!("GETATTR refused: {rejection}"))?;
             match nfs3::decode_getattr_result(results) {
-                Ok(Ok(_attributes)) => Ok(()),
-                Ok(Err(status)) => Err(format!("GETATTR failed: {status}")),
+                Ok(GetattrOutcome::Attributes(_attributes)) => Ok(()),
+                Ok(GetattrOutcome::Failed(status)) => Err(format!("GETATTR failed: {status}")),
                 Err(error) => Err(error.to_string()),
             }
         }

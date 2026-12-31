@@ -151,12 +151,21 @@ pub fn encode_getattr_arguments(object: &FileHandle) -> Vec<u8> {
     arguments.into_bytes()
 }
 
+/// What a server answered to a GETATTR call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GetattrOutcome {
+    /// The server carried out the call. These are the attributes of the
+    /// object that was asked about.
+    Attributes(FileAttributes),
+    /// The server did not carry out the call and gave this status as its
+    /// reason.
+    Failed(NfsStatus),
+}
+
 /// Decodes the results of a GETATTR call.
 ///
-/// The result has two layers. The outer one says whether the results could
-/// be decoded. The inner one says what the server answered: the attributes,
-/// or the status it gave for not carrying out the call. A status is a
-/// well-formed answer, so it is not an error of this function.
+/// A status other than success is a well-formed answer, so it is a
+/// [`GetattrOutcome`] and not an error.
 ///
 /// # Errors
 ///
@@ -165,18 +174,16 @@ pub fn encode_getattr_arguments(object: &FileHandle) -> Vec<u8> {
 // RFC 1813 section 3.3.1: `GETATTR3res` is a union on `nfsstat3`. `NFS3_OK`
 // carries `GETATTR3resok`, which is one `fattr3`. Every other status carries
 // nothing.
-pub fn decode_getattr_result(
-    results: &[u8],
-) -> Result<Result<FileAttributes, NfsStatus>, Nfs3Error> {
+pub fn decode_getattr_result(results: &[u8]) -> Result<GetattrOutcome, Nfs3Error> {
     let mut reader = XdrReader::new(results);
     let status = reader.read_u32()?;
     if status != STATUS_OK {
         reader.finish()?;
-        return Ok(Err(NfsStatus(status)));
+        return Ok(GetattrOutcome::Failed(NfsStatus(status)));
     }
     let attributes = decode_file_attributes(&mut reader)?;
     reader.finish()?;
-    Ok(Ok(attributes))
+    Ok(GetattrOutcome::Attributes(attributes))
 }
 
 // RFC 1813 section 2.6: `fattr3` is `type`, `mode`, `nlink`, `uid`, `gid`,
@@ -473,9 +480,11 @@ mod tests {
 
     #[test]
     fn decodes_the_attributes_of_a_directory() {
-        let attributes = decode_getattr_result(&GETATTR_RESULT_BYTES)
-            .unwrap()
-            .unwrap();
+        let Ok(GetattrOutcome::Attributes(attributes)) =
+            decode_getattr_result(&GETATTR_RESULT_BYTES)
+        else {
+            panic!("the bytes are a well-formed answer with attributes");
+        };
         assert_eq!(
             attributes,
             FileAttributes {
@@ -512,7 +521,10 @@ mod tests {
         let stale = [
             0x00, 0x00, 0x00, 0x46, // status: NFS3ERR_STALE (70)
         ];
-        assert_eq!(decode_getattr_result(&stale), Ok(Err(NfsStatus(70))));
+        assert_eq!(
+            decode_getattr_result(&stale),
+            Ok(GetattrOutcome::Failed(NfsStatus(70)))
+        );
     }
 
     #[test]

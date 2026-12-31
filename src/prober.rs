@@ -139,19 +139,21 @@ pub fn run(
     let _ = prober.probe_until_finished();
 }
 
-/// The two probes that travel on the RPC connection. The third kind of
-/// probe, the handshake, has a thread of its own.
+/// The two kinds of probe that travel on the RPC connection. The third kind,
+/// the handshake, has a thread of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RpcProbe {
+enum RpcProbeKind {
     Null,
     Getattr,
 }
 
-impl RpcProbe {
-    fn kind(self) -> ProbeKind {
+impl RpcProbeKind {
+    /// Returns the same kind as one of all three kinds of probe, which is
+    /// what a sample carries.
+    fn to_probe_kind(self) -> ProbeKind {
         match self {
-            RpcProbe::Null => ProbeKind::Null,
-            RpcProbe::Getattr => ProbeKind::Getattr,
+            RpcProbeKind::Null => ProbeKind::Null,
+            RpcProbeKind::Getattr => ProbeKind::Getattr,
         }
     }
 }
@@ -160,7 +162,7 @@ impl RpcProbe {
 #[derive(Debug)]
 struct OutstandingProbe {
     xid: Xid,
-    probe: RpcProbe,
+    kind: RpcProbeKind,
     scheduled_at: Duration,
     sent_late: bool,
     /// Taken just before the request was written. The latency counts from
@@ -304,8 +306,8 @@ impl Prober {
     /// Sends a probe for every slot of the two timetables that has come due.
     fn send_due_probes(&mut self) -> Result<(), ReceiverGone> {
         let now = Instant::now();
-        while let Some((probe, slot)) = self.take_due_slot(now) {
-            self.send_probe(probe, slot)?;
+        while let Some((kind, slot)) = self.take_due_slot(now) {
+            self.send_probe(kind, slot)?;
         }
         Ok(())
     }
@@ -313,7 +315,7 @@ impl Prober {
     /// Takes the slot that is due at `now` from either timetable. If both
     /// have one, the earlier slot comes first, so that probes which come due
     /// together still leave in the order of their scheduled times.
-    fn take_due_slot(&mut self, now: Instant) -> Option<(RpcProbe, Slot)> {
+    fn take_due_slot(&mut self, now: Instant) -> Option<(RpcProbeKind, Slot)> {
         let next_null = self.null_schedule.next_slot();
         let next_getattr = self.getattr_schedule.next_slot();
         let getattr_is_next = match (next_null, next_getattr) {
@@ -323,20 +325,20 @@ impl Prober {
         };
         if getattr_is_next {
             let slot = self.getattr_schedule.take_due_slot(now)?;
-            Some((RpcProbe::Getattr, slot))
+            Some((RpcProbeKind::Getattr, slot))
         } else {
             let slot = self.null_schedule.take_due_slot(now)?;
-            Some((RpcProbe::Null, slot))
+            Some((RpcProbeKind::Null, slot))
         }
     }
 
-    fn send_probe(&mut self, probe: RpcProbe, slot: Slot) -> Result<(), ReceiverGone> {
+    fn send_probe(&mut self, kind: RpcProbeKind, slot: Slot) -> Result<(), ReceiverGone> {
         let xid = self.xids.allocate();
-        let request = self.encode_request(probe, xid);
+        let request = self.encode_request(kind, xid);
         let (Link::Up(connection), Some(request)) = (&mut self.link, request) else {
             // Without a connection the probe cannot be sent. It still counts:
             // the endpoint failed to answer at this moment.
-            return self.emit_sample(probe, slot.offset, false, ProbeOutcome::Lost);
+            return self.emit_sample(kind, slot.offset, false, ProbeOutcome::Lost);
         };
 
         // The latency counts from here, just before the request is written.
@@ -348,7 +350,7 @@ impl Prober {
             Ok(()) => {
                 connection.outstanding.push_back(OutstandingProbe {
                     xid,
-                    probe,
+                    kind,
                     scheduled_at: slot.offset,
                     sent_late,
                     sent_at,
@@ -357,7 +359,7 @@ impl Prober {
                 Ok(())
             }
             Err(error) => {
-                self.emit_sample(probe, slot.offset, sent_late, ProbeOutcome::Lost)?;
+                self.emit_sample(kind, slot.offset, sent_late, ProbeOutcome::Lost)?;
                 self.disconnect(&format!("cannot send a request: {error}"))
             }
         }
@@ -366,13 +368,13 @@ impl Prober {
     /// Encodes the request of a probe. Returns `None` for a GETATTR probe
     /// while the file handle to ask about is not known, which is only the
     /// case while the endpoint is down.
-    fn encode_request(&self, probe: RpcProbe, xid: Xid) -> Option<Vec<u8>> {
-        match probe {
+    fn encode_request(&self, kind: RpcProbeKind, xid: Xid) -> Option<Vec<u8>> {
+        match kind {
             // NULL carries no credential: it does nothing a server would
             // need to authorize, and the probe should measure the bare RPC
             // layer.
-            RpcProbe::Null => Some(rpc::encode_call(xid, nfs3::NULL, &Credential::None, &[])),
-            RpcProbe::Getattr => {
+            RpcProbeKind::Null => Some(rpc::encode_call(xid, nfs3::NULL, &Credential::None, &[])),
+            RpcProbeKind::Getattr => {
                 let export = self.settings.export.as_ref()?;
                 let root_handle = self.root_handle.as_ref()?;
                 let arguments = nfs3::encode_getattr_arguments(root_handle);
@@ -561,7 +563,7 @@ impl Prober {
             // but after its deadline. Late is lost, however it is noticed.
             ProbeOutcome::Lost
         } else {
-            match check_reply(answered.probe, reply.result) {
+            match check_reply(answered.kind, reply.result) {
                 Ok(()) => ProbeOutcome::Answered {
                     latency: received_at - answered.sent_at,
                 },
@@ -572,7 +574,7 @@ impl Prober {
             }
         };
         self.emit_sample(
-            answered.probe,
+            answered.kind,
             answered.scheduled_at,
             answered.sent_late,
             outcome,
@@ -635,7 +637,7 @@ impl Prober {
     /// Reports a probe that was sent and got no answer in time.
     fn emit_lost(&self, unanswered: &OutstandingProbe) -> Result<(), ReceiverGone> {
         self.emit_sample(
-            unanswered.probe,
+            unanswered.kind,
             unanswered.scheduled_at,
             unanswered.sent_late,
             ProbeOutcome::Lost,
@@ -644,14 +646,14 @@ impl Prober {
 
     fn emit_sample(
         &self,
-        probe: RpcProbe,
+        kind: RpcProbeKind,
         scheduled_at: Duration,
         sent_late: bool,
         outcome: ProbeOutcome,
     ) -> Result<(), ReceiverGone> {
         let sample = Sample {
             endpoint: self.settings.endpoint,
-            kind: probe.kind(),
+            kind: kind.to_probe_kind(),
             scheduled_at,
             sent_late,
             outcome,
@@ -694,13 +696,13 @@ fn next_reconnect_delay(delay: Duration) -> Duration {
 
 /// Checks that a reply is a proper answer to a probe. Returns a sentence for
 /// the user if it is not.
-fn check_reply(probe: RpcProbe, result: Result<&[u8], Rejection>) -> Result<(), String> {
-    match probe {
-        RpcProbe::Null => {
+fn check_reply(kind: RpcProbeKind, result: Result<&[u8], Rejection>) -> Result<(), String> {
+    match kind {
+        RpcProbeKind::Null => {
             let results = result.map_err(|rejection| format!("NULL refused: {rejection}"))?;
             nfs3::decode_null_result(results).map_err(|error| error.to_string())
         }
-        RpcProbe::Getattr => {
+        RpcProbeKind::Getattr => {
             let results = result.map_err(|rejection| format!("GETATTR refused: {rejection}"))?;
             match nfs3::decode_getattr_result(results) {
                 Ok(Ok(_attributes)) => Ok(()),
@@ -787,14 +789,14 @@ mod tests {
     /// Returns the kind and the scheduled time in milliseconds of every slot
     /// that is due one minute after `start`, in the order the prober takes
     /// them.
-    fn due_slots(export: Option<ExportSettings>) -> Vec<(RpcProbe, u128)> {
+    fn due_slots(export: Option<ExportSettings>) -> Vec<(RpcProbeKind, u128)> {
         due_slots_with_offset(Duration::ZERO, export)
     }
 
     fn due_slots_with_offset(
         first_offset: Duration,
         export: Option<ExportSettings>,
-    ) -> Vec<(RpcProbe, u128)> {
+    ) -> Vec<(RpcProbeKind, u128)> {
         let start = Instant::now();
         let (events, _receiver) = mpsc::channel();
         let settings = ProberSettings {
@@ -803,8 +805,8 @@ mod tests {
         };
         let mut prober = Prober::new(settings, None, None, events);
         let mut slots = Vec::new();
-        while let Some((probe, slot)) = prober.take_due_slot(start + Duration::from_secs(60)) {
-            slots.push((probe, slot.offset.as_millis()));
+        while let Some((kind, slot)) = prober.take_due_slot(start + Duration::from_secs(60)) {
+            slots.push((kind, slot.offset.as_millis()));
         }
         slots
     }
@@ -814,12 +816,12 @@ mod tests {
         assert_eq!(
             due_slots(Some(export_settings())),
             [
-                (RpcProbe::Null, 0),
-                (RpcProbe::Getattr, 50),
-                (RpcProbe::Null, 100),
-                (RpcProbe::Getattr, 150),
-                (RpcProbe::Null, 200),
-                (RpcProbe::Getattr, 250),
+                (RpcProbeKind::Null, 0),
+                (RpcProbeKind::Getattr, 50),
+                (RpcProbeKind::Null, 100),
+                (RpcProbeKind::Getattr, 150),
+                (RpcProbeKind::Null, 200),
+                (RpcProbeKind::Getattr, 250),
             ]
         );
     }
@@ -829,12 +831,12 @@ mod tests {
         assert_eq!(
             due_slots_with_offset(Duration::from_millis(20), Some(export_settings())),
             [
-                (RpcProbe::Null, 20),
-                (RpcProbe::Getattr, 70),
-                (RpcProbe::Null, 120),
-                (RpcProbe::Getattr, 170),
-                (RpcProbe::Null, 220),
-                (RpcProbe::Getattr, 270),
+                (RpcProbeKind::Null, 20),
+                (RpcProbeKind::Getattr, 70),
+                (RpcProbeKind::Null, 120),
+                (RpcProbeKind::Getattr, 170),
+                (RpcProbeKind::Null, 220),
+                (RpcProbeKind::Getattr, 270),
             ]
         );
     }
@@ -844,9 +846,9 @@ mod tests {
         assert_eq!(
             due_slots(None),
             [
-                (RpcProbe::Null, 0),
-                (RpcProbe::Null, 100),
-                (RpcProbe::Null, 200)
+                (RpcProbeKind::Null, 0),
+                (RpcProbeKind::Null, 100),
+                (RpcProbeKind::Null, 200)
             ]
         );
     }
@@ -884,18 +886,18 @@ mod tests {
     #[test]
     fn a_rejected_reply_names_the_probe_and_the_reason() {
         let rejected = Err(Rejection::ProgramUnavailable);
-        let reason = check_reply(RpcProbe::Null, rejected).unwrap_err();
+        let reason = check_reply(RpcProbeKind::Null, rejected).unwrap_err();
         assert!(reason.starts_with("NULL refused"), "{reason}");
         assert!(reason.contains("PROG_UNAVAIL"), "{reason}");
 
-        let reason = check_reply(RpcProbe::Getattr, rejected).unwrap_err();
+        let reason = check_reply(RpcProbeKind::Getattr, rejected).unwrap_err();
         assert!(reason.starts_with("GETATTR refused"), "{reason}");
     }
 
     #[test]
     fn a_null_reply_with_results_is_not_an_answer() {
-        assert_eq!(check_reply(RpcProbe::Null, Ok(&[])), Ok(()));
-        assert!(check_reply(RpcProbe::Null, Ok(&[0, 0, 0, 0])).is_err());
+        assert_eq!(check_reply(RpcProbeKind::Null, Ok(&[])), Ok(()));
+        assert!(check_reply(RpcProbeKind::Null, Ok(&[0, 0, 0, 0])).is_err());
     }
 
     #[test]
@@ -904,7 +906,7 @@ mod tests {
         let stale = [
             0x00, 0x00, 0x00, 0x46, // status: NFS3ERR_STALE (70)
         ];
-        let reason = check_reply(RpcProbe::Getattr, Ok(&stale)).unwrap_err();
+        let reason = check_reply(RpcProbeKind::Getattr, Ok(&stale)).unwrap_err();
         assert!(reason.starts_with("GETATTR failed"), "{reason}");
         assert!(reason.contains("NFS3ERR_STALE"), "{reason}");
     }
@@ -915,7 +917,7 @@ mod tests {
         let ok_and_nothing_else = [
             0x00, 0x00, 0x00, 0x00, // status: NFS3_OK, but no attributes follow
         ];
-        let reason = check_reply(RpcProbe::Getattr, Ok(&ok_and_nothing_else)).unwrap_err();
+        let reason = check_reply(RpcProbeKind::Getattr, Ok(&ok_and_nothing_else)).unwrap_err();
         assert!(reason.contains("malformed NFS reply"), "{reason}");
     }
 }

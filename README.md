@@ -19,12 +19,12 @@ between.
 ```text
  nfspulse v3/tcp                                          3 endpoints, last 60s
  █ network  █ rpc  █ metadata  × no answer  █ unknown
-┌ ▶ 10.0.0.1 ─────────────────────────────────────────── p50 0.31  p99 0.31 ms ┐
-│  1.50 ┤                                                                      │
-│  1.00 ┤                                                                      │
-│  0.50 ┤                                                                      │
-│  0.00 ┤▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅                                        │
-└ net 0.09  rpc 0.05  meta 0.17 ──────────────────────────────────── loss 0.0% ┘
+┏ ▶ 10.0.0.1 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ p50 0.31  p99 0.31 ms ┓
+┃  1.50 ┤                                                                      ┃
+┃  1.00 ┤                                                                      ┃
+┃  0.50 ┤                                                                      ┃
+┃  0.00 ┤▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅                                        ┃
+┗ net 0.09  rpc 0.05  meta 0.17 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ loss 0.0% ┛
 ┌ 10.0.0.2 ───────────────────────────────────────────── p50 0.31  p99 0.31 ms ┐
 │  1.50 ┤                                                                      │
 │  1.00 ┤                                                                      │
@@ -41,7 +41,8 @@ between.
 ```
 
 On a terminal the three bands of each column have three colors. The third
-endpoint's RPC layer turned slow ten seconds ago.
+endpoint's RPC layer turned slow ten seconds ago. The first endpoint is the
+selected one, which the keys act on.
 
 Version 1 covers NFSv3 over TCP, on IPv4 and IPv6, on Linux.
 

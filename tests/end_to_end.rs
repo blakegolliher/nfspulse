@@ -1,5 +1,16 @@
 //! End-to-end tests: nfspulse against a fake NFS server on a loopback port.
 //!
+//! The helpers that more than one section uses come first. The tests follow
+//! in six sections, each under a heading and with its own helpers at its
+//! head:
+//!
+//! 1. the RPC prober,
+//! 2. the handshake probe,
+//! 3. a prober and a handshake probe side by side,
+//! 4. fetching the root handle of an export,
+//! 5. starting the probing threads of a run,
+//! 6. the `nfspulse` command.
+//!
 //! The time limits in these tests are generous on purpose. A lower bound on a
 //! latency is exact, because the fake server never answers early. An upper
 //! bound depends on how busy the machine is, so each one leaves a wide margin.
@@ -20,7 +31,6 @@ use nfspulse::endpoint::EndpointId;
 use nfspulse::event::{Event, LinkState};
 use nfspulse::handshake;
 use nfspulse::handshake::HandshakeSettings;
-
 use nfspulse::mount::ExportPath;
 use nfspulse::nfs3::FileHandle;
 use nfspulse::prober;
@@ -40,6 +50,8 @@ use support::fake_nfs_server::{
     PORTMAP_PROCEDURE_GETPORT, PORTMAP_PROGRAM, ROOT_HANDLE, ReceivedCall, Stall,
 };
 
+// Helpers that more than one section uses.
+
 /// The longest any single test waits for the next event before it gives up.
 const EVENT_WAIT_LIMIT: Duration = Duration::from_secs(30);
 
@@ -48,11 +60,6 @@ const LATENCY_MARGIN: Duration = Duration::from_millis(500);
 
 /// How far behind its scheduled time a probe may be sent on a busy machine.
 const LATENESS_MARGIN: Duration = Duration::from_millis(250);
-
-/// How far a layer may lie from the delay that the server was told to add,
-/// and how thick a layer without any added delay may be. On an idle machine
-/// such a layer is a fraction of a millisecond.
-const LAYER_MARGIN: Duration = Duration::from_millis(50);
 
 /// The user that the tests' AUTH_SYS credential states.
 const TEST_UID: u32 = 1234;
@@ -67,6 +74,8 @@ const LONG_TIMEOUT: Duration = Duration::from_secs(5);
 /// probe, so that the probing threads are waiting when the first probe is due.
 const START_DELAY: Duration = Duration::from_millis(100);
 
+/// The settings that the tests of a prober start from: five NULL probes,
+/// 10 ms apart, to the server at `address`, and no export.
 fn settings(address: SocketAddr) -> ProberSettings {
     ProberSettings {
         endpoint: EndpointId(0),
@@ -101,31 +110,6 @@ fn root_handle_of_the_export() -> FileHandle {
 fn connect(address: SocketAddr) -> TcpStream {
     connection::connect(address, LONG_TIMEOUT, SourcePort::Ephemeral)
         .expect("the fake server accepts connections")
-}
-
-/// Runs a prober until it is finished and returns everything it reported.
-///
-/// The prober starts on a connection that is already open, as
-/// `probing::start` arranges for an endpoint in reach. If the settings name
-/// an export, it is given the root handle as well.
-fn run_prober(settings: ProberSettings) -> Vec<Event> {
-    let stream = connect(settings.address);
-    let root_handle = if settings.export.is_some() {
-        Some(root_handle_of_the_export())
-    } else {
-        None
-    };
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || prober::run(settings, Some(stream), root_handle, sender));
-    collect_events(&receiver, 1)
-}
-
-/// Starts a prober that has neither a connection nor a root handle, as
-/// `probing::start` does for an endpoint that is out of reach.
-fn start_prober_without_connection(settings: ProberSettings) -> Receiver<Event> {
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || prober::run(settings, None, None, sender));
-    receiver
 }
 
 /// Collects events until `thread_count` threads have reported that they are
@@ -184,31 +168,6 @@ fn is_answered(sample: &Sample) -> bool {
     matches!(sample.outcome, ProbeOutcome::Answered { .. })
 }
 
-/// Runs a prober and the handshake probe side by side, as a real run with
-/// one endpoint does, until both are finished.
-fn run_all_probes(prober_settings: ProberSettings, handshake_count: u64) -> Vec<Event> {
-    let offsets = schedule::stagger(0, 1, prober_settings.interval);
-    let handshake_settings = HandshakeSettings {
-        endpoint: prober_settings.endpoint,
-        address: prober_settings.address,
-        start: prober_settings.start,
-        first_offset: offsets.handshake,
-        timeout: LONG_TIMEOUT,
-        count: Some(handshake_count),
-    };
-    let stream = connect(prober_settings.address);
-    let root_handle = if prober_settings.export.is_some() {
-        Some(root_handle_of_the_export())
-    } else {
-        None
-    };
-    let (sender, receiver) = mpsc::channel();
-    let prober_events = sender.clone();
-    thread::spawn(move || prober::run(prober_settings, Some(stream), root_handle, prober_events));
-    thread::spawn(move || handshake::run(&handshake_settings, &sender));
-    collect_events(&receiver, 2)
-}
-
 /// Returns the calls of one NFS procedure among `calls`, in the order they
 /// arrived.
 fn nfs_calls(calls: &[ReceivedCall], procedure: u32) -> Vec<ReceivedCall> {
@@ -265,6 +224,36 @@ impl ClosedPort {
             .expect("a bound socket can listen");
         FakeNfsServer::start_on(TcpListener::from(self.socket), behavior)
     }
+}
+
+// Section 1: the RPC prober.
+//
+// `prober::run` probes the fake server from a thread of its own. Most of the
+// rules of measurement are checked here.
+
+/// Runs a prober until it is finished and returns everything it reported.
+///
+/// The prober starts on a connection that is already open, as
+/// `probing::start` arranges for an endpoint in reach. If the settings name
+/// an export, it is given the root handle as well.
+fn run_prober(settings: ProberSettings) -> Vec<Event> {
+    let stream = connect(settings.address);
+    let root_handle = if settings.export.is_some() {
+        Some(root_handle_of_the_export())
+    } else {
+        None
+    };
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || prober::run(settings, Some(stream), root_handle, sender));
+    collect_events(&receiver, 1)
+}
+
+/// Starts a prober that has neither a connection nor a root handle, as
+/// `probing::start` does for an endpoint that is out of reach.
+fn start_prober_without_connection(settings: ProberSettings) -> Receiver<Event> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || prober::run(settings, None, None, sender));
+    receiver
 }
 
 #[test]
@@ -328,155 +317,6 @@ fn replies_split_into_fragments_and_across_reads_are_reassembled() {
 }
 
 #[test]
-fn a_reply_slower_than_the_timeout_is_lost_and_stays_lost() {
-    // Every reply arrives 150 ms after its probe's 50 ms timeout, while later
-    // probes are in flight. None of them may turn a loss into an answer, and
-    // none may be taken for the answer to a later probe.
-    let server = FakeNfsServer::start(Behavior {
-        null_delay: Duration::from_millis(200),
-        ..Behavior::default()
-    });
-    let events = run_prober(ProberSettings {
-        timeout: Duration::from_millis(50),
-        count: Some(30),
-        ..settings(server.address())
-    });
-    let samples = samples_of(&events, ProbeKind::Null);
-
-    assert_eq!(
-        samples.len(),
-        30,
-        "every probe must be reported, lost or not"
-    );
-    for sample in &samples {
-        assert_eq!(sample.outcome, ProbeOutcome::Lost);
-    }
-    // Slow replies are not a broken connection, so the link stays up.
-    assert_eq!(link_states_of(&events), [LinkState::Up]);
-}
-
-/// A run of 40 NULL probes, 50 ms apart, and two handshakes against a
-/// server that stops answering for one second in the middle of it.
-struct StalledRun {
-    /// The start of the run.
-    start: Instant,
-    /// The time between two NULL probes.
-    interval: Duration,
-    /// When the server sent nothing.
-    stall: Stall,
-    /// Everything the prober and the handshake probe reported.
-    events: Vec<Event>,
-    /// The calls that reached the server, in the order they arrived.
-    calls: Vec<ReceivedCall>,
-}
-
-fn run_through_a_stall() -> StalledRun {
-    let interval = Duration::from_millis(50);
-    let start = Instant::now() + START_DELAY;
-    let stall = Stall {
-        begins: start + Duration::from_millis(300),
-        ends: start + Duration::from_millis(1300),
-    };
-    let server = FakeNfsServer::start(Behavior {
-        stall: Some(stall),
-        ..Behavior::default()
-    });
-
-    let prober_settings = ProberSettings {
-        start,
-        interval,
-        count: Some(40),
-        ..settings(server.address())
-    };
-    let events = run_all_probes(prober_settings, 2);
-    StalledRun {
-        start,
-        interval,
-        stall,
-        events,
-        calls: server.take_received_calls(),
-    }
-}
-
-#[test]
-fn a_stalled_server_delays_many_probes_and_each_is_sent_on_schedule() {
-    // A prober that waited for each reply would send one probe into the
-    // stall and see one slow sample. This one must keep to its timetable, so
-    // that every probe due during the stall is caught by it.
-    let run = run_through_a_stall();
-    let samples = samples_of(&run.events, ProbeKind::Null);
-    assert_eq!(samples.len(), 40);
-
-    // Every probe was sent on schedule: each call reached the server close to
-    // its scheduled time, including those scheduled during the stall.
-    assert_eq!(run.calls.len(), 40);
-    for (index, call) in run.calls.iter().enumerate() {
-        let due = run.start + run.interval * index as u32;
-        let lateness = call.received_at.saturating_duration_since(due);
-        assert!(
-            lateness < LATENESS_MARGIN,
-            "probe {index} reached the server {lateness:?} late"
-        );
-    }
-
-    // Every probe scheduled during the stall was answered when it ended, so
-    // its latency is the time from its send to the end of the stall.
-    let mut probes_caught_by_the_stall = 0;
-    for sample in &samples {
-        let due = run.start + sample.scheduled_at;
-        let latency = latency_of(sample);
-        if due >= run.stall.begins && due < run.stall.ends {
-            probes_caught_by_the_stall += 1;
-            let expected = run.stall.ends - due;
-            assert!(
-                latency + LATENESS_MARGIN >= expected && latency < expected + LATENCY_MARGIN,
-                "the probe at {:?} took {latency:?}, expected about {expected:?}",
-                sample.scheduled_at
-            );
-        } else {
-            assert!(
-                latency < LATENCY_MARGIN,
-                "the probe at {:?} was slow",
-                sample.scheduled_at
-            );
-        }
-    }
-    // The stall lasts one second, which is 20 probes at 50 ms.
-    assert_eq!(probes_caught_by_the_stall, 20);
-
-    // The stall shows in many samples and not in one. The 20 probes sent
-    // into it wait from 1000 ms down to 50 ms, in steps of 50 ms. A probe
-    // may be sent up to `LATENESS_MARGIN`, 250 ms, behind its time, and then
-    // it waits that much less. So only the 12 probes that are due 450 ms or
-    // more before the stall ends are sure to wait for 200 ms.
-    let clearly_stalled = Duration::from_millis(200);
-    let slow_samples = samples
-        .iter()
-        .filter(|sample| latency_of(sample) >= clearly_stalled)
-        .count();
-    assert!(
-        slow_samples >= 12,
-        "only {slow_samples} samples show the one-second stall"
-    );
-}
-
-#[test]
-fn handshakes_stay_fast_while_the_rpc_layer_is_stalled() {
-    // The stall is in the server's RPC layer. Its kernel still completes
-    // handshakes, so the network probe stays fast right through the stall.
-    let run = run_through_a_stall();
-    let handshakes = samples_of(&run.events, ProbeKind::Handshake);
-    assert_eq!(handshakes.len(), 2);
-
-    // The second handshake is due in the middle of the stall.
-    let second_handshake_due = run.start + handshakes[1].scheduled_at;
-    assert!(second_handshake_due >= run.stall.begins && second_handshake_due < run.stall.ends);
-    for handshake in &handshakes {
-        assert!(latency_of(handshake) < LATENCY_MARGIN);
-    }
-}
-
-#[test]
 fn replies_in_a_different_order_are_matched_by_xid() {
     // Every second call is answered 600 ms late, so its reply arrives after
     // the replies to the many calls sent after it. Matching replies to
@@ -507,6 +347,187 @@ fn replies_in_a_different_order_are_matched_by_xid() {
             assert!(latency < LATENCY_MARGIN, "probe {index} took {latency:?}");
         }
     }
+}
+
+#[test]
+fn a_reply_slower_than_the_timeout_is_lost_and_stays_lost() {
+    // Every reply arrives 150 ms after its probe's 50 ms timeout, while later
+    // probes are in flight. None of them may turn a loss into an answer, and
+    // none may be taken for the answer to a later probe.
+    let server = FakeNfsServer::start(Behavior {
+        null_delay: Duration::from_millis(200),
+        ..Behavior::default()
+    });
+    let events = run_prober(ProberSettings {
+        timeout: Duration::from_millis(50),
+        count: Some(30),
+        ..settings(server.address())
+    });
+    let samples = samples_of(&events, ProbeKind::Null);
+
+    assert_eq!(
+        samples.len(),
+        30,
+        "every probe must be reported, lost or not"
+    );
+    for sample in &samples {
+        assert_eq!(sample.outcome, ProbeOutcome::Lost);
+    }
+    // Slow replies are not a broken connection, so the link stays up.
+    assert_eq!(link_states_of(&events), [LinkState::Up]);
+}
+
+#[test]
+fn an_endpoints_first_offset_delays_every_one_of_its_probes() {
+    let server = FakeNfsServer::start(Behavior::default());
+    let interval = Duration::from_millis(40);
+    let first_offset = Duration::from_millis(30);
+    let start = Instant::now() + START_DELAY;
+    let events = run_prober(ProberSettings {
+        start,
+        first_offset,
+        interval,
+        count: Some(5),
+        ..settings(server.address())
+    });
+
+    let samples = samples_of(&events, ProbeKind::Null);
+    assert_eq!(samples.len(), 5);
+    for (index, sample) in samples.iter().enumerate() {
+        assert_eq!(sample.scheduled_at, first_offset + interval * index as u32);
+    }
+    let calls = nfs_calls(&server.take_received_calls(), NFS_PROCEDURE_NULL);
+    assert_eq!(calls.len(), 5);
+    for (index, call) in calls.iter().enumerate() {
+        // A call cannot arrive before it is sent, so this bound is exact.
+        let due = start + first_offset + interval * index as u32;
+        assert!(
+            call.received_at >= due,
+            "NULL {index} was sent before its time"
+        );
+        let lateness = call.received_at - due;
+        assert!(
+            lateness < LATENESS_MARGIN,
+            "NULL {index} was {lateness:?} late"
+        );
+    }
+}
+
+#[test]
+fn probes_behind_schedule_are_sent_at_once_and_counted_as_late() {
+    // The run "started" 500 ms ago, so the first five probes are overdue by
+    // 500 to 100 ms the moment the prober begins. That is what a client short
+    // of CPU looks like.
+    let interval = Duration::from_millis(100);
+    let overdue_probes = 5;
+    let server = FakeNfsServer::start(Behavior::default());
+    let events = run_prober(ProberSettings {
+        start: Instant::now() - interval * overdue_probes,
+        interval,
+        count: Some(10),
+        ..settings(server.address())
+    });
+    let samples = samples_of(&events, ProbeKind::Null);
+
+    assert_eq!(samples.len(), 10);
+    assert!(samples.iter().all(is_answered));
+    for sample in &samples[..5] {
+        assert!(
+            sample.sent_late,
+            "the probe at {:?} was overdue",
+            sample.scheduled_at
+        );
+    }
+
+    // The overdue probes left together. Had the prober kept them 100 ms
+    // apart, as they were scheduled, the fifth would have reached the server
+    // 400 ms after the first.
+    let calls = server.take_received_calls();
+    assert_eq!(calls.len(), 10);
+    let first_to_fifth = calls[4].received_at - calls[0].received_at;
+    assert!(
+        first_to_fifth < LATENESS_MARGIN,
+        "the overdue probes reached the server over {first_to_fifth:?}"
+    );
+}
+
+#[test]
+fn getattr_shares_the_connection_and_is_sent_half_an_interval_after_null() {
+    let server = FakeNfsServer::start(Behavior::default());
+    let interval = Duration::from_millis(40);
+    let start = Instant::now() + START_DELAY;
+    let mount_port = MountPort::Fixed(server.address().port());
+    let events = run_prober(ProberSettings {
+        start,
+        interval,
+        count: Some(10),
+        export: Some(export_settings(mount_port)),
+        ..settings(server.address())
+    });
+
+    let getattr_samples = samples_of(&events, ProbeKind::Getattr);
+    assert_eq!(getattr_samples.len(), 10);
+    for (index, sample) in getattr_samples.iter().enumerate() {
+        assert_eq!(sample.scheduled_at, interval / 2 + interval * index as u32);
+        assert!(latency_of(sample) < LATENCY_MARGIN);
+    }
+    assert_eq!(samples_of(&events, ProbeKind::Null).len(), 10);
+
+    let calls = server.take_received_calls();
+    let null_calls = nfs_calls(&calls, NFS_PROCEDURE_NULL);
+    let getattr_calls = nfs_calls(&calls, NFS_PROCEDURE_GETATTR);
+    assert_eq!(null_calls.len(), 10);
+    assert_eq!(getattr_calls.len(), 10);
+    for (index, call) in getattr_calls.iter().enumerate() {
+        // A call cannot arrive before it is sent, so this bound is exact: no
+        // GETATTR leaves before the middle of its interval.
+        let due = start + interval / 2 + interval * index as u32;
+        assert!(
+            call.received_at >= due,
+            "GETATTR {index} was sent before its time"
+        );
+        let lateness = call.received_at - due;
+        assert!(
+            lateness < LATENESS_MARGIN,
+            "GETATTR {index} was {lateness:?} late"
+        );
+        // GETATTR states who is asking. NULL does not.
+        assert_eq!(call.credential_flavor, AUTH_FLAVOR_SYS);
+        assert_eq!(call.user_and_group, Some((TEST_UID, TEST_GID)));
+        assert_eq!(call.connection, null_calls[0].connection);
+    }
+    for call in &null_calls {
+        assert_eq!(call.credential_flavor, AUTH_FLAVOR_NONE);
+        assert_eq!(call.connection, null_calls[0].connection);
+    }
+}
+
+#[test]
+fn a_failed_getattr_is_an_error_reply_and_has_no_latency() {
+    const NFS3ERR_STALE: u32 = 70;
+    let server = FakeNfsServer::start(Behavior {
+        getattr_failure: Some(NFS3ERR_STALE),
+        ..Behavior::default()
+    });
+    let mount_port = MountPort::Fixed(server.address().port());
+    let events = run_prober(ProberSettings {
+        export: Some(export_settings(mount_port)),
+        ..settings(server.address())
+    });
+
+    let getattr_samples = samples_of(&events, ProbeKind::Getattr);
+    assert_eq!(getattr_samples.len(), 5);
+    for sample in &getattr_samples {
+        assert_eq!(sample.outcome, ProbeOutcome::ErrorReply);
+    }
+    // The server is up and its RPC layer answers, so NULL is not affected.
+    assert!(samples_of(&events, ProbeKind::Null).iter().all(is_answered));
+    assert_eq!(link_states_of(&events), [LinkState::Up]);
+    let explained = events.iter().any(|event| match event {
+        Event::Note { text, .. } => text.contains("NFS3ERR_STALE"),
+        _ => false,
+    });
+    assert!(explained, "the user is told why GETATTR fails");
 }
 
 #[test]
@@ -589,42 +610,82 @@ fn an_unreachable_endpoint_loses_every_probe_and_still_finishes() {
 }
 
 #[test]
-fn probes_behind_schedule_are_sent_at_once_and_counted_as_late() {
-    // The run "started" 500 ms ago, so the first five probes are overdue by
-    // 500 to 100 ms the moment the prober begins. That is what a client short
-    // of CPU looks like.
-    let interval = Duration::from_millis(100);
-    let overdue_probes = 5;
-    let server = FakeNfsServer::start(Behavior::default());
-    let events = run_prober(ProberSettings {
-        start: Instant::now() - interval * overdue_probes,
-        interval,
-        count: Some(10),
-        ..settings(server.address())
+fn an_endpoint_that_comes_up_later_is_asked_for_its_root_handle_then() {
+    // Nothing listens when the prober starts, so it has neither a connection
+    // nor a file handle. The server appears 400 ms later.
+    let closed_port = ClosedPort::reserve();
+    let address = closed_port.address;
+    let receiver = start_prober_without_connection(ProberSettings {
+        interval: Duration::from_millis(20),
+        count: Some(100),
+        export: Some(export_settings(MountPort::Fixed(address.port()))),
+        ..settings(address)
     });
-    let samples = samples_of(&events, ProbeKind::Null);
+    thread::sleep(Duration::from_millis(400));
+    let server = closed_port.open(Behavior::default());
+    let events = collect_events(&receiver, 1);
 
-    assert_eq!(samples.len(), 10);
-    assert!(samples.iter().all(is_answered));
-    for sample in &samples[..5] {
+    for kind in [ProbeKind::Null, ProbeKind::Getattr] {
+        let samples = samples_of(&events, kind);
+        assert_eq!(samples.len(), 100, "every {kind:?} probe is reported");
+        assert_eq!(samples[0].outcome, ProbeOutcome::Lost);
         assert!(
-            sample.sent_late,
-            "the probe at {:?} was overdue",
-            sample.scheduled_at
+            is_answered(&samples[99]),
+            "{kind:?} probes are answered once the server is up"
         );
     }
-
-    // The overdue probes left together. Had the prober kept them 100 ms
-    // apart, as they were scheduled, the fifth would have reached the server
-    // 400 ms after the first.
+    assert_eq!(link_states_of(&events), [LinkState::Down, LinkState::Up]);
+    // The prober mounted the export once, and cleaned up after itself.
     let calls = server.take_received_calls();
-    assert_eq!(calls.len(), 10);
-    let first_to_fifth = calls[4].received_at - calls[0].received_at;
-    assert!(
-        first_to_fifth < LATENESS_MARGIN,
-        "the overdue probes reached the server over {first_to_fifth:?}"
+    let mount_calls: Vec<ReceivedCall> = calls
+        .iter()
+        .copied()
+        .filter(|call| call.program == MOUNT_PROGRAM)
+        .collect();
+    assert_eq!(
+        procedures_of(&mount_calls),
+        [
+            (MOUNT_PROGRAM, MOUNT_PROCEDURE_MNT),
+            (MOUNT_PROGRAM, MOUNT_PROCEDURE_UMNT),
+        ]
     );
 }
+
+#[test]
+fn a_run_ends_when_the_connection_comes_up_after_its_last_probe_was_due() {
+    // The prober starts without a connection. Connecting includes fetching
+    // the root handle, and the server holds every reply back until all four
+    // probes of the run have come due. The probes are lost, the connection
+    // then comes up with nothing left to send, and the run must still end.
+    let last_probe_due = START_DELAY + Duration::from_millis(15);
+    let server = FakeNfsServer::start(Behavior {
+        stall: Some(Stall {
+            begins: Instant::now(),
+            ends: Instant::now() + last_probe_due + Duration::from_millis(200),
+        }),
+        ..Behavior::default()
+    });
+    let receiver = start_prober_without_connection(ProberSettings {
+        count: Some(2),
+        export: Some(export_settings(MountPort::Fixed(server.address().port()))),
+        ..settings(server.address())
+    });
+    let events = collect_events(&receiver, 1);
+
+    for kind in [ProbeKind::Null, ProbeKind::Getattr] {
+        let samples = samples_of(&events, kind);
+        assert_eq!(samples.len(), 2, "every {kind:?} probe is reported");
+        for sample in &samples {
+            assert_eq!(sample.outcome, ProbeOutcome::Lost);
+        }
+    }
+    assert_eq!(link_states_of(&events), [LinkState::Down, LinkState::Up]);
+    assert!(matches!(events.last(), Some(Event::Finished { .. })));
+}
+
+// Section 2: the handshake probe.
+//
+// `handshake::run` probes the fake server from a thread of its own.
 
 #[test]
 fn the_handshake_probe_connects_once_a_second() {
@@ -659,108 +720,83 @@ fn the_handshake_probe_connects_once_a_second() {
     assert!(server.take_received_calls().is_empty());
 }
 
-#[test]
-fn an_endpoints_first_offset_delays_every_one_of_its_probes() {
-    let server = FakeNfsServer::start(Behavior::default());
-    let interval = Duration::from_millis(40);
-    let first_offset = Duration::from_millis(30);
-    let start = Instant::now() + START_DELAY;
-    let events = run_prober(ProberSettings {
-        start,
-        first_offset,
-        interval,
-        count: Some(5),
-        ..settings(server.address())
-    });
+// Section 3: a prober and a handshake probe side by side.
+//
+// Every endpoint of a real run has both. Only together do they show in which
+// layer a delay lies.
 
-    let samples = samples_of(&events, ProbeKind::Null);
-    assert_eq!(samples.len(), 5);
-    for (index, sample) in samples.iter().enumerate() {
-        assert_eq!(sample.scheduled_at, first_offset + interval * index as u32);
-    }
-    let calls = nfs_calls(&server.take_received_calls(), NFS_PROCEDURE_NULL);
-    assert_eq!(calls.len(), 5);
-    for (index, call) in calls.iter().enumerate() {
-        // A call cannot arrive before it is sent, so this bound is exact.
-        let due = start + first_offset + interval * index as u32;
-        assert!(
-            call.received_at >= due,
-            "NULL {index} was sent before its time"
-        );
-        let lateness = call.received_at - due;
-        assert!(
-            lateness < LATENESS_MARGIN,
-            "NULL {index} was {lateness:?} late"
-        );
-    }
-}
-
-#[test]
-fn the_endpoints_of_a_run_are_probed_at_staggered_times() {
-    let first_server = FakeNfsServer::start(Behavior::default());
-    let port = first_server.address().port();
-    // The run uses one port for every endpoint, so the other two servers
-    // listen on the same port at other loopback addresses.
-    let _second_server = FakeNfsServer::start_at(
-        SocketAddr::from(([127, 0, 0, 2], port)),
-        Behavior::default(),
-    );
-    let _third_server = FakeNfsServer::start_at(
-        SocketAddr::from(([127, 0, 0, 3], port)),
-        Behavior::default(),
-    );
-    let targets = ["127.0.0.1", "127.0.0.2", "127.0.0.3"].map(str::to_string);
-    let endpoints =
-        endpoint::resolve_targets(&targets).expect("address literals need no name server");
-
-    let interval = Duration::from_millis(60);
-    let plan = ProbePlan {
-        port,
-        interval,
+/// Runs a prober and the handshake probe side by side, as a real run with
+/// one endpoint does, until both are finished.
+fn run_all_probes(prober_settings: ProberSettings, handshake_count: u64) -> Vec<Event> {
+    let offsets = schedule::stagger(0, 1, prober_settings.interval);
+    let handshake_settings = HandshakeSettings {
+        endpoint: prober_settings.endpoint,
+        address: prober_settings.address,
+        start: prober_settings.start,
+        first_offset: offsets.handshake,
         timeout: LONG_TIMEOUT,
-        count: Some(3),
-        source_port: SourcePort::Ephemeral,
-        export: Some(export_settings(MountPort::Fixed(port))),
+        count: Some(handshake_count),
+    };
+    let stream = connect(prober_settings.address);
+    let root_handle = if prober_settings.export.is_some() {
+        Some(root_handle_of_the_export())
+    } else {
+        None
     };
     let (sender, receiver) = mpsc::channel();
-    let started =
-        probing::start(&endpoints, &plan, &sender).expect("every fake server is in reach");
-    let events = collect_events(&receiver, started.thread_count);
+    let prober_events = sender.clone();
+    thread::spawn(move || prober::run(prober_settings, Some(stream), root_handle, prober_events));
+    thread::spawn(move || handshake::run(&handshake_settings, &sender));
+    collect_events(&receiver, 2)
+}
 
-    // Half the interval, 30 ms, is shared by three endpoints, so each has a
-    // part of 10 ms: it sends NULL at the start of its part, GETATTR half an
-    // interval later, and its handshake in the middle of the part.
-    let part = Duration::from_millis(10);
-    for (position, endpoint) in endpoints.iter().enumerate() {
-        let scheduled_times = |kind: ProbeKind| -> Vec<Duration> {
-            samples_of(&events, kind)
-                .iter()
-                .filter(|sample| sample.endpoint == endpoint.id)
-                .map(|sample| sample.scheduled_at)
-                .collect()
-        };
-        let first_null = part * position as u32;
-        assert_eq!(
-            scheduled_times(ProbeKind::Null),
-            [first_null, first_null + interval, first_null + interval * 2]
-        );
-        let first_getattr = first_null + interval / 2;
-        assert_eq!(
-            scheduled_times(ProbeKind::Getattr),
-            [
-                first_getattr,
-                first_getattr + interval,
-                first_getattr + interval * 2
-            ]
-        );
-        // Three probes at 60 ms are over long before a second handshake
-        // would be due.
-        assert_eq!(
-            scheduled_times(ProbeKind::Handshake),
-            [first_null + part / 2]
-        );
+/// A run of 40 NULL probes, 50 ms apart, and two handshakes against a
+/// server that stops answering for one second in the middle of it.
+struct StalledRun {
+    /// The start of the run.
+    start: Instant,
+    /// The time between two NULL probes.
+    interval: Duration,
+    /// When the server sent nothing.
+    stall: Stall,
+    /// Everything the prober and the handshake probe reported.
+    events: Vec<Event>,
+    /// The calls that reached the server, in the order they arrived.
+    calls: Vec<ReceivedCall>,
+}
+
+fn run_through_a_stall() -> StalledRun {
+    let interval = Duration::from_millis(50);
+    let start = Instant::now() + START_DELAY;
+    let stall = Stall {
+        begins: start + Duration::from_millis(300),
+        ends: start + Duration::from_millis(1300),
+    };
+    let server = FakeNfsServer::start(Behavior {
+        stall: Some(stall),
+        ..Behavior::default()
+    });
+
+    let prober_settings = ProberSettings {
+        start,
+        interval,
+        count: Some(40),
+        ..settings(server.address())
+    };
+    let events = run_all_probes(prober_settings, 2);
+    StalledRun {
+        start,
+        interval,
+        stall,
+        events,
+        calls: server.take_received_calls(),
     }
 }
+
+/// How far a layer may lie from the delay that the server was told to add,
+/// and how thick a layer without any added delay may be. On an idle machine
+/// such a layer is a fraction of a millisecond.
+const LAYER_MARGIN: Duration = Duration::from_millis(50);
 
 /// Probes the fake server with all three kinds of probe for a little over
 /// two seconds, and returns the layers that the summary would print.
@@ -796,6 +832,84 @@ fn sizes_of(layers: Layers) -> (Duration, Duration, Duration) {
     let rpc = layers.rpc.expect("NULL probes were answered");
     let metadata = layers.metadata.expect("GETATTR probes were answered");
     (network, rpc, metadata)
+}
+
+#[test]
+fn a_stalled_server_delays_many_probes_and_each_is_sent_on_schedule() {
+    // A prober that waited for each reply would send one probe into the
+    // stall and see one slow sample. This one must keep to its timetable, so
+    // that every probe due during the stall is caught by it.
+    let run = run_through_a_stall();
+    let samples = samples_of(&run.events, ProbeKind::Null);
+    assert_eq!(samples.len(), 40);
+
+    // Every probe was sent on schedule: each call reached the server close to
+    // its scheduled time, including those scheduled during the stall.
+    assert_eq!(run.calls.len(), 40);
+    for (index, call) in run.calls.iter().enumerate() {
+        let due = run.start + run.interval * index as u32;
+        let lateness = call.received_at.saturating_duration_since(due);
+        assert!(
+            lateness < LATENESS_MARGIN,
+            "probe {index} reached the server {lateness:?} late"
+        );
+    }
+
+    // Every probe scheduled during the stall was answered when it ended, so
+    // its latency is the time from its send to the end of the stall.
+    let mut probes_caught_by_the_stall = 0;
+    for sample in &samples {
+        let due = run.start + sample.scheduled_at;
+        let latency = latency_of(sample);
+        if due >= run.stall.begins && due < run.stall.ends {
+            probes_caught_by_the_stall += 1;
+            let expected = run.stall.ends - due;
+            assert!(
+                latency + LATENESS_MARGIN >= expected && latency < expected + LATENCY_MARGIN,
+                "the probe at {:?} took {latency:?}, expected about {expected:?}",
+                sample.scheduled_at
+            );
+        } else {
+            assert!(
+                latency < LATENCY_MARGIN,
+                "the probe at {:?} was slow",
+                sample.scheduled_at
+            );
+        }
+    }
+    // The stall lasts one second, which is 20 probes at 50 ms.
+    assert_eq!(probes_caught_by_the_stall, 20);
+
+    // The stall shows in many samples and not in one. The 20 probes sent
+    // into it wait from 1000 ms down to 50 ms, in steps of 50 ms. A probe
+    // may be sent up to `LATENESS_MARGIN`, 250 ms, behind its time, and then
+    // it waits that much less. So only the 12 probes that are due 450 ms or
+    // more before the stall ends are sure to wait for 200 ms.
+    let clearly_stalled = Duration::from_millis(200);
+    let slow_samples = samples
+        .iter()
+        .filter(|sample| latency_of(sample) >= clearly_stalled)
+        .count();
+    assert!(
+        slow_samples >= 12,
+        "only {slow_samples} samples show the one-second stall"
+    );
+}
+
+#[test]
+fn handshakes_stay_fast_while_the_rpc_layer_is_stalled() {
+    // The stall is in the server's RPC layer. Its kernel still completes
+    // handshakes, so the network probe stays fast right through the stall.
+    let run = run_through_a_stall();
+    let handshakes = samples_of(&run.events, ProbeKind::Handshake);
+    assert_eq!(handshakes.len(), 2);
+
+    // The second handshake is due in the middle of the stall.
+    let second_handshake_due = run.start + handshakes[1].scheduled_at;
+    assert!(second_handshake_due >= run.stall.begins && second_handshake_due < run.stall.ends);
+    for handshake in &handshakes {
+        assert!(latency_of(handshake) < LATENCY_MARGIN);
+    }
 }
 
 #[test]
@@ -847,84 +961,10 @@ fn a_delay_only_in_getattr_appears_in_the_metadata_layer() {
     );
 }
 
-#[test]
-fn getattr_shares_the_connection_and_is_sent_half_an_interval_after_null() {
-    let server = FakeNfsServer::start(Behavior::default());
-    let interval = Duration::from_millis(40);
-    let start = Instant::now() + START_DELAY;
-    let mount_port = MountPort::Fixed(server.address().port());
-    let events = run_prober(ProberSettings {
-        start,
-        interval,
-        count: Some(10),
-        export: Some(export_settings(mount_port)),
-        ..settings(server.address())
-    });
-
-    let getattr_samples = samples_of(&events, ProbeKind::Getattr);
-    assert_eq!(getattr_samples.len(), 10);
-    for (index, sample) in getattr_samples.iter().enumerate() {
-        assert_eq!(sample.scheduled_at, interval / 2 + interval * index as u32);
-        assert!(latency_of(sample) < LATENCY_MARGIN);
-    }
-    assert_eq!(samples_of(&events, ProbeKind::Null).len(), 10);
-
-    let calls = server.take_received_calls();
-    let null_calls = nfs_calls(&calls, NFS_PROCEDURE_NULL);
-    let getattr_calls = nfs_calls(&calls, NFS_PROCEDURE_GETATTR);
-    assert_eq!(null_calls.len(), 10);
-    assert_eq!(getattr_calls.len(), 10);
-    for (index, call) in getattr_calls.iter().enumerate() {
-        // A call cannot arrive before it is sent, so this bound is exact: no
-        // GETATTR leaves before the middle of its interval.
-        let due = start + interval / 2 + interval * index as u32;
-        assert!(
-            call.received_at >= due,
-            "GETATTR {index} was sent before its time"
-        );
-        let lateness = call.received_at - due;
-        assert!(
-            lateness < LATENESS_MARGIN,
-            "GETATTR {index} was {lateness:?} late"
-        );
-        // GETATTR states who is asking. NULL does not.
-        assert_eq!(call.credential_flavor, AUTH_FLAVOR_SYS);
-        assert_eq!(call.user_and_group, Some((TEST_UID, TEST_GID)));
-        assert_eq!(call.connection, null_calls[0].connection);
-    }
-    for call in &null_calls {
-        assert_eq!(call.credential_flavor, AUTH_FLAVOR_NONE);
-        assert_eq!(call.connection, null_calls[0].connection);
-    }
-}
-
-#[test]
-fn a_failed_getattr_is_an_error_reply_and_has_no_latency() {
-    const NFS3ERR_STALE: u32 = 70;
-    let server = FakeNfsServer::start(Behavior {
-        getattr_failure: Some(NFS3ERR_STALE),
-        ..Behavior::default()
-    });
-    let mount_port = MountPort::Fixed(server.address().port());
-    let events = run_prober(ProberSettings {
-        export: Some(export_settings(mount_port)),
-        ..settings(server.address())
-    });
-
-    let getattr_samples = samples_of(&events, ProbeKind::Getattr);
-    assert_eq!(getattr_samples.len(), 5);
-    for sample in &getattr_samples {
-        assert_eq!(sample.outcome, ProbeOutcome::ErrorReply);
-    }
-    // The server is up and its RPC layer answers, so NULL is not affected.
-    assert!(samples_of(&events, ProbeKind::Null).iter().all(is_answered));
-    assert_eq!(link_states_of(&events), [LinkState::Up]);
-    let explained = events.iter().any(|event| match event {
-        Event::Note { text, .. } => text.contains("NFS3ERR_STALE"),
-        _ => false,
-    });
-    assert!(explained, "the user is told why GETATTR fails");
-}
+// Section 4: fetching the root handle.
+//
+// `root_handle::fetch` asks the fake server for the file handle that the
+// GETATTR probes need.
 
 #[test]
 fn the_root_handle_is_fetched_through_the_port_mapper_and_the_mount_is_undone() {
@@ -1010,79 +1050,81 @@ fn a_port_mapper_without_a_mount_service_is_reported() {
     assert!(error.to_string().contains("--mount-port"));
 }
 
-#[test]
-fn an_endpoint_that_comes_up_later_is_asked_for_its_root_handle_then() {
-    // Nothing listens when the prober starts, so it has neither a connection
-    // nor a file handle. The server appears 400 ms later.
-    let closed_port = ClosedPort::reserve();
-    let address = closed_port.address;
-    let receiver = start_prober_without_connection(ProberSettings {
-        interval: Duration::from_millis(20),
-        count: Some(100),
-        export: Some(export_settings(MountPort::Fixed(address.port()))),
-        ..settings(address)
-    });
-    thread::sleep(Duration::from_millis(400));
-    let server = closed_port.open(Behavior::default());
-    let events = collect_events(&receiver, 1);
+// Section 5: starting a run.
+//
+// `probing::start` prepares several endpoints and starts both probes of each.
 
-    for kind in [ProbeKind::Null, ProbeKind::Getattr] {
-        let samples = samples_of(&events, kind);
-        assert_eq!(samples.len(), 100, "every {kind:?} probe is reported");
-        assert_eq!(samples[0].outcome, ProbeOutcome::Lost);
-        assert!(
-            is_answered(&samples[99]),
-            "{kind:?} probes are answered once the server is up"
+#[test]
+fn the_endpoints_of_a_run_are_probed_at_staggered_times() {
+    let first_server = FakeNfsServer::start(Behavior::default());
+    let port = first_server.address().port();
+    // The run uses one port for every endpoint, so the other two servers
+    // listen on the same port at other loopback addresses.
+    let _second_server = FakeNfsServer::start_at(
+        SocketAddr::from(([127, 0, 0, 2], port)),
+        Behavior::default(),
+    );
+    let _third_server = FakeNfsServer::start_at(
+        SocketAddr::from(([127, 0, 0, 3], port)),
+        Behavior::default(),
+    );
+    let targets = ["127.0.0.1", "127.0.0.2", "127.0.0.3"].map(str::to_string);
+    let endpoints =
+        endpoint::resolve_targets(&targets).expect("address literals need no name server");
+
+    let interval = Duration::from_millis(60);
+    let plan = ProbePlan {
+        port,
+        interval,
+        timeout: LONG_TIMEOUT,
+        count: Some(3),
+        source_port: SourcePort::Ephemeral,
+        export: Some(export_settings(MountPort::Fixed(port))),
+    };
+    let (sender, receiver) = mpsc::channel();
+    let started =
+        probing::start(&endpoints, &plan, &sender).expect("every fake server is in reach");
+    let events = collect_events(&receiver, started.thread_count);
+
+    // Half the interval, 30 ms, is shared by three endpoints, so each has a
+    // part of 10 ms: it sends NULL at the start of its part, GETATTR half an
+    // interval later, and its handshake in the middle of the part.
+    let part = Duration::from_millis(10);
+    for (position, endpoint) in endpoints.iter().enumerate() {
+        let scheduled_times = |kind: ProbeKind| -> Vec<Duration> {
+            samples_of(&events, kind)
+                .iter()
+                .filter(|sample| sample.endpoint == endpoint.id)
+                .map(|sample| sample.scheduled_at)
+                .collect()
+        };
+        let first_null = part * position as u32;
+        assert_eq!(
+            scheduled_times(ProbeKind::Null),
+            [first_null, first_null + interval, first_null + interval * 2]
+        );
+        let first_getattr = first_null + interval / 2;
+        assert_eq!(
+            scheduled_times(ProbeKind::Getattr),
+            [
+                first_getattr,
+                first_getattr + interval,
+                first_getattr + interval * 2
+            ]
+        );
+        // Three probes at 60 ms are over long before a second handshake
+        // would be due.
+        assert_eq!(
+            scheduled_times(ProbeKind::Handshake),
+            [first_null + part / 2]
         );
     }
-    assert_eq!(link_states_of(&events), [LinkState::Down, LinkState::Up]);
-    // The prober mounted the export once, and cleaned up after itself.
-    let calls = server.take_received_calls();
-    let mount_calls: Vec<ReceivedCall> = calls
-        .iter()
-        .copied()
-        .filter(|call| call.program == MOUNT_PROGRAM)
-        .collect();
-    assert_eq!(
-        procedures_of(&mount_calls),
-        [
-            (MOUNT_PROGRAM, MOUNT_PROCEDURE_MNT),
-            (MOUNT_PROGRAM, MOUNT_PROCEDURE_UMNT),
-        ]
-    );
 }
 
-#[test]
-fn a_run_ends_when_the_connection_comes_up_after_its_last_probe_was_due() {
-    // The prober starts without a connection. Connecting includes fetching
-    // the root handle, and the server holds every reply back until all four
-    // probes of the run have come due. The probes are lost, the connection
-    // then comes up with nothing left to send, and the run must still end.
-    let last_probe_due = START_DELAY + Duration::from_millis(15);
-    let server = FakeNfsServer::start(Behavior {
-        stall: Some(Stall {
-            begins: Instant::now(),
-            ends: Instant::now() + last_probe_due + Duration::from_millis(200),
-        }),
-        ..Behavior::default()
-    });
-    let receiver = start_prober_without_connection(ProberSettings {
-        count: Some(2),
-        export: Some(export_settings(MountPort::Fixed(server.address().port()))),
-        ..settings(server.address())
-    });
-    let events = collect_events(&receiver, 1);
-
-    for kind in [ProbeKind::Null, ProbeKind::Getattr] {
-        let samples = samples_of(&events, kind);
-        assert_eq!(samples.len(), 2, "every {kind:?} probe is reported");
-        for sample in &samples {
-            assert_eq!(sample.outcome, ProbeOutcome::Lost);
-        }
-    }
-    assert_eq!(link_states_of(&events), [LinkState::Down, LinkState::Up]);
-    assert!(matches!(events.last(), Some(Event::Finished { .. })));
-}
+// Section 6: the command.
+//
+// The `nfspulse` binary runs against the fake server, and the tests read what
+// it prints.
 
 /// Runs the nfspulse binary with `arguments` and waits for it to end.
 fn nfspulse(arguments: &[&str]) -> Output {
@@ -1090,6 +1132,36 @@ fn nfspulse(arguments: &[&str]) -> Output {
         .args(arguments)
         .output()
         .expect("the nfspulse binary runs")
+}
+
+/// Runs nfspulse against the fake server's export with 20 probes of each
+/// type, 10 ms apart.
+fn run_command_with_export(server: &FakeNfsServer) -> Output {
+    let port = server.address().port().to_string();
+    nfspulse(&[
+        "--export",
+        EXPORT_PATH,
+        "--mount-port",
+        &port,
+        "--port",
+        &port,
+        "--count",
+        "20",
+        "--interval",
+        "10",
+        "127.0.0.1",
+    ])
+}
+
+/// Returns the effective user or group of this process, as `id -u` or
+/// `id -g` prints it.
+fn current_id(flag: &str) -> u32 {
+    let output = Command::new("id")
+        .arg(flag)
+        .output()
+        .expect("the id command runs");
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.trim().parse().expect("id prints a number")
 }
 
 /// Where the median stands in a probe's row of the summary. The columns are
@@ -1137,6 +1209,29 @@ fn layer_names_of<'text>(layers_row: &[&'text str]) -> Vec<&'text str> {
         names.push(name_and_figure[0]);
     }
     names
+}
+
+/// Parses the lines that `--json` wrote, one JSON object each.
+fn json_lines(output: &Output) -> Vec<serde_json::Value> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut objects = Vec::new();
+    for line in stdout.lines() {
+        objects.push(serde_json::from_str(line).expect("every line is one JSON object"));
+    }
+    objects
+}
+
+/// Reads a whole number from a JSON value that must hold one.
+fn number(value: &serde_json::Value) -> u64 {
+    value
+        .as_u64()
+        .unwrap_or_else(|| panic!("expected a whole number, found {value}"))
+}
+
+/// Reads a latency from a JSON value that must hold a whole number of
+/// nanoseconds.
+fn nanoseconds(value: &serde_json::Value) -> Duration {
+    Duration::from_nanos(number(value))
 }
 
 #[test]
@@ -1188,36 +1283,6 @@ fn the_command_prints_a_summary_of_both_probes() {
         "in: {layers_row:?}"
     );
     assert!(!layers_row.contains(&"n/a"), "in: {layers_row:?}");
-}
-
-/// Returns the effective user or group of this process, as `id -u` or
-/// `id -g` prints it.
-fn current_id(flag: &str) -> u32 {
-    let output = Command::new("id")
-        .arg(flag)
-        .output()
-        .expect("the id command runs");
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.trim().parse().expect("id prints a number")
-}
-
-/// Runs nfspulse against the fake server's export with 20 probes of each
-/// type, 10 ms apart.
-fn run_command_with_export(server: &FakeNfsServer) -> Output {
-    let port = server.address().port().to_string();
-    nfspulse(&[
-        "--export",
-        EXPORT_PATH,
-        "--mount-port",
-        &port,
-        "--port",
-        &port,
-        "--count",
-        "20",
-        "--interval",
-        "10",
-        "127.0.0.1",
-    ])
 }
 
 #[test]
@@ -1370,29 +1435,6 @@ fn the_command_reports_a_dead_endpoint_as_lost_probes() {
         ["1", "0", "1"],
         "probes, lost, errors in: {handshake_row:?}"
     );
-}
-
-/// Parses the lines that `--json` wrote, one JSON object each.
-fn json_lines(output: &Output) -> Vec<serde_json::Value> {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut objects = Vec::new();
-    for line in stdout.lines() {
-        objects.push(serde_json::from_str(line).expect("every line is one JSON object"));
-    }
-    objects
-}
-
-/// Reads a whole number from a JSON value that must hold one.
-fn number(value: &serde_json::Value) -> u64 {
-    value
-        .as_u64()
-        .unwrap_or_else(|| panic!("expected a whole number, found {value}"))
-}
-
-/// Reads a latency from a JSON value that must hold a whole number of
-/// nanoseconds.
-fn nanoseconds(value: &serde_json::Value) -> Duration {
-    Duration::from_nanos(number(value))
 }
 
 #[test]

@@ -17,9 +17,8 @@ use std::time::{Duration, Instant};
 
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm;
 use ratatui::crossterm::cursor::{Hide, Show};
-use ratatui::crossterm::event;
-use ratatui::crossterm::terminal;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 
 use crate::event::Event;
@@ -52,6 +51,7 @@ pub fn run(options: &Options) -> Result<(), RunError> {
     );
     let theme = Theme::new(ColorMode::from_environment());
 
+    restore_terminal_on_panic();
     let mut session = TerminalSession::try_new().map_err(RunError::Terminal)?;
     let outcome = show_until_quit(&mut session, &mut app, &started.events, &theme);
     // The terminal must be back to normal before anything else is printed.
@@ -69,6 +69,25 @@ pub fn run(options: &Options) -> Result<(), RunError> {
     Ok(())
 }
 
+/// Makes a panic in any thread restore the terminal before anything else
+/// happens.
+///
+/// A panic ends the process, as [`run::start`] has arranged, and prints its
+/// message first. Without this, the message would be written onto the
+/// alternate screen and vanish with it, and the shell would be left in raw
+/// mode.
+///
+/// This wraps the hook that is installed when it is called, so it must be
+/// called after [`run::start`]. It is not undone when the display ends:
+/// all the process does after that is print the summary.
+fn restore_terminal_on_panic() {
+    let print_message_and_end_the_process = panic::take_hook();
+    panic::set_hook(Box::new(move |panic_info| {
+        restore_terminal();
+        print_message_and_end_the_process(panic_info);
+    }));
+}
+
 /// The terminal while the display is on it: in raw mode, on the alternate
 /// screen, with the cursor hidden. Dropping the session undoes all three.
 struct TerminalSession {
@@ -76,18 +95,17 @@ struct TerminalSession {
 }
 
 impl TerminalSession {
+    /// Puts the terminal into the state the display needs.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the step that failed. The terminal is then back
+    /// as it was.
     fn try_new() -> io::Result<Self> {
-        use ratatui::crossterm::ExecutableCommand;
-
-        restore_terminal_on_panic();
-        terminal::enable_raw_mode()?;
+        crossterm::terminal::enable_raw_mode()?;
         // From here on the terminal is changed. If a later step fails, the
         // caller gets the error, and the terminal must be put back first.
-        let prepared = io::stdout()
-            .execute(EnterAlternateScreen)
-            .and_then(|stdout| stdout.execute(Hide))
-            .and_then(|_| Terminal::new(CrosstermBackend::new(io::stdout())));
-        match prepared {
+        match enter_alternate_screen() {
             Ok(terminal) => Ok(Self { terminal }),
             Err(error) => {
                 restore_terminal();
@@ -103,6 +121,16 @@ impl Drop for TerminalSession {
     }
 }
 
+/// Switches to the alternate screen, hides the cursor, and returns the
+/// terminal to draw on.
+fn enter_alternate_screen() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
+    use ratatui::crossterm::ExecutableCommand;
+
+    io::stdout().execute(EnterAlternateScreen)?;
+    io::stdout().execute(Hide)?;
+    Terminal::new(CrosstermBackend::new(io::stdout()))
+}
+
 /// Puts the terminal back as it was before the display: the normal screen,
 /// a visible cursor, and no raw mode.
 ///
@@ -114,22 +142,7 @@ fn restore_terminal() {
 
     let _ = io::stdout().execute(LeaveAlternateScreen);
     let _ = io::stdout().execute(Show);
-    let _ = terminal::disable_raw_mode();
-}
-
-/// Makes a panic in any thread restore the terminal before anything else
-/// happens.
-///
-/// A panic ends the process, as [`run::start`] has arranged, and prints its
-/// message first. Without this, the message would be written onto the
-/// alternate screen and vanish with it, and the shell would be left in raw
-/// mode.
-fn restore_terminal_on_panic() {
-    let print_message_and_end_the_process = panic::take_hook();
-    panic::set_hook(Box::new(move |panic_info| {
-        restore_terminal();
-        print_message_and_end_the_process(panic_info);
-    }));
+    let _ = crossterm::terminal::disable_raw_mode();
 }
 
 /// Runs the display until the user quits.
@@ -167,10 +180,10 @@ fn receive_events(app: &mut App, events: &Receiver<Event>, now: Instant) {
 fn handle_keys_until(deadline: Instant, app: &mut App) -> io::Result<()> {
     while !app.should_quit() {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if !event::poll(remaining)? {
+        if !crossterm::event::poll(remaining)? {
             return Ok(());
         }
-        if let event::Event::Key(key) = event::read()? {
+        if let crossterm::event::Event::Key(key) = crossterm::event::read()? {
             app.handle_key(key);
         }
     }

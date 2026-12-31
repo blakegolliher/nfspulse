@@ -19,10 +19,15 @@
 //! legend and the endpoints, and it has key hints of its own. A terminal
 //! that is too small for any of this gets a message that says so.
 //!
+//! This module draws the title row itself. Every other part is drawn by a
+//! module of its own, into the area it is given here: the [`legend`], the
+//! [`panel`]s, the [`compact_list`], the [`help`] and the [`hints`].
+//!
 //! Everything here is computed from the size of the area and plain data, so
 //! the same code draws on the terminal and in the tests.
 
 use std::ops::RangeInclusive;
+use std::slice;
 use std::time::Duration;
 
 use ratatui::buffer::Buffer;
@@ -250,39 +255,6 @@ pub fn render(area: Rect, buffer: &mut Buffer, screen: &Screen<'_>, theme: &Them
     }
 }
 
-/// Draws the endpoints into `area`, the room between the legend and the
-/// key hints, in the given layout.
-///
-/// Only the layout of a single endpoint has to ask which graph is wanted.
-/// The heatmap is always of the selected endpoint alone, so
-/// [`Screen::shown_focus`] has seen to it that the layout is that one
-/// whenever the heatmap is wanted.
-fn render_body(
-    area: Rect,
-    buffer: &mut Buffer,
-    screen: &Screen<'_>,
-    layout: Layout,
-    theme: &Theme,
-) {
-    let seconds = visible_seconds(screen.newest_second, area.width);
-    match layout {
-        Layout::Panels { panel_height } => {
-            render_panels(area, buffer, screen, panel_height, &seconds, theme);
-        }
-        Layout::Compact { list_height } => {
-            let (list_area, panel_area) = split_rows(area, list_height);
-            render_list(list_area, buffer, screen, &seconds, theme);
-            render_selected_panel(panel_area, buffer, screen, &seconds, theme);
-        }
-        Layout::Single => match screen.graph_kind {
-            GraphKind::Layers => render_selected_panel(area, buffer, screen, &seconds, theme),
-            GraphKind::Heatmap => {
-                render_selected_heatmap(area, buffer, screen, &seconds, theme);
-            }
-        },
-    }
-}
-
 /// Says that the terminal is too small, in as much room as there is.
 fn render_too_small(area: Rect, buffer: &mut Buffer) {
     if area.is_empty() {
@@ -406,73 +378,37 @@ fn render_title_row(area: Rect, buffer: &mut Buffer, status: &str, theme: &Theme
     }
 }
 
-/// Returns the hints for the keys that do something in the present state
-/// of the display, in the order they are shown.
-fn hints_for(screen: &Screen<'_>, layout: Layout) -> Vec<Hint> {
-    let has_several_endpoints = screen.endpoints.len() > 1;
-    let mut hints = Vec::new();
-    if has_several_endpoints {
-        hints.push(Hint::Select);
-    }
-    match screen.graph_kind {
-        GraphKind::Layers => {
-            if has_several_endpoints {
-                // Where the terminal shows one endpoint for lack of room,
-                // the key changes nothing that can be seen.
-                if layout != Layout::Single || screen.focus == Focus::SelectedEndpoint {
-                    hints.push(match screen.focus {
-                        Focus::AllEndpoints => Hint::Zoom,
-                        Focus::SelectedEndpoint => Hint::ZoomBack,
-                    });
-                }
-                hints.push(Hint::Sort);
-            }
-            hints.push(Hint::Heatmap);
-            hints.push(Hint::Scale);
+/// Draws the endpoints into `area`, the room between the legend and the
+/// key hints, in the given layout.
+///
+/// Only the layout of a single endpoint has to ask which graph is wanted.
+/// The heatmap is always of the selected endpoint alone, so
+/// [`Screen::shown_focus`] has seen to it that the layout is that one
+/// whenever the heatmap is wanted.
+fn render_body(
+    area: Rect,
+    buffer: &mut Buffer,
+    screen: &Screen<'_>,
+    layout: Layout,
+    theme: &Theme,
+) {
+    let seconds = visible_seconds(screen.newest_second, area.width);
+    match layout {
+        Layout::Panels { panel_height } => {
+            render_panels(area, buffer, screen, panel_height, &seconds, theme);
         }
-        GraphKind::Heatmap => {
-            // The heatmap has a scale of its own, so the key for the scale
-            // of the layer graphs is not offered here.
-            hints.push(Hint::HeatmapBack);
-            if has_several_endpoints {
-                hints.push(Hint::Sort);
-            }
+        Layout::Compact { list_height } => {
+            let (list_area, panel_area) = split_rows(area, list_height);
+            render_list(list_area, buffer, screen, &seconds, theme);
+            render_selected_panel(panel_area, buffer, screen, &seconds, theme);
         }
+        Layout::Single => match screen.graph_kind {
+            GraphKind::Layers => render_selected_panel(area, buffer, screen, &seconds, theme),
+            GraphKind::Heatmap => {
+                render_selected_heatmap(area, buffer, screen, &seconds, theme);
+            }
+        },
     }
-    hints.push(Hint::Help);
-    hints.push(Hint::Quit);
-    hints
-}
-
-/// Returns the title of an endpoint. `position` is its place in the
-/// screen's list, which decides whether it carries the mark of the
-/// selection.
-fn title_of<'run>(
-    screen: &Screen<'run>,
-    position: usize,
-    selection_marks: SelectionMarks,
-) -> EndpointTitle<'run> {
-    let endpoint = &screen.endpoints[position];
-    let is_selected = position == screen.selected;
-    let selection = match (selection_marks, is_selected) {
-        (SelectionMarks::Shown, true) => Selection::Selected,
-        _ => Selection::NotSelected,
-    };
-    EndpointTitle {
-        label: endpoint.label,
-        address: endpoint.address,
-        link: endpoint.link,
-        slow_layers: endpoint.slow_layers,
-        selection,
-    }
-}
-
-/// Whether the selected endpoint is marked. Where only one endpoint is in
-/// sight, there is nothing to tell it apart from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SelectionMarks {
-    Shown,
-    Hidden,
 }
 
 /// Draws a panel for every endpoint, one below the other.
@@ -552,7 +488,7 @@ fn render_selected_panel(
         return;
     };
     let columns = endpoint.history.columns(seconds.clone());
-    let scale = scale_for(screen.scale_kind, std::slice::from_ref(&columns));
+    let scale = scale_for(screen.scale_kind, slice::from_ref(&columns));
     let panel = Panel {
         title: title_of(screen, screen.selected, SelectionMarks::Hidden),
         note: endpoint.note,
@@ -598,6 +534,37 @@ fn render_selected_heatmap(
     panel::render(area, buffer, &panel, heatmap::scale_for(&columns), theme);
 }
 
+/// Whether the selected endpoint is marked. Where only one endpoint is in
+/// sight, there is nothing to tell it apart from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionMarks {
+    Shown,
+    Hidden,
+}
+
+/// Returns the title of an endpoint. `position` is its place in the
+/// screen's list, which decides whether it carries the mark of the
+/// selection.
+fn title_of<'run>(
+    screen: &Screen<'run>,
+    position: usize,
+    selection_marks: SelectionMarks,
+) -> EndpointTitle<'run> {
+    let endpoint = &screen.endpoints[position];
+    let is_selected = position == screen.selected;
+    let selection = match (selection_marks, is_selected) {
+        (SelectionMarks::Shown, true) => Selection::Selected,
+        _ => Selection::NotSelected,
+    };
+    EndpointTitle {
+        label: endpoint.label,
+        address: endpoint.address,
+        link: endpoint.link,
+        slow_layers: endpoint.slow_layers,
+        selection,
+    }
+}
+
 /// Returns the scale for graphs that show the given columns.
 fn scale_for(kind: ScaleKind, columns_of_each: &[Vec<Column>]) -> Scale {
     let mut tallest: Option<Duration> = None;
@@ -618,6 +585,44 @@ fn scale_for(kind: ScaleKind, columns_of_each: &[Vec<Column>]) -> Scale {
         }
     }
     Scale::for_columns(kind, lowest_edge, tallest)
+}
+
+/// Returns the hints for the keys that do something in the present state
+/// of the display, in the order they are shown.
+fn hints_for(screen: &Screen<'_>, layout: Layout) -> Vec<Hint> {
+    let has_several_endpoints = screen.endpoints.len() > 1;
+    let mut hints = Vec::new();
+    if has_several_endpoints {
+        hints.push(Hint::Select);
+    }
+    match screen.graph_kind {
+        GraphKind::Layers => {
+            if has_several_endpoints {
+                // Where the terminal shows one endpoint for lack of room,
+                // the key changes nothing that can be seen.
+                if layout != Layout::Single || screen.focus == Focus::SelectedEndpoint {
+                    hints.push(match screen.focus {
+                        Focus::AllEndpoints => Hint::Zoom,
+                        Focus::SelectedEndpoint => Hint::ZoomBack,
+                    });
+                }
+                hints.push(Hint::Sort);
+            }
+            hints.push(Hint::Heatmap);
+            hints.push(Hint::Scale);
+        }
+        GraphKind::Heatmap => {
+            // The heatmap has a scale of its own, so the key for the scale
+            // of the layer graphs is not offered here.
+            hints.push(Hint::HeatmapBack);
+            if has_several_endpoints {
+                hints.push(Hint::Sort);
+            }
+        }
+    }
+    hints.push(Hint::Help);
+    hints.push(Hint::Quit);
+    hints
 }
 
 #[cfg(test)]

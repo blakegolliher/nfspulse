@@ -333,14 +333,16 @@ fn render_heading(
         theme.muted_style(),
     );
 
-    let graph_area = division.graph_area(area, area.y);
-    buffer.set_stringn(
-        graph_area.x,
-        graph_area.y,
-        format!("last {}s", division.graph_width),
-        usize::from(graph_area.width),
-        theme.muted_style(),
-    );
+    if division.graph_width > 0 {
+        let graph_area = division.graph_area(area, area.y);
+        buffer.set_stringn(
+            graph_area.x,
+            graph_area.y,
+            format!("last {}s", division.graph_width),
+            usize::from(graph_area.width),
+            theme.muted_style(),
+        );
+    }
 
     let mut x = division.figures_x(area);
     for figure in &division.figures {

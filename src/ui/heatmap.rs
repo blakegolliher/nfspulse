@@ -114,20 +114,25 @@ pub fn counts_by_row(column: &HeatColumn<'_>, scale: Scale, rows: u16) -> Vec<u6
 }
 
 /// Returns the shade of a cell that holds `count` probes when the fullest
-/// cell in sight holds `most`. An empty cell has no shade and stays blank.
+/// cell in sight holds `fullest_count`. An empty cell has no shade and
+/// stays blank.
 ///
-/// The shades divide the range from one probe to `most` into equal steps.
-/// A single probe always gets the lightest shade and is never left out:
-/// one slow probe among hundreds is what the heatmap is there to show.
-pub fn shade_for(count: u64, most: u64) -> Option<&'static str> {
-    if count == 0 || most == 0 {
+/// The shades divide the counts from one to `fullest_count` into equal
+/// steps, and the fullest cell has the last shade. A single probe always
+/// gets some shade and is never left out: one slow probe among hundreds is
+/// what the heatmap is there to show. It gets the lightest shade unless
+/// the fullest cell holds fewer probes than there are shades.
+pub fn shade_for(count: u64, fullest_count: u64) -> Option<&'static str> {
+    if count == 0 || fullest_count == 0 {
         return None;
     }
     let shade_count = SHADES.len() as u64;
-    // The smallest step that reaches `most` with the last shade.
-    let level = (count.min(most) * shade_count).div_ceil(most);
-    let index = usize::try_from(level - 1).unwrap_or(SHADES.len() - 1);
-    Some(SHADES[index.min(SHADES.len() - 1)])
+    // The count is from 1 to `fullest_count` here, which makes the level a
+    // whole number from 1 to the number of shades. Rounding up is what
+    // keeps a single probe from getting no shade.
+    let count = count.min(fullest_count);
+    let level = (count * shade_count).div_ceil(fullest_count);
+    Some(SHADES[(level - 1) as usize])
 }
 
 /// Draws the heatmap into `area`: the row of unanswered probes at the top
@@ -275,6 +280,11 @@ mod tests {
         assert_eq!(shade_for(1, 1_000), Some("░"));
         // Nothing in sight at all: nothing to draw.
         assert_eq!(shade_for(0, 0), None);
+    }
+
+    #[test]
+    fn a_count_above_the_fullest_gets_the_last_shade() {
+        assert_eq!(shade_for(9, 8), Some("█"));
     }
 
     #[test]

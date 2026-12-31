@@ -35,7 +35,10 @@ impl Endpoint {
         address
     }
 
-    /// Returns the IP address of this endpoint.
+    /// Returns the IP address of this endpoint, for showing it to the user.
+    ///
+    /// The scope of an IPv6 link-local address is not part of it, so it is
+    /// not enough to connect with. [`Endpoint::socket_address`] is for that.
     pub fn ip(&self) -> IpAddr {
         self.address.ip()
     }

@@ -343,7 +343,9 @@ pub struct ProbeFigures {
     /// Number of probes the server answered with a refusal or an error.
     pub error_replies: u64,
     /// Number of probes sent more than a millisecond behind their
-    /// schedule, which means the client itself was short of time.
+    /// schedule, which means the client itself was short of time. The
+    /// millisecond is
+    /// [`LATE_SEND_THRESHOLD`](crate::sample::LATE_SEND_THRESHOLD).
     pub late_sends: u64,
     /// The lowest latency of the answered probes, in nanoseconds, or
     /// `null` if none was answered.

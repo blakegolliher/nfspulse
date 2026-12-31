@@ -125,23 +125,23 @@ impl Connector {
     /// for, or if the server does not accept the connection in time.
     pub fn connect(&mut self) -> Result<TcpStream, ConnectError> {
         let address = self.address;
-        let socket = self.prepare_socket().map_err(|source| ConnectError {
+        let socket = self.prepare_socket().map_err(|cause| ConnectError {
             address,
             step: ConnectStep::PrepareSocket,
-            source,
+            cause,
         })?;
         socket
             .connect_timeout(&SockAddr::from(address), self.timeout)
-            .map_err(|source| ConnectError {
+            .map_err(|error| ConnectError {
                 address,
                 step: ConnectStep::Connect,
-                source,
+                cause: ConnectFailure::Io(error),
             })?;
         Ok(TcpStream::from(socket))
     }
 
     /// Creates the socket for a connection and sets its options.
-    fn prepare_socket(&mut self) -> io::Result<Socket> {
+    fn prepare_socket(&mut self) -> Result<Socket, ConnectFailure> {
         let socket = Socket::new(
             Domain::for_address(self.address),
             Type::STREAM,
@@ -194,7 +194,7 @@ fn bind_reserved_port(
     socket: &Socket,
     server: SocketAddr,
     latest_port: Option<u16>,
-) -> io::Result<u16> {
+) -> Result<u16, ConnectFailure> {
     let any_address = match server {
         SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
@@ -212,23 +212,13 @@ fn bind_reserved_port(
             // Another socket has this port. The next one may be free.
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => {}
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "a source port below 1024 needs root or the CAP_NET_BIND_SERVICE capability; \
-                     run nfspulse with sudo, or drop --reserved-port",
-                ));
+                return Err(ConnectFailure::ReservedPortDenied);
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(ConnectFailure::Io(error)),
         }
         port = reserved_port_after(port);
     }
-    Err(io::Error::new(
-        io::ErrorKind::AddrInUse,
-        format!(
-            "every source port from {LOWEST_RESERVED_SOURCE_PORT} to {HIGHEST_RESERVED_PORT} is \
-             in use; probe fewer endpoints at once, or drop --reserved-port"
-        ),
-    ))
+    Err(ConnectFailure::NoReservedPortFree)
 }
 
 /// The two steps of opening a connection.
@@ -243,6 +233,43 @@ pub enum ConnectStep {
     Connect,
 }
 
+/// Why a step of opening a connection failed.
+#[derive(Debug)]
+pub enum ConnectFailure {
+    /// The operating system reported an error.
+    Io(io::Error),
+    /// The operating system does not let this process use a source port
+    /// below 1024. That takes root or `CAP_NET_BIND_SERVICE`.
+    ReservedPortDenied,
+    /// Every source port that `--reserved-port` chooses from is taken.
+    NoReservedPortFree,
+}
+
+impl fmt::Display for ConnectFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConnectFailure::Io(error) => write!(formatter, "{error}"),
+            ConnectFailure::ReservedPortDenied => write!(
+                formatter,
+                "a source port below 1024 needs root or the CAP_NET_BIND_SERVICE capability; \
+                 run nfspulse with sudo, or drop --reserved-port"
+            ),
+            ConnectFailure::NoReservedPortFree => write!(
+                formatter,
+                "every source port from {LOWEST_RESERVED_SOURCE_PORT} to \
+                 {HIGHEST_RESERVED_PORT} is in use; probe fewer endpoints at once, or drop \
+                 --reserved-port"
+            ),
+        }
+    }
+}
+
+impl From<io::Error> for ConnectFailure {
+    fn from(error: io::Error) -> Self {
+        ConnectFailure::Io(error)
+    }
+}
+
 /// The error returned when a connection cannot be opened.
 #[derive(Debug)]
 pub struct ConnectError {
@@ -250,8 +277,8 @@ pub struct ConnectError {
     pub address: SocketAddr,
     /// The step that failed.
     pub step: ConnectStep,
-    /// What the operating system reported.
-    pub source: io::Error,
+    /// Why it failed.
+    pub cause: ConnectFailure,
 }
 
 impl fmt::Display for ConnectError {
@@ -260,12 +287,12 @@ impl fmt::Display for ConnectError {
             ConnectStep::PrepareSocket => write!(
                 formatter,
                 "cannot set up a socket to reach {}: {}",
-                self.address, self.source
+                self.address, self.cause
             ),
             ConnectStep::Connect => write!(
                 formatter,
                 "cannot connect to {}: {}",
-                self.address, self.source
+                self.address, self.cause
             ),
         }
     }
@@ -273,7 +300,10 @@ impl fmt::Display for ConnectError {
 
 impl Error for ConnectError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.source)
+        match &self.cause {
+            ConnectFailure::Io(error) => Some(error),
+            ConnectFailure::ReservedPortDenied | ConnectFailure::NoReservedPortFree => None,
+        }
     }
 }
 
@@ -328,7 +358,10 @@ mod tests {
         let error = connect_from_any_port(address).unwrap_err();
         assert_eq!(error.address, address);
         assert_eq!(error.step, ConnectStep::Connect);
-        assert_eq!(error.source.kind(), io::ErrorKind::ConnectionRefused);
+        let ConnectFailure::Io(os_error) = &error.cause else {
+            panic!("a refused connection is reported by the operating system: {error}");
+        };
+        assert_eq!(os_error.kind(), io::ErrorKind::ConnectionRefused);
         assert!(error.to_string().contains(&address.to_string()));
     }
 
@@ -365,14 +398,35 @@ mod tests {
         assert_eq!(reserved_port_after(80), 1023);
     }
 
+    /// Returns the connection of an attempt from a reserved port, or `None`
+    /// if the attempt failed because the tests run as a user who may not use
+    /// such a port. Only root may, so for an ordinary user a test of reserved
+    /// ports has nothing more to check; the advice in the error has its own
+    /// test.
+    ///
+    /// Any other failure is a failed test. Without this check, a mistake in
+    /// the binding would pass unseen even for root.
+    fn unless_reserved_ports_are_denied(
+        attempt: Result<TcpStream, ConnectError>,
+    ) -> Option<TcpStream> {
+        match attempt {
+            Ok(stream) => Some(stream),
+            Err(error) => {
+                assert!(
+                    matches!(error.cause, ConnectFailure::ReservedPortDenied),
+                    "{error}"
+                );
+                None
+            }
+        }
+    }
+
     #[test]
     fn a_connector_makes_each_connection_from_a_new_reserved_port() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let mut connector = Connector::new(address, TEST_TIMEOUT, SourcePort::Reserved);
-        // Only root may bind a reserved port. For an ordinary user there is
-        // nothing to check here; the advice in the error has its own test.
-        let Ok(first) = connector.connect() else {
+        let Some(first) = unless_reserved_ports_are_denied(connector.connect()) else {
             return;
         };
         let first_port = first.local_addr().unwrap().port();
@@ -389,7 +443,8 @@ mod tests {
     fn a_connector_avoids_the_port_of_a_connection_it_is_told_about() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let Ok(first) = connect(address, TEST_TIMEOUT, SourcePort::Reserved) else {
+        let first_attempt = connect(address, TEST_TIMEOUT, SourcePort::Reserved);
+        let Some(first) = unless_reserved_ports_are_denied(first_attempt) else {
             return;
         };
         let first_port = first.local_addr().unwrap().port();
@@ -398,6 +453,21 @@ mod tests {
         drop(first);
         let second = connector.connect().unwrap();
         assert_ne!(second.local_addr().unwrap().port(), first_port);
+    }
+
+    #[test]
+    fn a_range_without_a_free_reserved_port_is_reported_with_advice() {
+        // Taking all 512 ports to provoke the error would disturb whatever
+        // else runs on the machine, so the error is built by hand.
+        let error = ConnectError {
+            address: SocketAddr::from(([192, 0, 2, 1], 2049)),
+            step: ConnectStep::PrepareSocket,
+            cause: ConnectFailure::NoReservedPortFree,
+        };
+        let message = error.to_string();
+        assert!(message.contains("192.0.2.1:2049"), "{message}");
+        assert!(message.contains("from 512 to 1023"), "{message}");
+        assert!(message.contains("--reserved-port"), "{message}");
     }
 
     #[test]
@@ -416,7 +486,10 @@ mod tests {
             }
             Err(error) => {
                 assert_eq!(error.step, ConnectStep::PrepareSocket);
-                assert_eq!(error.source.kind(), io::ErrorKind::PermissionDenied);
+                assert!(
+                    matches!(error.cause, ConnectFailure::ReservedPortDenied),
+                    "{error}"
+                );
                 assert!(error.to_string().contains("CAP_NET_BIND_SERVICE"));
             }
         }

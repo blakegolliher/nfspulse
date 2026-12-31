@@ -248,7 +248,7 @@ fn accept_connections(
         let Ok(writer_stream) = stream.try_clone() else {
             return;
         };
-        let (reply_queue, due_replies) = mpsc::channel();
+        let (scheduled_replies_sender, scheduled_replies) = mpsc::channel();
         let context = ConnectionContext {
             connection,
             server_port,
@@ -256,13 +256,14 @@ fn accept_connections(
             call_log: call_log.clone(),
         };
         let fragment_replies = behavior.fragment_replies;
-        thread::spawn(move || read_calls(stream, &context, &reply_queue));
-        thread::spawn(move || write_replies(writer_stream, &due_replies, fragment_replies));
+        thread::spawn(move || read_calls(stream, &context, &scheduled_replies_sender));
+        thread::spawn(move || write_replies(writer_stream, &scheduled_replies, fragment_replies));
     }
 }
 
-/// A reply and the moment it may leave.
-struct PendingReply {
+/// A reply and the moment it may leave. The reader of a connection schedules
+/// each reply, and the writer sends it when its time has come.
+struct ScheduledReply {
     due: Instant,
     message: Vec<u8>,
     /// True if the server hangs up right after this reply.
@@ -285,7 +286,7 @@ struct CallCounts {
 fn read_calls(
     mut stream: TcpStream,
     context: &ConnectionContext,
-    reply_queue: &Sender<PendingReply>,
+    scheduled_replies_sender: &Sender<ScheduledReply>,
 ) {
     use std::io::Read;
 
@@ -313,8 +314,10 @@ fn read_calls(
                     return;
                 }
             };
-            let pending = handle_call(&call, received_at, &mut counts, context);
-            if reply_queue.send(pending).is_err() {
+            let reply = handle_call(&call, received_at, &mut counts, context);
+            // The writer stops when the client is gone or the server has
+            // hung up. Either way there is nobody left to read for.
+            if scheduled_replies_sender.send(reply).is_err() {
                 return;
             }
         }
@@ -328,7 +331,7 @@ fn handle_call(
     received_at: Instant,
     counts: &mut CallCounts,
     context: &ConnectionContext,
-) -> PendingReply {
+) -> ScheduledReply {
     log_call(call, received_at, context);
     counts.all += 1;
     if call.program == NFS_PROGRAM && call.procedure == NFS_PROCEDURE_NULL {
@@ -337,7 +340,7 @@ fn handle_call(
 
     let behavior = &context.behavior;
     let delay = delay_for(call, behavior, counts.null);
-    PendingReply {
+    ScheduledReply {
         due: departure_time(received_at + delay, behavior.stall),
         message: build_reply(call, context),
         closes_connection: behavior.close_after_calls == Some(counts.all),
@@ -611,36 +614,22 @@ fn encode_accepted_reply(xid: u32, accept_status: u32, results: &[u8]) -> Vec<u8
     message.into_bytes()
 }
 
-/// Sends each queued reply when it is due, until the reader hangs up or the
+/// Sends each scheduled reply when it is due, until the reader stops or the
 /// client is gone.
 fn write_replies(
     mut stream: TcpStream,
-    due_replies: &Receiver<PendingReply>,
+    scheduled_replies: &Receiver<ScheduledReply>,
     fragment_replies: bool,
 ) {
-    let mut pending: Vec<PendingReply> = Vec::new();
+    // The replies that the reader has scheduled and whose time has not come.
+    let mut waiting: Vec<ScheduledReply> = Vec::new();
     loop {
-        let now = Instant::now();
-        let next_due = pending.iter().map(|reply| reply.due).min();
-        let received = match next_due {
-            Some(due) => due_replies.recv_timeout(due.saturating_duration_since(now)),
-            None => due_replies
-                .recv()
-                .map_err(|_| RecvTimeoutError::Disconnected),
-        };
-        match received {
-            Ok(reply) => pending.push(reply),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+        match wait_for_next(&waiting, scheduled_replies) {
+            Wakeup::Scheduled(reply) => waiting.push(reply),
+            Wakeup::Due => {}
+            Wakeup::ReaderStopped => return,
         }
-
-        let now = Instant::now();
-        let mut still_pending = Vec::new();
-        for reply in pending {
-            if reply.due > now {
-                still_pending.push(reply);
-                continue;
-            }
+        for reply in take_due(&mut waiting, Instant::now()) {
             if write_record(&mut stream, &reply.message, fragment_replies).is_err() {
                 return;
             }
@@ -650,8 +639,55 @@ fn write_replies(
                 return;
             }
         }
-        pending = still_pending;
     }
+}
+
+/// Why the writer of a connection has stopped waiting.
+enum Wakeup {
+    /// The reader has scheduled another reply.
+    Scheduled(ScheduledReply),
+    /// The earliest of the waiting replies is due.
+    Due,
+    /// The reader has stopped, so the connection is finished.
+    ReaderStopped,
+}
+
+/// Waits until the reader schedules another reply or the earliest of the
+/// `waiting` replies is due, whichever comes first.
+fn wait_for_next(
+    waiting: &[ScheduledReply],
+    scheduled_replies: &Receiver<ScheduledReply>,
+) -> Wakeup {
+    let earliest_due = waiting.iter().map(|reply| reply.due).min();
+    let Some(earliest_due) = earliest_due else {
+        // Nothing is waiting, so only the reader can end the wait.
+        return match scheduled_replies.recv() {
+            Ok(reply) => Wakeup::Scheduled(reply),
+            Err(_) => Wakeup::ReaderStopped,
+        };
+    };
+    let time_left = earliest_due.saturating_duration_since(Instant::now());
+    match scheduled_replies.recv_timeout(time_left) {
+        Ok(reply) => Wakeup::Scheduled(reply),
+        Err(RecvTimeoutError::Timeout) => Wakeup::Due,
+        Err(RecvTimeoutError::Disconnected) => Wakeup::ReaderStopped,
+    }
+}
+
+/// Takes the replies that are due at `now` out of `waiting` and returns
+/// them, in the order in which the reader scheduled them.
+fn take_due(waiting: &mut Vec<ScheduledReply>, now: Instant) -> Vec<ScheduledReply> {
+    let mut due = Vec::new();
+    let mut not_due_yet = Vec::new();
+    for reply in waiting.drain(..) {
+        if reply.due <= now {
+            due.push(reply);
+        } else {
+            not_due_yet.push(reply);
+        }
+    }
+    *waiting = not_due_yet;
+    due
 }
 
 /// Writes one reply as a record (RFC 5531 section 11).

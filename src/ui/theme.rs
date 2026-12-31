@@ -1,8 +1,17 @@
-//! The colors and characters of the display.
+//! The colors of the display, and the characters that stand for a band or
+//! for an unanswered probe wherever one of them is shown.
+//!
+//! A [`Theme`] gives each thing on screen its style in one of the three
+//! color modes: the colors of the design, the nearest of the 16 colors
+//! that every color terminal has, or no color at all.
 //!
 //! Color is never the only signal on screen. The numbers and the labels say
 //! the same thing in text, and with `NO_COLOR` set each band of the graph is
-//! drawn with a character of its own instead.
+//! drawn with a character of its own instead; see [`Theme::band_shade`].
+//!
+//! The characters that only one module draws are kept in that module: the
+//! blocks of the layer graph, the shades of the heatmap, and the marks in
+//! the title of an endpoint.
 
 use std::env;
 
@@ -18,6 +27,22 @@ pub const UNANSWERED_MARK: &str = "×";
 /// The character that stands for a band in a legend when there is color to
 /// tell the bands apart.
 const BAND_BLOCK: &str = "█";
+
+/// Color of the network band.
+const NETWORK_COLOR: Color = Color::Rgb(0x2A, 0x7F, 0x9E);
+
+/// Color of the RPC band, and of warnings.
+const RPC_COLOR: Color = Color::Rgb(0xFF, 0x9A, 0x3D);
+
+/// Color of the metadata band, and of the title.
+const METADATA_COLOR: Color = Color::Rgb(0x2D, 0xD4, 0xE0);
+
+/// Color of everything that says a probe was lost.
+const LOST_COLOR: Color = Color::Rgb(0xF8, 0x51, 0x49);
+
+/// Color of latency that cannot be given to one layer, and of the axis. It
+/// is a gray, so that it does not pass for any of the three layers.
+const NEUTRAL_COLOR: Color = Color::Rgb(0x6E, 0x76, 0x81);
 
 /// How many colors the display uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,22 +81,6 @@ impl ColorMode {
     }
 }
 
-/// Color of the network band.
-const NETWORK_COLOR: Color = Color::Rgb(0x2A, 0x7F, 0x9E);
-
-/// Color of the RPC band, and of warnings.
-const RPC_COLOR: Color = Color::Rgb(0xFF, 0x9A, 0x3D);
-
-/// Color of the metadata band, and of the title.
-const METADATA_COLOR: Color = Color::Rgb(0x2D, 0xD4, 0xE0);
-
-/// Color of everything that says a probe was lost.
-const LOST_COLOR: Color = Color::Rgb(0xF8, 0x51, 0x49);
-
-/// Color of latency that cannot be given to one layer, and of the axis. It
-/// is a gray, so that it does not pass for any of the three layers.
-const NEUTRAL_COLOR: Color = Color::Rgb(0x6E, 0x76, 0x81);
-
 /// The look of the display in one color mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
@@ -109,6 +118,10 @@ impl Theme {
     /// Returns the character that fills a cell of a band when there is no
     /// color to tell the bands apart. The three layers get denser from the
     /// bottom of the stack to the top.
+    ///
+    /// The character is the same in every color mode, so this is not a
+    /// method of a theme. A caller draws it only if
+    /// [`Theme::is_monochrome`] says so.
     pub fn band_shade(band: Band) -> &'static str {
         match band {
             Band::Network => "░",
@@ -130,53 +143,41 @@ impl Theme {
     }
 
     /// Returns the style of text in a band's color, as in the legend.
+    /// Without color it sets none, so the text keeps the terminal's own.
     pub fn band_style(&self, band: Band) -> Style {
-        self.foreground(self.band_color(band))
+        if self.is_monochrome() {
+            Style::new()
+        } else {
+            Style::new().fg(self.band_color(band))
+        }
     }
 
-    /// Returns the style of the title line.
+    /// Returns the style of the title line. The design gives it the color
+    /// of the metadata band.
     pub fn title_style(&self) -> Style {
-        match self.mode {
-            ColorMode::TrueColor => self.foreground(METADATA_COLOR),
-            ColorMode::Ansi16 => self.foreground(Color::Cyan),
-            ColorMode::Monochrome => Style::new(),
-        }
+        self.band_style(Band::Metadata)
+    }
+
+    /// Returns the style of warnings. The design gives them the color of
+    /// the RPC band.
+    pub fn warning_style(&self) -> Style {
+        self.band_style(Band::Rpc)
+    }
+
+    /// Returns the style of the parts that should stay in the background:
+    /// the axis and the frames. They have the gray of latency that belongs
+    /// to no layer.
+    pub fn muted_style(&self) -> Style {
+        self.band_style(Band::Unknown)
     }
 
     /// Returns the style of everything that says a probe was lost or an
     /// endpoint is down.
     pub fn lost_style(&self) -> Style {
         match self.mode {
-            ColorMode::TrueColor => self.foreground(LOST_COLOR),
-            ColorMode::Ansi16 => self.foreground(Color::Red),
+            ColorMode::TrueColor => Style::new().fg(LOST_COLOR),
+            ColorMode::Ansi16 => Style::new().fg(Color::Red),
             ColorMode::Monochrome => Style::new(),
-        }
-    }
-
-    /// Returns the style of warnings.
-    pub fn warning_style(&self) -> Style {
-        match self.mode {
-            ColorMode::TrueColor => self.foreground(RPC_COLOR),
-            ColorMode::Ansi16 => self.foreground(Color::Yellow),
-            ColorMode::Monochrome => Style::new(),
-        }
-    }
-
-    /// Returns the style of the parts that should stay in the background:
-    /// the axis and the frames.
-    pub fn muted_style(&self) -> Style {
-        match self.mode {
-            ColorMode::TrueColor => self.foreground(NEUTRAL_COLOR),
-            ColorMode::Ansi16 => self.foreground(Color::DarkGray),
-            ColorMode::Monochrome => Style::new(),
-        }
-    }
-
-    fn foreground(&self, color: Color) -> Style {
-        if self.is_monochrome() {
-            Style::new()
-        } else {
-            Style::new().fg(color)
         }
     }
 }
@@ -240,8 +241,27 @@ mod tests {
             Style::new().fg(Color::Rgb(0xF8, 0x51, 0x49))
         );
         // The title shares the metadata color, and warnings the RPC color.
-        assert_eq!(theme.title_style(), theme.band_style(Band::Metadata));
-        assert_eq!(theme.warning_style(), theme.band_style(Band::Rpc));
+        assert_eq!(
+            theme.title_style(),
+            Style::new().fg(Color::Rgb(0x2D, 0xD4, 0xE0))
+        );
+        assert_eq!(
+            theme.warning_style(),
+            Style::new().fg(Color::Rgb(0xFF, 0x9A, 0x3D))
+        );
+        assert_eq!(
+            theme.muted_style(),
+            Style::new().fg(Color::Rgb(0x6E, 0x76, 0x81))
+        );
+    }
+
+    #[test]
+    fn the_sixteen_colors_stand_in_for_the_design_colors() {
+        let theme = Theme::new(ColorMode::Ansi16);
+        assert_eq!(theme.title_style(), Style::new().fg(Color::Cyan));
+        assert_eq!(theme.warning_style(), Style::new().fg(Color::Yellow));
+        assert_eq!(theme.muted_style(), Style::new().fg(Color::DarkGray));
+        assert_eq!(theme.lost_style(), Style::new().fg(Color::Red));
     }
 
     #[test]

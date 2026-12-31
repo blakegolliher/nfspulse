@@ -258,8 +258,10 @@ nfspulse summary: NFSv3 over TCP, interval 100 ms, timeout 2000 ms
 Latencies are in milliseconds and cover answered probes only. `lost` counts
 probes without an answer within the timeout, and `errors` counts probes the
 server refused. `late` counts probes that were sent more than 1 ms behind
-their schedule, which means the client itself was short of CPU. `p99.9` is
-printed only when a probe has at least 10,000 samples.
+their schedule, which means the client itself was short of CPU. A probe
+that is further behind than the timeout is not sent at all, and counts as
+both lost and late. `p99.9` is printed only when a probe has at least
+10,000 samples.
 
 ## JSON lines
 
@@ -313,6 +315,13 @@ nfspulse --export /data --json vip1 vip2 |
 - A probe without a reply within `--timeout` is lost. It is counted as
   lost, never recorded as zero and never dropped. A reply that arrives
   later does not change that.
+- nfspulse itself can fall behind its timetable: when it is short of CPU,
+  when it is stopped and continued, or when its virtual machine is paused.
+  A probe that is behind is sent at once and counted as a late send. A
+  probe that is behind by more than `--timeout` is not sent any more: it is
+  counted as lost and as a late send. Otherwise every probe of a pause
+  would leave in one burst when nfspulse goes on, and its latency would be
+  booked to a second in which nothing was measured.
 - If the connection breaks, the probes that were outstanding are lost, the
   endpoint is shown as down, and nfspulse reconnects with a delay that
   doubles from 250 ms to 5 s.

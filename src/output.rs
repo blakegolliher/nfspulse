@@ -74,10 +74,11 @@ impl fmt::Display for Summary<'_> {
 /// The 1 ms of a late send is
 /// [`LATE_SEND_THRESHOLD`](crate::sample::LATE_SEND_THRESHOLD), and a test
 /// holds the two together.
-const EXPLANATION: [&str; 6] = [
+const EXPLANATION: [&str; 7] = [
     "Latencies are in milliseconds and cover answered probes only.",
     "'late' counts probes sent more than 1 ms behind schedule, which means the",
-    "client was short of CPU.",
+    "client was short of CPU. A probe further behind than the timeout is not",
+    "sent: it counts as lost and as late.",
     "Layers are estimates: network is the handshake's median (p50), rpc is what",
     "the null median adds to it, and metadata is what the getattr median adds to",
     "that.",

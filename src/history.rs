@@ -46,7 +46,7 @@ pub struct ProbeSecond {
     lost: u64,
     /// Number of probes that the server answered with a refusal or an error.
     error_replies: u64,
-    /// Number of probes, whatever became of them, that were sent late.
+    /// Number of probes, whatever became of them, that count as late sends.
     late_sends: u64,
 }
 

@@ -457,6 +457,46 @@ fn probes_behind_schedule_are_sent_at_once_and_counted_as_late() {
 }
 
 #[test]
+fn probes_further_behind_than_the_timeout_are_not_sent_and_count_as_lost_and_late() {
+    // The run "started" 2,250 ms ago, as if the process had been stopped
+    // for that long. With probes 500 ms apart and a timeout of a second,
+    // the first three are behind by more than the timeout the moment the
+    // prober begins: by 2,250, 1,750 and 1,250 ms. The next two are behind
+    // by 750 and 250 ms, and the last is due in 250 ms.
+    let interval = Duration::from_millis(500);
+    let timeout = Duration::from_secs(1);
+    let server = FakeNfsServer::start(Behavior::default());
+    let events = run_prober(ProberSettings {
+        start: Instant::now() - Duration::from_millis(2_250),
+        interval,
+        timeout,
+        count: Some(6),
+        ..settings(server.address())
+    });
+    let samples = samples_of(&events, ProbeKind::Null);
+
+    // Every slot of the timetable has an outcome, in the order of the slots.
+    assert_eq!(samples.len(), 6);
+    for (position, sample) in (0..).zip(&samples) {
+        assert_eq!(sample.scheduled_at, interval * position);
+    }
+    // The first three were given up: lost, and late.
+    for sample in &samples[..3] {
+        assert_eq!(sample.outcome, ProbeOutcome::Lost);
+        assert!(sample.sent_late);
+    }
+    // The next two were sent late, as any probe behind schedule is.
+    for sample in &samples[3..5] {
+        assert!(is_answered(sample));
+        assert!(sample.sent_late);
+    }
+    assert!(is_answered(&samples[5]));
+
+    // The server never saw the probes that were given up.
+    assert_eq!(server.take_received_calls().len(), 3);
+}
+
+#[test]
 fn getattr_shares_the_connection_and_is_sent_half_an_interval_after_null() {
     let server = FakeNfsServer::start(Behavior::default());
     let interval = Duration::from_millis(40);
@@ -723,6 +763,40 @@ fn the_handshake_probe_connects_once_a_second() {
     assert_eq!(server.wait_for_accepted_connections(2, EVENT_WAIT_LIMIT), 2);
     assert_eq!(server.take_accepted_connection_count(), 0);
     assert!(server.take_received_calls().is_empty());
+}
+
+#[test]
+fn handshakes_further_behind_than_the_timeout_are_not_made() {
+    // The run "started" 2,500 ms ago. With a timeout of a second, the
+    // handshakes of the first two seconds are behind by more than that: by
+    // 2,500 and 1,500 ms. The third is behind by 500 ms, and the fourth is
+    // due in 500 ms.
+    let server = FakeNfsServer::start(Behavior::default());
+    let handshake_settings = HandshakeSettings {
+        endpoint: EndpointId(0),
+        address: server.address(),
+        start: Instant::now() - Duration::from_millis(2_500),
+        first_offset: Duration::ZERO,
+        timeout: Duration::from_secs(1),
+        count: Some(4),
+    };
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || handshake::run(&handshake_settings, &sender));
+    let events = collect_events(&receiver, 1);
+    let samples = samples_of(&events, ProbeKind::Handshake);
+
+    assert_eq!(samples.len(), 4);
+    for sample in &samples[..2] {
+        assert_eq!(sample.outcome, ProbeOutcome::Lost);
+        assert!(sample.sent_late);
+    }
+    assert!(is_answered(&samples[2]));
+    assert!(samples[2].sent_late);
+    assert!(is_answered(&samples[3]));
+
+    // Only the two handshakes that were made reached the server.
+    assert_eq!(server.wait_for_accepted_connections(2, EVENT_WAIT_LIMIT), 2);
+    assert_eq!(server.take_accepted_connection_count(), 0);
 }
 
 // Section 3: a prober and a handshake probe side by side.

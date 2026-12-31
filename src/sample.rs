@@ -68,9 +68,10 @@ pub enum ProbeOutcome {
         /// last byte of its reply was read.
         latency: Duration,
     },
-    /// No answer arrived within the timeout, or there was no connection to
-    /// send the probe on. A reply that arrives after the timeout does not
-    /// change this.
+    /// No answer arrived within the timeout, or the probe was not sent:
+    /// there was no connection to send it on, or the client was too far
+    /// behind its timetable; see [`is_too_late_to_send`]. A reply that
+    /// arrives after the timeout does not change this.
     Lost,
     /// The server answered within the timeout, but with a refusal or an
     /// error. The time such a reply takes says nothing about the path a
@@ -90,7 +91,8 @@ pub struct Sample {
     /// so that a slow reply is charged to the moment the probe was sent.
     pub scheduled_at: Duration,
     /// True if the request was written more than [`LATE_SEND_THRESHOLD`]
-    /// after `scheduled_at`.
+    /// after `scheduled_at`, or was not written at all because the client
+    /// was too far behind its timetable; see [`is_too_late_to_send`].
     pub sent_late: bool,
     /// What became of the probe.
     pub outcome: ProbeOutcome,
@@ -108,6 +110,28 @@ pub const LATE_SEND_THRESHOLD: Duration = Duration::from_millis(1);
 /// late send.
 pub fn is_late_send(due: Instant, sent_at: Instant) -> bool {
     sent_at.saturating_duration_since(due) > LATE_SEND_THRESHOLD
+}
+
+/// Returns true if a probe due at `due` is so far behind at `now` that it is
+/// not sent any more: further than `timeout`, the time after which a probe
+/// counts as lost.
+///
+/// A client falls that far behind when it is stopped and continued, or gets
+/// no CPU for seconds. Every probe that came due meanwhile is then due at
+/// once. Sending them all would be a burst that no timetable asked for: an
+/// hour's pause at the default interval is 36,000 requests of each type to
+/// each endpoint. And it would measure nothing. A sample is booked to the
+/// second in which its probe was due, and these probes would see the
+/// server as it is now, under the burst.
+///
+/// Such a probe is reported as lost and as a late send. Had it been sent on
+/// time and not been answered, it would have been given up as lost by now,
+/// and that it was not sent is the client's doing.
+///
+/// A probe that is behind by less is still sent, late. Its latency counts
+/// from the moment it is written, as always.
+pub fn is_too_late_to_send(due: Instant, now: Instant, timeout: Duration) -> bool {
+    now.saturating_duration_since(due) > timeout
 }
 
 #[cfg(test)]
@@ -128,5 +152,40 @@ mod tests {
     fn a_send_ahead_of_its_time_is_not_late() {
         let due = Instant::now() + Duration::from_millis(5);
         assert!(!is_late_send(due, due - Duration::from_millis(5)));
+    }
+
+    #[test]
+    fn a_probe_is_too_late_to_send_only_beyond_the_timeout() {
+        let timeout = Duration::from_secs(2);
+        let due = Instant::now();
+        assert!(!is_too_late_to_send(due, due, timeout));
+        // Late, and still sent.
+        assert!(!is_too_late_to_send(
+            due,
+            due + Duration::from_millis(500),
+            timeout
+        ));
+        assert!(!is_too_late_to_send(due, due + timeout, timeout));
+        assert!(is_too_late_to_send(
+            due,
+            due + timeout + Duration::from_nanos(1),
+            timeout
+        ));
+        assert!(is_too_late_to_send(
+            due,
+            due + Duration::from_secs(3600),
+            timeout
+        ));
+    }
+
+    #[test]
+    fn a_probe_that_is_not_due_yet_is_not_too_late() {
+        let timeout = Duration::from_secs(2);
+        let now = Instant::now();
+        assert!(!is_too_late_to_send(
+            now + Duration::from_secs(10),
+            now,
+            timeout
+        ));
     }
 }

@@ -59,8 +59,9 @@ pub struct HandshakeSettings {
     /// Time from `start` to this endpoint's first handshake. It differs
     /// between endpoints, so that their probes are not due together.
     pub first_offset: Duration,
-    /// The `--timeout` value. The probe uses it up to
-    /// [`MAX_HANDSHAKE_TIMEOUT`].
+    /// The `--timeout` value. A handshake may take this long, up to
+    /// [`MAX_HANDSHAKE_TIMEOUT`], and one that is further behind its time
+    /// than this is not made; see [`sample::is_too_late_to_send`].
     pub timeout: Duration,
     /// Number of handshakes to make, or `None` to go on until the main
     /// thread stops listening.
@@ -90,17 +91,29 @@ fn probe_until_finished(
     settings: &HandshakeSettings,
     events: &Sender<Event>,
 ) -> Result<(), ReceiverGone> {
-    let timeout = settings.timeout.min(MAX_HANDSHAKE_TIMEOUT);
+    let connect_timeout = settings.timeout.min(MAX_HANDSHAKE_TIMEOUT);
     let mut schedule = Schedule::new(settings.timetable(), settings.start);
     while let Some(slot) = schedule.take_next_slot() {
         thread::sleep(slot.due.saturating_duration_since(Instant::now()));
-        let handshake = shake_hands(settings.address, timeout);
-        let sample = Sample {
-            endpoint: settings.endpoint,
-            kind: ProbeKind::Handshake,
-            scheduled_at: slot.offset,
-            sent_late: sample::is_late_send(slot.due, handshake.started_at),
-            outcome: handshake.outcome,
+        let sample = if sample::is_too_late_to_send(slot.due, Instant::now(), settings.timeout) {
+            // The thread is too far behind to make this handshake, as after
+            // the process was stopped and continued. It is lost, and late.
+            Sample {
+                endpoint: settings.endpoint,
+                kind: ProbeKind::Handshake,
+                scheduled_at: slot.offset,
+                sent_late: true,
+                outcome: ProbeOutcome::Lost,
+            }
+        } else {
+            let handshake = shake_hands(settings.address, connect_timeout);
+            Sample {
+                endpoint: settings.endpoint,
+                kind: ProbeKind::Handshake,
+                scheduled_at: slot.offset,
+                sent_late: sample::is_late_send(slot.due, handshake.started_at),
+                outcome: handshake.outcome,
+            }
         };
         event::send(events, Event::Sample(sample))?;
     }

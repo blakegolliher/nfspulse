@@ -264,8 +264,8 @@ impl ProbeStatistics {
         self.error_replies
     }
 
-    /// Number of probes that were sent late; see
-    /// [`LATE_SEND_THRESHOLD`](crate::sample::LATE_SEND_THRESHOLD).
+    /// Number of probes that count as late sends; see
+    /// [`Sample::sent_late`](crate::sample::Sample::sent_late).
     pub fn late_sends(&self) -> u64 {
         self.late_sends
     }

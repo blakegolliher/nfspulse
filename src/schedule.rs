@@ -11,6 +11,12 @@
 //! ones. Sending on a fixed timetable makes every probe that falls into the
 //! stall see it.
 //!
+//! The timetable does not bend for the client either. A client that falls
+//! behind sends its overdue probes at once and counts them as late sends.
+//! Only a probe that is further behind than the timeout is given up without
+//! being sent, as [`is_too_late_to_send`](crate::sample::is_too_late_to_send)
+//! explains.
+//!
 //! A [`Timetable`] holds the numbers that define the slots of one kind of
 //! probe. A [`Schedule`] hands those slots out one by one as they come due,
 //! each as a [`Slot`].

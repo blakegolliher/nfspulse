@@ -10,6 +10,12 @@
 //! [`Schedule`] whether or not earlier ones have been answered, so several
 //! can be outstanding at once, and each reply is matched to its probe by XID.
 //!
+//! Nothing the server does keeps a probe from being sent. What does is the
+//! client's own trouble: a probe that comes due while there is no
+//! connection is lost, and so is one that the prober gets to more than the
+//! timeout behind its time, as after the process was stopped and continued;
+//! see [`sample::is_too_late_to_send`].
+//!
 //! NULL and GETATTR probes travel on the same connection, so both take the
 //! same network path to the same server, and the difference between their
 //! latencies is the server's doing. Each has its own timetable with the same
@@ -422,11 +428,16 @@ impl Prober {
 
     /// Sends a probe for every slot of the two timetables that has come due.
     /// While there is no connection, each of them is reported as lost
-    /// instead.
+    /// instead. So is a slot that the prober is too far behind to serve; see
+    /// [`sample::is_too_late_to_send`].
     fn send_due_probes(&mut self) -> Result<(), ReceiverGone> {
         let now = Instant::now();
         while let Some((kind, slot)) = self.take_due_slot(now) {
-            self.send_probe(kind, slot)?;
+            if sample::is_too_late_to_send(slot.due, now, self.settings.timeout) {
+                self.emit_too_late_to_send(kind, slot)?;
+            } else {
+                self.send_probe(kind, slot)?;
+            }
         }
         Ok(())
     }
@@ -709,6 +720,14 @@ impl Prober {
         // late send says that the client is struggling, and this loss is
         // not the client's doing.
         let sent_late = false;
+        self.emit_sample(kind, slot.offset, sent_late, ProbeOutcome::Lost)
+    }
+
+    /// Reports a probe that was not sent because the prober was too far
+    /// behind its timetable, as lost and as a late send. That it did not
+    /// leave on time is the client's doing, with or without a connection.
+    fn emit_too_late_to_send(&self, kind: RpcProbeKind, slot: Slot) -> Result<(), ReceiverGone> {
+        let sent_late = true;
         self.emit_sample(kind, slot.offset, sent_late, ProbeOutcome::Lost)
     }
 

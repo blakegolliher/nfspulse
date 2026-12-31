@@ -112,12 +112,14 @@ pub fn render(area: Rect, buffer: &mut Buffer, panel: &Panel<'_>, scale: Scale, 
         &title_line(panel, room_for_title, theme),
         &percentiles,
     );
+    let loss = loss_line(&panel.summary, theme);
+    let room_for_foot = text_room(area, &loss);
     write_frame_texts(
         buffer,
         area,
         area.bottom() - 1,
-        &foot_line(panel, theme),
-        &loss_line(&panel.summary, theme),
+        &foot_line(panel, room_for_foot, theme),
+        &loss,
     );
 
     let graph_area = Rect {
@@ -183,9 +185,14 @@ fn percentiles_line(summary: &WindowSummary) -> Line<'static> {
     ))
 }
 
-/// Builds the left text of the bottom row: the note if there is one, and the
-/// thickness of each layer otherwise.
-fn foot_line<'run>(panel: &Panel<'run>, theme: &Theme) -> Line<'run> {
+/// Builds the left text of the bottom row for a room of `room` cells: the
+/// note if there is one, and the thickness of each layer otherwise.
+///
+/// A note that is too long is cut off by the caller. A figure is never cut
+/// off, because a number without its last digits reads as another number.
+/// The figure that does not fit whole is left out, and so are the ones after
+/// it.
+fn foot_line<'run>(panel: &Panel<'run>, room: u16, theme: &Theme) -> Line<'run> {
     if let Some(note) = panel.note {
         let style = if panel.title.is_down() {
             theme.lost_style()
@@ -200,11 +207,26 @@ fn foot_line<'run>(panel: &Panel<'run>, theme: &Theme) -> Line<'run> {
     }
 
     let layers = panel.summary.layers;
-    let mut spans = Vec::new();
-    spans.extend(layer_figure(Band::Network, layers.network, theme));
-    spans.extend(layer_figure(Band::Rpc, layers.rpc, theme));
+    let mut figures = vec![
+        layer_figure(Band::Network, layers.network, theme),
+        layer_figure(Band::Rpc, layers.rpc, theme),
+    ];
     if panel.deepest_probe == DeepestProbe::Getattr {
-        spans.extend(layer_figure(Band::Metadata, layers.metadata, theme));
+        figures.push(layer_figure(Band::Metadata, layers.metadata, theme));
+    }
+
+    let mut spans = Vec::new();
+    let mut room_left = usize::from(room);
+    for figure in figures {
+        let mut width = 0;
+        for span in &figure {
+            width += span.width();
+        }
+        if width > room_left {
+            break;
+        }
+        room_left -= width;
+        spans.extend(figure);
     }
     Line::from(spans)
 }
@@ -517,16 +539,18 @@ mod tests {
     }
 
     #[test]
-    fn texts_too_long_for_the_frame_are_cut_off() {
+    fn in_a_frame_too_narrow_a_name_is_cut_off_and_a_figure_is_left_out() {
         let rows = draw(
             &panel(&[], healthy_summary()),
             30,
             6,
             Duration::from_millis(1),
         );
-        // The figures are kept whole, and the address loses its end.
+        // The address loses its end. A figure is never cut off, because
+        // "rpc 0" would read as another number: the ones that do not fit
+        // whole are left out.
         assert_eq!(rows[0], "┌ 10.─ p50 0.31  p99 0.42 ms ┐");
-        assert_eq!(rows[5], "└ net 0.09  rpc 0─ loss 0.0% ┘");
+        assert_eq!(rows[5], "└ net 0.09 ─────── loss 0.0% ┘");
         for row in &rows {
             assert_eq!(row.chars().count(), 30);
         }

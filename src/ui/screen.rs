@@ -67,8 +67,8 @@ const HINTS_HEIGHT: u16 = 1;
 
 /// Narrowest terminal the display is drawn on. A panel of this width has a
 /// graph of 29 seconds. Not every text fits at this width: the figures of
-/// the three layers at the foot of a panel need 45 columns or more, and a
-/// narrower panel cuts them off where its room ends.
+/// the three layers at the foot of a panel need 45 columns, and a narrower
+/// panel leaves out the ones that do not fit.
 const MIN_WIDTH: u16 = 40;
 
 /// Lowest terminal the display is drawn on: room for the header, one panel
@@ -888,7 +888,7 @@ mod tests {
                 "│ 0.250 ┤▄▄▄▄▄▄                        │",
                 "│ 0.125 ┤▁▁▁▁▁▁                        │",
                 "│ 0.000 ┤▆▆▆▆▆▆                        │",
-                "└ net 0.09  rpc 0.05  meta ─ loss 0.0% ┘",
+                "└ net 0.09  rpc 0.05 ─────── loss 0.0% ┘",
                 " h heatmap   l log   ? help   q quit    ",
             ]
         );

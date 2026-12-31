@@ -47,7 +47,7 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use support::fake_nfs_server::{
     AUTH_FLAVOR_NONE, AUTH_FLAVOR_SYS, Behavior, EXPORT_PATH, FakeNfsServer, MOUNT_PROCEDURE_MNT,
     MOUNT_PROCEDURE_UMNT, MOUNT_PROGRAM, NFS_PROCEDURE_GETATTR, NFS_PROCEDURE_NULL, NFS_PROGRAM,
-    PORTMAP_PROCEDURE_GETPORT, PORTMAP_PROGRAM, ROOT_HANDLE, ReceivedCall, Stall,
+    PORTMAP_PROCEDURE_GETPORT, PORTMAP_PROGRAM, ROOT_HANDLE, ReceivedCall, Stall, UnixIdentity,
 };
 
 // Helpers that more than one section uses.
@@ -61,11 +61,11 @@ const LATENCY_MARGIN: Duration = Duration::from_millis(500);
 /// How far behind its scheduled time a probe may be sent on a busy machine.
 const LATENESS_MARGIN: Duration = Duration::from_millis(250);
 
-/// The user that the tests' AUTH_SYS credential states.
-const TEST_UID: u32 = 1234;
-
-/// The group that the tests' AUTH_SYS credential states.
-const TEST_GID: u32 = 5678;
+/// The user and the group that the tests' AUTH_SYS credential states.
+const TEST_IDENTITY: UnixIdentity = UnixIdentity {
+    uid: 1234,
+    gid: 5678,
+};
 
 /// A timeout that no probe of a healthy test reaches.
 const LONG_TIMEOUT: Duration = Duration::from_secs(5);
@@ -93,8 +93,13 @@ fn settings(address: SocketAddr) -> ProberSettings {
 /// Settings for the fake server's one export, with its MOUNT service found
 /// in the way `mount_port` says.
 fn export_settings(mount_port: MountPort) -> ExportSettings {
-    let auth_sys = AuthSys::try_new(1, "test-client".to_string(), TEST_UID, TEST_GID)
-        .expect("the machine name is short");
+    let auth_sys = AuthSys::try_new(
+        1,
+        "test-client".to_string(),
+        TEST_IDENTITY.uid,
+        TEST_IDENTITY.gid,
+    )
+    .expect("the machine name is short");
     ExportSettings {
         path: ExportPath::try_new(EXPORT_PATH).expect("the export path is valid"),
         mount_port,
@@ -493,12 +498,12 @@ fn getattr_shares_the_connection_and_is_sent_half_an_interval_after_null() {
         );
         // GETATTR states who is asking. NULL does not.
         assert_eq!(call.credential_flavor, AUTH_FLAVOR_SYS);
-        assert_eq!(call.user_and_group, Some((TEST_UID, TEST_GID)));
-        assert_eq!(call.connection, null_calls[0].connection);
+        assert_eq!(call.identity, Some(TEST_IDENTITY));
+        assert_eq!(call.connection_index, null_calls[0].connection_index);
     }
     for call in &null_calls {
         assert_eq!(call.credential_flavor, AUTH_FLAVOR_NONE);
-        assert_eq!(call.connection, null_calls[0].connection);
+        assert_eq!(call.connection_index, null_calls[0].connection_index);
     }
 }
 
@@ -988,8 +993,8 @@ fn the_root_handle_is_fetched_through_the_port_mapper_and_the_mount_is_undone() 
         ]
     );
     assert_eq!(calls[0].credential_flavor, AUTH_FLAVOR_NONE);
-    assert_eq!(calls[1].user_and_group, Some((TEST_UID, TEST_GID)));
-    assert_eq!(calls[2].user_and_group, Some((TEST_UID, TEST_GID)));
+    assert_eq!(calls[1].identity, Some(TEST_IDENTITY));
+    assert_eq!(calls[2].identity, Some(TEST_IDENTITY));
 }
 
 #[test]
@@ -1395,12 +1400,15 @@ fn the_command_probes_an_export_and_prints_three_layers() {
             (MOUNT_PROGRAM, MOUNT_PROCEDURE_UMNT),
         ]
     );
-    let current_user_and_group = Some((current_id("-u"), current_id("-g")));
-    assert_eq!(calls[0].user_and_group, current_user_and_group);
+    let current_identity = Some(UnixIdentity {
+        uid: current_id("-u"),
+        gid: current_id("-g"),
+    });
+    assert_eq!(calls[0].identity, current_identity);
     let getattr_calls = nfs_calls(&calls, NFS_PROCEDURE_GETATTR);
     assert_eq!(getattr_calls.len(), 20);
     for call in &getattr_calls {
-        assert_eq!(call.user_and_group, current_user_and_group);
+        assert_eq!(call.identity, current_identity);
     }
     assert_eq!(nfs_calls(&calls, NFS_PROCEDURE_NULL).len(), 20);
 }

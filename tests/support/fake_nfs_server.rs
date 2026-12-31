@@ -149,12 +149,21 @@ pub struct ReceivedCall {
     pub procedure: u32,
     /// The `auth_flavor` of the call's credential.
     pub credential_flavor: u32,
-    /// The user id and the group id, in this order, that an AUTH_SYS
-    /// credential states. `None` for a credential of another flavor.
-    pub user_and_group: Option<(u32, u32)>,
+    /// Who an AUTH_SYS credential says is calling. `None` for a credential
+    /// of another flavor.
+    pub identity: Option<UnixIdentity>,
     /// Which connection the call arrived on, counting accepted connections
     /// from zero.
-    pub connection: usize,
+    pub connection_index: usize,
+}
+
+/// The user and the group that an AUTH_SYS credential states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnixIdentity {
+    /// The user id.
+    pub uid: u32,
+    /// The group id.
+    pub gid: u32,
 }
 
 /// A running fake server. Its threads live until the test process exits.
@@ -384,8 +393,8 @@ fn log_call(call: &Call, received_at: Instant, context: &ConnectionContext) {
         program: call.program,
         procedure: call.procedure,
         credential_flavor: call.credential_flavor,
-        user_and_group: call.user_and_group,
-        connection: context.connection_index,
+        identity: call.identity,
+        connection_index: context.connection_index,
     };
     // The test may have stopped listening to the log. The server keeps
     // serving regardless.
@@ -429,7 +438,7 @@ struct Call<'record> {
     version: u32,
     procedure: u32,
     credential_flavor: u32,
-    user_and_group: Option<(u32, u32)>,
+    identity: Option<UnixIdentity>,
     arguments: &'record [u8],
 }
 
@@ -486,8 +495,8 @@ fn decode_call(record: &[u8]) -> Result<Call<'_>, CallDecodeError> {
     let credential_body = reader.read_opaque(MAX_AUTH_BODY_LENGTH)?;
     let _verifier_flavor = reader.read_u32()?;
     let _verifier_body = reader.read_opaque(MAX_AUTH_BODY_LENGTH)?;
-    let user_and_group = if credential_flavor == AUTH_FLAVOR_SYS {
-        Some(decode_user_and_group(credential_body)?)
+    let identity = if credential_flavor == AUTH_FLAVOR_SYS {
+        Some(decode_identity(credential_body)?)
     } else {
         None
     };
@@ -497,20 +506,20 @@ fn decode_call(record: &[u8]) -> Result<Call<'_>, CallDecodeError> {
         version,
         procedure,
         credential_flavor,
-        user_and_group,
+        identity,
         arguments: reader.remaining(),
     })
 }
 
-/// Decodes the user id and the group id, in this order, from the body of an
-/// AUTH_SYS credential (RFC 5531 appendix A).
-fn decode_user_and_group(credential_body: &[u8]) -> Result<(u32, u32), XdrError> {
+/// Decodes the user and the group from the body of an AUTH_SYS credential
+/// (RFC 5531 appendix A).
+fn decode_identity(credential_body: &[u8]) -> Result<UnixIdentity, XdrError> {
     let mut reader = XdrReader::new(credential_body);
     let _stamp = reader.read_u32()?;
     let _machine_name = reader.read_opaque(MAX_MACHINE_NAME_LENGTH)?;
     let uid = reader.read_u32()?;
     let gid = reader.read_u32()?;
-    Ok((uid, gid))
+    Ok(UnixIdentity { uid, gid })
 }
 
 /// Builds the reply message to `call`, without its record mark.

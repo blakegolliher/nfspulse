@@ -221,6 +221,25 @@ fn split_at_positions(
     }
 }
 
+/// Returns what a cell with the given fill shows when there is no color.
+///
+/// Without color a cell can show one part only, so it shows the part that
+/// covers more of it. The graph then has one level per row instead of
+/// eight.
+fn fill_without_color(fill: CellFill) -> CellFill {
+    match fill {
+        CellFill::Whole(part) => CellFill::Whole(part),
+        CellFill::Split {
+            lower,
+            upper,
+            lower_eighths,
+        } => {
+            let lower_covers_more = f64::from(lower_eighths) >= EIGHTHS / 2.0;
+            CellFill::Whole(if lower_covers_more { lower } else { upper })
+        }
+    }
+}
+
 /// Draws the columns into `area`, the oldest at the left edge, one cell wide
 /// each. `scale` says which latencies the bottom and the top of the area
 /// stand for.
@@ -248,13 +267,13 @@ fn render_column(
 ) {
     let baseline_y = area.bottom() - 1;
 
-    render_bands(area, x, buffer, column, scale, theme);
+    let rows_shown = render_bands(area, x, buffer, column, scale, theme);
 
-    // A column that has a latency, but one too small for the scale to show,
-    // would be empty and say that there is no data. It gets the smallest
-    // mark there is.
-    if let Some(lowest_segment) = column.segments.first()
-        && lowest_cell_is_empty(column, area.height, scale)
+    // A column that has a latency, but one too small to show a band in any
+    // cell, would be empty and say that there is no data. It gets the
+    // smallest mark there is.
+    if rows_shown == 0
+        && let Some(lowest_segment) = column.segments.first()
     {
         paint_smallest_mark(buffer, x, baseline_y, lowest_segment.band, theme);
     }
@@ -273,6 +292,9 @@ fn render_column(
 
 /// Draws the bands of one column: for each row of `area`, what
 /// [`choose_fill`] makes of the parts in that cell.
+///
+/// Returns in how many rows the column shows a band. The bands stand on
+/// one another without a gap, so these are the lowest rows of the area.
 fn render_bands(
     area: Rect,
     x: u16,
@@ -280,20 +302,21 @@ fn render_bands(
     column: &Column,
     scale: Scale,
     theme: &Theme,
-) {
+) -> u16 {
+    let mut rows_shown: u16 = 0;
     for row in 0..area.height {
         let coverage = cell_coverage(column, row, area.height, scale);
-        let fill = choose_fill(&coverage);
+        let mut fill = choose_fill(&coverage);
+        if theme.is_monochrome() {
+            fill = fill_without_color(fill);
+        }
         let y = area.bottom() - 1 - row;
         paint_fill(buffer, x, y, fill, theme);
+        if fill != CellFill::Whole(CellPart::Background) {
+            rows_shown = row + 1;
+        }
     }
-}
-
-/// Returns true if [`choose_fill`] leaves the lowest cell of the column to
-/// the background. The cells above it are then background as well.
-fn lowest_cell_is_empty(column: &Column, rows: u16, scale: Scale) -> bool {
-    let lowest_fill = choose_fill(&cell_coverage(column, 0, rows, scale));
-    lowest_fill == CellFill::Whole(CellPart::Background)
+    rows_shown
 }
 
 /// Returns the row, counted from the bottom, for the mark of an unanswered
@@ -340,6 +363,9 @@ fn paint_whole_cell(buffer: &mut Buffer, x: u16, y: u16, band: Band, theme: &The
 
 /// Paints a cell that two parts share: the block as high as the lower part,
 /// in that part's color, on the color of the upper part.
+///
+/// Only a display with color has such cells. Without color,
+/// [`fill_without_color`] has made every cell whole before it is painted.
 fn paint_split_cell(
     buffer: &mut Buffer,
     x: u16,
@@ -349,18 +375,6 @@ fn paint_split_cell(
     lower_eighths: u8,
     theme: &Theme,
 ) {
-    if theme.is_monochrome() {
-        // Without color a cell can show one part only, so it shows the one
-        // that covers more of it. The graph then has one level per row
-        // instead of eight.
-        let lower_covers_more = f64::from(lower_eighths) >= EIGHTHS / 2.0;
-        let shown = if lower_covers_more { lower } else { upper };
-        if let CellPart::Band(band) = shown {
-            set_cell(buffer, x, y, Theme::band_shade(band), Style::new());
-        }
-        return;
-    }
-
     let mut style = Style::new();
     if let CellPart::Band(band) = lower {
         style = style.fg(theme.band_color(band));
@@ -683,6 +697,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn without_color_a_split_cell_shows_the_part_that_covers_more() {
+        let split = |lower_eighths: u8| CellFill::Split {
+            lower: NETWORK,
+            upper: BACKGROUND,
+            lower_eighths,
+        };
+        assert_eq!(fill_without_color(split(3)), CellFill::Whole(BACKGROUND));
+        // Of two halves the lower one is shown.
+        assert_eq!(fill_without_color(split(4)), CellFill::Whole(NETWORK));
+        assert_eq!(fill_without_color(split(7)), CellFill::Whole(NETWORK));
+        assert_eq!(
+            fill_without_color(CellFill::Whole(RPC)),
+            CellFill::Whole(RPC)
+        );
+    }
+
     // The drawn cells.
 
     #[test]
@@ -853,6 +884,28 @@ mod tests {
             assert_eq!(cell.fg, Color::Reset);
             assert_eq!(cell.bg, Color::Reset);
         }
+    }
+
+    #[test]
+    fn without_color_a_column_that_covers_less_than_half_a_cell_is_still_visible() {
+        // Three rows of 500. The columns cover 0.07, 0.2 and 0.43 of the
+        // lowest row. With color each is a low block. Without color a cell
+        // shows a band only if the band covers about half of it or more, so
+        // none of these has a cell to show. A blank column would claim
+        // there is no data.
+        let buffer = draw(
+            &[
+                column(&[(Band::Network, 35)]),
+                column(&[(Band::Network, 60), (Band::Rpc, 40)]),
+                column(&[(Band::Rpc, 215)]),
+            ],
+            3,
+            1500,
+            ColorMode::Monochrome,
+        );
+        assert_eq!(symbols_from_the_bottom(&buffer, 0), ["░", " ", " "]);
+        assert_eq!(symbols_from_the_bottom(&buffer, 1), ["░", " ", " "]);
+        assert_eq!(symbols_from_the_bottom(&buffer, 2), ["▒", " ", " "]);
     }
 
     #[test]

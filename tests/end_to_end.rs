@@ -94,30 +94,37 @@ fn export_settings(mount_port: MountPort) -> ExportSettings {
     }
 }
 
-fn root_handle_of_the_export() -> Option<FileHandle> {
-    Some(FileHandle::try_new(&ROOT_HANDLE).expect("the root handle is short"))
+fn root_handle_of_the_export() -> FileHandle {
+    FileHandle::try_new(&ROOT_HANDLE).expect("the root handle is short")
 }
 
-fn connect(address: SocketAddr) -> Option<TcpStream> {
-    let stream = connection::connect(address, LONG_TIMEOUT, SourcePort::Ephemeral)
-        .expect("the fake server accepts connections");
-    Some(stream)
+fn connect(address: SocketAddr) -> TcpStream {
+    connection::connect(address, LONG_TIMEOUT, SourcePort::Ephemeral)
+        .expect("the fake server accepts connections")
 }
 
-/// Starts a prober on a connection that is already open, as `probing::start` does.
-/// If the settings name an export, the prober is given its root handle.
-fn start_prober(settings: ProberSettings) -> Receiver<Event> {
-    let connection = connect(settings.address);
-    start_prober_with(settings, connection)
-}
-
-fn start_prober_with(settings: ProberSettings, connection: Option<TcpStream>) -> Receiver<Event> {
-    let root_handle = match (&settings.export, &connection) {
-        (Some(_), Some(_)) => root_handle_of_the_export(),
-        _ => None,
+/// Runs a prober until it is finished and returns everything it reported.
+///
+/// The prober starts on a connection that is already open, as
+/// `probing::start` arranges for an endpoint in reach. If the settings name
+/// an export, it is given the root handle as well.
+fn run_prober(settings: ProberSettings) -> Vec<Event> {
+    let stream = connect(settings.address);
+    let root_handle = if settings.export.is_some() {
+        Some(root_handle_of_the_export())
+    } else {
+        None
     };
     let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || prober::run(settings, connection, root_handle, sender));
+    thread::spawn(move || prober::run(settings, Some(stream), root_handle, sender));
+    collect_events(&receiver, 1)
+}
+
+/// Starts a prober that has neither a connection nor a root handle, as
+/// `probing::start` does for an endpoint that is out of reach.
+fn start_prober_without_connection(settings: ProberSettings) -> Receiver<Event> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || prober::run(settings, None, None, sender));
     receiver
 }
 
@@ -189,14 +196,15 @@ fn run_all_probes(prober_settings: ProberSettings, handshake_count: u64) -> Vec<
         timeout: LONG_TIMEOUT,
         count: Some(handshake_count),
     };
-    let connection = connect(prober_settings.address);
-    let root_handle = match prober_settings.export {
-        Some(_) => root_handle_of_the_export(),
-        None => None,
+    let stream = connect(prober_settings.address);
+    let root_handle = if prober_settings.export.is_some() {
+        Some(root_handle_of_the_export())
+    } else {
+        None
     };
     let (sender, receiver) = mpsc::channel();
     let prober_events = sender.clone();
-    thread::spawn(move || prober::run(prober_settings, connection, root_handle, prober_events));
+    thread::spawn(move || prober::run(prober_settings, Some(stream), root_handle, prober_events));
     thread::spawn(move || handshake::run(&handshake_settings, &sender));
     collect_events(&receiver, 2)
 }
@@ -262,7 +270,7 @@ impl ClosedPort {
 #[test]
 fn null_probes_are_sent_with_auth_none_and_answered() {
     let server = FakeNfsServer::start(Behavior::default());
-    let events = collect_events(&start_prober(settings(server.address())), 1);
+    let events = run_prober(settings(server.address()));
     let samples = samples_of(&events, ProbeKind::Null);
 
     assert_eq!(samples.len(), 5);
@@ -290,7 +298,7 @@ fn a_delay_in_the_server_shows_in_the_latency() {
         null_delay: delay,
         ..Behavior::default()
     });
-    let events = collect_events(&start_prober(settings(server.address())), 1);
+    let events = run_prober(settings(server.address()));
     let samples = samples_of(&events, ProbeKind::Null);
 
     assert_eq!(samples.len(), 5);
@@ -310,7 +318,7 @@ fn replies_split_into_fragments_and_across_reads_are_reassembled() {
         fragment_replies: true,
         ..Behavior::default()
     });
-    let events = collect_events(&start_prober(settings(server.address())), 1);
+    let events = run_prober(settings(server.address()));
     let samples = samples_of(&events, ProbeKind::Null);
 
     assert_eq!(samples.len(), 5);
@@ -328,14 +336,11 @@ fn a_reply_slower_than_the_timeout_is_lost_and_stays_lost() {
         null_delay: Duration::from_millis(200),
         ..Behavior::default()
     });
-    let events = collect_events(
-        &start_prober(ProberSettings {
-            timeout: Duration::from_millis(50),
-            count: Some(30),
-            ..settings(server.address())
-        }),
-        1,
-    );
+    let events = run_prober(ProberSettings {
+        timeout: Duration::from_millis(50),
+        count: Some(30),
+        ..settings(server.address())
+    });
     let samples = samples_of(&events, ProbeKind::Null);
 
     assert_eq!(
@@ -445,14 +450,11 @@ fn replies_in_a_different_order_are_matched_by_xid() {
         slow_null_delay: Some(slow_delay),
         ..Behavior::default()
     });
-    let events = collect_events(
-        &start_prober(ProberSettings {
-            interval: Duration::from_millis(20),
-            count: Some(10),
-            ..settings(server.address())
-        }),
-        1,
-    );
+    let events = run_prober(ProberSettings {
+        interval: Duration::from_millis(20),
+        count: Some(10),
+        ..settings(server.address())
+    });
     let samples = samples_of(&events, ProbeKind::Null);
 
     assert_eq!(samples.len(), 10);
@@ -479,14 +481,11 @@ fn a_closed_connection_loses_its_probes_and_is_reopened() {
         close_after_calls: Some(5),
         ..Behavior::default()
     });
-    let events = collect_events(
-        &start_prober(ProberSettings {
-            interval: Duration::from_millis(20),
-            count: Some(60),
-            ..settings(server.address())
-        }),
-        1,
-    );
+    let events = run_prober(ProberSettings {
+        interval: Duration::from_millis(20),
+        count: Some(60),
+        ..settings(server.address())
+    });
     let samples = samples_of(&events, ProbeKind::Null);
 
     assert_eq!(samples.len(), 60, "every scheduled probe must be reported");
@@ -530,17 +529,12 @@ fn an_unreachable_endpoint_loses_every_probe_and_still_finishes() {
     let closed_port = ClosedPort::reserve();
     let address = closed_port.address;
     let run_started = Instant::now();
-    let events = collect_events(
-        &start_prober_with(
-            ProberSettings {
-                interval: Duration::from_millis(20),
-                count: Some(10),
-                ..settings(address)
-            },
-            None,
-        ),
-        1,
-    );
+    let receiver = start_prober_without_connection(ProberSettings {
+        interval: Duration::from_millis(20),
+        count: Some(10),
+        ..settings(address)
+    });
+    let events = collect_events(&receiver, 1);
     let samples = samples_of(&events, ProbeKind::Null);
 
     assert_eq!(samples.len(), 10);
@@ -564,15 +558,12 @@ fn probes_behind_schedule_are_sent_at_once_and_counted_as_late() {
     // 100 to 20 ms the moment the prober begins. That is what a client short
     // of CPU looks like.
     let server = FakeNfsServer::start(Behavior::default());
-    let events = collect_events(
-        &start_prober(ProberSettings {
-            start: Instant::now() - Duration::from_millis(100),
-            interval: Duration::from_millis(20),
-            count: Some(10),
-            ..settings(server.address())
-        }),
-        1,
-    );
+    let events = run_prober(ProberSettings {
+        start: Instant::now() - Duration::from_millis(100),
+        interval: Duration::from_millis(20),
+        count: Some(10),
+        ..settings(server.address())
+    });
     let samples = samples_of(&events, ProbeKind::Null);
 
     assert_eq!(samples.len(), 10);
@@ -625,16 +616,13 @@ fn an_endpoints_first_offset_delays_every_one_of_its_probes() {
     let interval = Duration::from_millis(40);
     let first_offset = Duration::from_millis(30);
     let start = Instant::now() + START_DELAY;
-    let events = collect_events(
-        &start_prober(ProberSettings {
-            start,
-            first_offset,
-            interval,
-            count: Some(5),
-            ..settings(server.address())
-        }),
-        1,
-    );
+    let events = run_prober(ProberSettings {
+        start,
+        first_offset,
+        interval,
+        count: Some(5),
+        ..settings(server.address())
+    });
 
     let samples = samples_of(&events, ProbeKind::Null);
     assert_eq!(samples.len(), 5);
@@ -816,16 +804,13 @@ fn getattr_shares_the_connection_and_is_sent_half_an_interval_after_null() {
     let interval = Duration::from_millis(40);
     let start = Instant::now() + START_DELAY;
     let mount_port = MountPort::Fixed(server.address().port());
-    let events = collect_events(
-        &start_prober(ProberSettings {
-            start,
-            interval,
-            count: Some(10),
-            export: Some(export_settings(mount_port)),
-            ..settings(server.address())
-        }),
-        1,
-    );
+    let events = run_prober(ProberSettings {
+        start,
+        interval,
+        count: Some(10),
+        export: Some(export_settings(mount_port)),
+        ..settings(server.address())
+    });
 
     let getattr_samples = samples_of(&events, ProbeKind::Getattr);
     assert_eq!(getattr_samples.len(), 10);
@@ -872,13 +857,10 @@ fn a_failed_getattr_is_an_error_reply_and_has_no_latency() {
         ..Behavior::default()
     });
     let mount_port = MountPort::Fixed(server.address().port());
-    let events = collect_events(
-        &start_prober(ProberSettings {
-            export: Some(export_settings(mount_port)),
-            ..settings(server.address())
-        }),
-        1,
-    );
+    let events = run_prober(ProberSettings {
+        export: Some(export_settings(mount_port)),
+        ..settings(server.address())
+    });
 
     let getattr_samples = samples_of(&events, ProbeKind::Getattr);
     assert_eq!(getattr_samples.len(), 5);
@@ -985,15 +967,12 @@ fn an_endpoint_that_comes_up_later_is_asked_for_its_root_handle_then() {
     // nor a file handle. The server appears 400 ms later.
     let closed_port = ClosedPort::reserve();
     let address = closed_port.address;
-    let receiver = start_prober_with(
-        ProberSettings {
-            interval: Duration::from_millis(20),
-            count: Some(100),
-            export: Some(export_settings(MountPort::Fixed(address.port()))),
-            ..settings(address)
-        },
-        None,
-    );
+    let receiver = start_prober_without_connection(ProberSettings {
+        interval: Duration::from_millis(20),
+        count: Some(100),
+        export: Some(export_settings(MountPort::Fixed(address.port()))),
+        ..settings(address)
+    });
     thread::sleep(Duration::from_millis(400));
     let server = closed_port.open(Behavior::default());
     let events = collect_events(&receiver, 1);
@@ -1038,17 +1017,12 @@ fn a_run_ends_when_the_connection_comes_up_after_its_last_probe_was_due() {
         }),
         ..Behavior::default()
     });
-    let events = collect_events(
-        &start_prober_with(
-            ProberSettings {
-                count: Some(2),
-                export: Some(export_settings(MountPort::Fixed(server.address().port()))),
-                ..settings(server.address())
-            },
-            None,
-        ),
-        1,
-    );
+    let receiver = start_prober_without_connection(ProberSettings {
+        count: Some(2),
+        export: Some(export_settings(MountPort::Fixed(server.address().port()))),
+        ..settings(server.address())
+    });
+    let events = collect_events(&receiver, 1);
 
     for kind in [ProbeKind::Null, ProbeKind::Getattr] {
         let samples = samples_of(&events, kind);
@@ -1059,6 +1033,14 @@ fn a_run_ends_when_the_connection_comes_up_after_its_last_probe_was_due() {
     }
     assert_eq!(link_states_of(&events), [LinkState::Down, LinkState::Up]);
     assert!(matches!(events.last(), Some(Event::Finished { .. })));
+}
+
+/// Runs the nfspulse binary with `arguments` and waits for it to end.
+fn nfspulse(arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_nfspulse"))
+        .args(arguments)
+        .output()
+        .expect("the nfspulse binary runs")
 }
 
 /// Returns the columns of the summary row for one kind of probe.
@@ -1074,18 +1056,15 @@ fn summary_row<'text>(stdout: &'text str, probe: &str) -> Vec<&'text str> {
 fn the_command_prints_a_summary_of_both_probes() {
     let server = FakeNfsServer::start(Behavior::default());
     let port = server.address().port().to_string();
-    let output = Command::new(env!("CARGO_BIN_EXE_nfspulse"))
-        .args([
-            "--count",
-            "5",
-            "--interval",
-            "10",
-            "--port",
-            &port,
-            "127.0.0.1",
-        ])
-        .output()
-        .expect("the nfspulse binary runs");
+    let output = nfspulse(&[
+        "--count",
+        "5",
+        "--interval",
+        "10",
+        "--port",
+        &port,
+        "127.0.0.1",
+    ]);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1135,18 +1114,19 @@ fn current_id(flag: &str) -> u32 {
 /// type, 10 ms apart.
 fn run_command_with_export(server: &FakeNfsServer) -> Output {
     let port = server.address().port().to_string();
-    Command::new(env!("CARGO_BIN_EXE_nfspulse"))
-        .args([
-            "--export",
-            EXPORT_PATH,
-            "--mount-port",
-            &port,
-            "--port",
-            &port,
-        ])
-        .args(["--count", "20", "--interval", "10", "127.0.0.1"])
-        .output()
-        .expect("the nfspulse binary runs")
+    nfspulse(&[
+        "--export",
+        EXPORT_PATH,
+        "--mount-port",
+        &port,
+        "--port",
+        &port,
+        "--count",
+        "20",
+        "--interval",
+        "10",
+        "127.0.0.1",
+    ])
 }
 
 #[test]
@@ -1225,19 +1205,16 @@ fn the_command_probes_several_endpoints_at_once() {
     let second_server = FakeNfsServer::start_at(second_address, Behavior::default());
 
     let port = port.to_string();
-    let output = Command::new(env!("CARGO_BIN_EXE_nfspulse"))
-        .args([
-            "--count",
-            "5",
-            "--interval",
-            "10",
-            "--port",
-            &port,
-            "127.0.0.1",
-            "127.0.0.2",
-        ])
-        .output()
-        .expect("the nfspulse binary runs");
+    let output = nfspulse(&[
+        "--count",
+        "5",
+        "--interval",
+        "10",
+        "--port",
+        &port,
+        "127.0.0.1",
+        "127.0.0.2",
+    ]);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success());
@@ -1262,18 +1239,15 @@ fn the_command_probes_several_endpoints_at_once() {
 fn the_command_reports_a_dead_endpoint_as_lost_probes() {
     let closed_port = ClosedPort::reserve();
     let port = closed_port.address.port().to_string();
-    let output = Command::new(env!("CARGO_BIN_EXE_nfspulse"))
-        .args([
-            "--count",
-            "3",
-            "--interval",
-            "10",
-            "--port",
-            &port,
-            "127.0.0.1",
-        ])
-        .output()
-        .expect("the nfspulse binary runs");
+    let output = nfspulse(&[
+        "--count",
+        "3",
+        "--interval",
+        "10",
+        "--port",
+        &port,
+        "127.0.0.1",
+    ]);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1330,18 +1304,20 @@ fn the_command_writes_one_json_object_for_each_second() {
     let port = server.address().port().to_string();
     // 25 probes of each type at 100 ms: ten in each of the first two
     // seconds and five in the third.
-    let output = Command::new(env!("CARGO_BIN_EXE_nfspulse"))
-        .args([
-            "--export",
-            EXPORT_PATH,
-            "--mount-port",
-            &port,
-            "--port",
-            &port,
-        ])
-        .args(["--json", "--count", "25", "--interval", "100", "127.0.0.1"])
-        .output()
-        .expect("the nfspulse binary runs");
+    let output = nfspulse(&[
+        "--export",
+        EXPORT_PATH,
+        "--mount-port",
+        &port,
+        "--port",
+        &port,
+        "--json",
+        "--count",
+        "25",
+        "--interval",
+        "100",
+        "127.0.0.1",
+    ]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "nfspulse failed: {stderr}");
 
@@ -1388,19 +1364,16 @@ fn the_command_writes_one_json_object_for_each_second() {
 fn the_json_of_a_dead_endpoint_counts_lost_probes_and_has_no_latency() {
     let closed_port = ClosedPort::reserve();
     let port = closed_port.address.port().to_string();
-    let output = Command::new(env!("CARGO_BIN_EXE_nfspulse"))
-        .args([
-            "--json",
-            "--count",
-            "3",
-            "--interval",
-            "10",
-            "--port",
-            &port,
-        ])
-        .arg("127.0.0.1")
-        .output()
-        .expect("the nfspulse binary runs");
+    let output = nfspulse(&[
+        "--json",
+        "--count",
+        "3",
+        "--interval",
+        "10",
+        "--port",
+        &port,
+        "127.0.0.1",
+    ]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),

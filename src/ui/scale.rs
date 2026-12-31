@@ -174,6 +174,11 @@ impl Scale {
 
     /// Returns where `latency` lies between the bottom of the graph, 0, and
     /// its top, 1. A latency beyond either end lies at that end.
+    ///
+    /// The functions above return no scale whose top is zero, or whose top
+    /// is not above its bottom. The fields are public, though, so such a
+    /// scale can be built. Every latency then lies at the bottom, so that
+    /// drawing with it does not divide by zero.
     pub fn position(self, latency: Duration) -> f64 {
         let position = match self {
             Self::Linear { top } => {
@@ -183,22 +188,34 @@ impl Scale {
                 latency.as_secs_f64() / top.as_secs_f64()
             }
             Self::Logarithmic { bottom, top } => {
-                if latency <= bottom || top <= bottom || bottom.is_zero() {
+                let has_no_range = bottom.is_zero() || top <= bottom;
+                // Zero has no logarithm, and nothing else below the bottom
+                // has a place on the scale either.
+                if has_no_range || latency <= bottom {
                     return 0.0;
                 }
-                let decades = (top.as_secs_f64() / bottom.as_secs_f64()).log10();
-                (latency.as_secs_f64() / bottom.as_secs_f64()).log10() / decades
+                let span_in_powers_of_ten = (top.as_secs_f64() / bottom.as_secs_f64()).log10();
+                (latency.as_secs_f64() / bottom.as_secs_f64()).log10() / span_in_powers_of_ten
             }
         };
         position.clamp(0.0, 1.0)
     }
 
     /// Returns the latency that lies at `position` between the bottom of
-    /// the graph, 0, and its top, 1.
+    /// the graph, 0, and its top, 1. A position beyond either end gives the
+    /// latency at that end.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `position` is not a number.
     pub fn latency_at(self, position: f64) -> Duration {
+        assert!(!position.is_nan(), "a position must be a number");
+        let position = position.clamp(0.0, 1.0);
         match self {
             Self::Linear { top } => top.mul_f64(position),
             Self::Logarithmic { bottom, top } => {
+                // A bottom of zero has no ratio to the top. Only a scale
+                // that was built by hand has one; see `Scale::position`.
                 if bottom.is_zero() {
                     return Duration::ZERO;
                 }
@@ -361,8 +378,6 @@ mod tests {
         assert_close(scale.position(micros(500)), 0.25);
         assert_close(scale.position(Duration::from_millis(2)), 1.0);
         assert_close(scale.position(Duration::from_millis(9)), 1.0);
-        assert_eq!(scale.latency_at(0.25), micros(500));
-        assert_eq!(scale.latency_at(0.0), Duration::ZERO);
     }
 
     #[test]
@@ -420,10 +435,48 @@ mod tests {
         assert_close(scale.position(micros(3)), 0.0);
         assert_close(scale.position(Duration::ZERO), 0.0);
         assert_close(scale.position(Duration::from_secs(1)), 1.0);
+    }
 
-        assert_eq!(scale.latency_at(0.0), micros(10));
-        assert_eq!(scale.latency_at(0.5), micros(100));
-        assert_eq!(scale.latency_at(1.0), Duration::from_millis(1));
+    #[test]
+    fn the_latency_at_a_position_is_the_reverse_of_the_position_of_a_latency() {
+        let linear = Scale::Linear {
+            top: Duration::from_millis(2),
+        };
+        assert_eq!(linear.latency_at(0.0), Duration::ZERO);
+        assert_eq!(linear.latency_at(0.25), micros(500));
+
+        let logarithmic = Scale::Logarithmic {
+            bottom: micros(10),
+            top: Duration::from_millis(1),
+        };
+        assert_eq!(logarithmic.latency_at(0.0), micros(10));
+        assert_eq!(logarithmic.latency_at(0.5), micros(100));
+        assert_eq!(logarithmic.latency_at(1.0), Duration::from_millis(1));
+    }
+
+    #[test]
+    fn a_position_beyond_either_end_gives_the_latency_at_that_end() {
+        let linear = Scale::Linear {
+            top: Duration::from_millis(2),
+        };
+        assert_eq!(linear.latency_at(-0.5), Duration::ZERO);
+        assert_eq!(linear.latency_at(1.5), Duration::from_millis(2));
+
+        let logarithmic = Scale::Logarithmic {
+            bottom: micros(10),
+            top: Duration::from_millis(1),
+        };
+        assert_eq!(logarithmic.latency_at(-0.5), micros(10));
+        assert_eq!(logarithmic.latency_at(1.5), Duration::from_millis(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "a position must be a number")]
+    fn a_position_that_is_not_a_number_has_no_latency() {
+        let scale = Scale::Linear {
+            top: Duration::from_millis(2),
+        };
+        scale.latency_at(f64::NAN);
     }
 
     #[test]
@@ -434,11 +487,28 @@ mod tests {
             top: Duration::ZERO,
         };
         assert_close(flat.position(micros(5)), 0.0);
+
         let upside_down = Scale::Logarithmic {
             bottom: micros(100),
             top: micros(10),
         };
         assert_close(upside_down.position(micros(50)), 0.0);
+
+        let from_zero = Scale::Logarithmic {
+            bottom: Duration::ZERO,
+            top: Duration::from_millis(1),
+        };
+        assert_close(from_zero.position(micros(50)), 0.0);
+    }
+
+    #[test]
+    fn a_logarithmic_scale_with_a_bottom_of_zero_has_no_latency_but_zero() {
+        // The ratio of the top to such a bottom cannot be computed.
+        let from_zero = Scale::Logarithmic {
+            bottom: Duration::ZERO,
+            top: Duration::from_millis(1),
+        };
+        assert_eq!(from_zero.latency_at(0.5), Duration::ZERO);
     }
 
     #[test]

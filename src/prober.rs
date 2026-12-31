@@ -277,14 +277,16 @@ impl Prober {
     fn probe_until_finished(&mut self) -> Result<(), ReceiverGone> {
         self.report_link_state()?;
         loop {
+            self.reconnect_if_due()?;
             self.send_due_probes()?;
             self.expire_overdue_probes()?;
+            // Nothing may use up a slot between this check and the wait
+            // below: the wait counts on something still being due.
             if self.is_finished() {
                 return self.emit(Event::Finished {
                     endpoint: self.settings.endpoint,
                 });
             }
-            self.reconnect_if_due()?;
             self.wait_for_replies()?;
         }
     }
@@ -426,7 +428,7 @@ impl Prober {
             Ok(opened) => {
                 self.link = Link::Up(opened.connection);
                 self.report_link_state()?;
-                self.note("connected again".to_string())?;
+                self.note("connected".to_string())?;
                 match opened.unmount_failure {
                     Some(failure) => self.note(failure),
                     None => Ok(()),

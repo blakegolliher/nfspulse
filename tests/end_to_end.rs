@@ -1023,6 +1023,43 @@ fn an_endpoint_that_comes_up_later_is_asked_for_its_root_handle_then() {
     );
 }
 
+#[test]
+fn a_run_ends_when_the_connection_comes_up_after_its_last_probe_was_due() {
+    // The prober starts without a connection. Connecting includes fetching
+    // the root handle, and the server holds every reply back until all four
+    // probes of the run have come due. The probes are lost, the connection
+    // then comes up with nothing left to send, and the run must still end.
+    let last_probe_due = START_DELAY + Duration::from_millis(15);
+    let server = FakeNfsServer::start(Behavior {
+        stall: Some(Stall {
+            begins: Instant::now(),
+            ends: Instant::now() + last_probe_due + Duration::from_millis(200),
+        }),
+        ..Behavior::default()
+    });
+    let events = collect_events(
+        &start_prober_with(
+            ProberSettings {
+                count: Some(2),
+                export: Some(export_settings(MountPort::Fixed(server.address().port()))),
+                ..settings(server.address())
+            },
+            None,
+        ),
+        1,
+    );
+
+    for kind in [ProbeKind::Null, ProbeKind::Getattr] {
+        let samples = samples_of(&events, kind);
+        assert_eq!(samples.len(), 2, "every {kind:?} probe is reported");
+        for sample in &samples {
+            assert_eq!(sample.outcome, ProbeOutcome::Lost);
+        }
+    }
+    assert_eq!(link_states_of(&events), [LinkState::Down, LinkState::Up]);
+    assert!(matches!(events.last(), Some(Event::Finished { .. })));
+}
+
 /// Returns the columns of the summary row for one kind of probe.
 fn summary_row<'text>(stdout: &'text str, probe: &str) -> Vec<&'text str> {
     let row = stdout

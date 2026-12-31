@@ -78,15 +78,6 @@ impl HandshakeSettings {
     }
 }
 
-/// Returns how many handshake probes fit in a run of the given length: one
-/// at the start and one for every further [`HANDSHAKE_INTERVAL`] begun.
-pub fn probes_during(run_length: Duration) -> u64 {
-    let intervals_begun = run_length
-        .as_nanos()
-        .div_ceil(HANDSHAKE_INTERVAL.as_nanos());
-    u64::try_from(intervals_begun).unwrap_or(u64::MAX).max(1)
-}
-
 /// Probes the endpoint until the configured number of handshakes has been
 /// made, or until the main thread stops listening.
 pub fn run(settings: &HandshakeSettings, events: &Sender<Event>) {
@@ -176,21 +167,6 @@ mod tests {
     use std::net::TcpListener;
 
     use super::*;
-
-    #[test]
-    fn a_run_always_has_a_handshake_at_its_start() {
-        assert_eq!(probes_during(Duration::ZERO), 1);
-        assert_eq!(probes_during(Duration::from_millis(500)), 1);
-        assert_eq!(probes_during(Duration::from_secs(1)), 1);
-    }
-
-    #[test]
-    fn a_longer_run_has_one_handshake_per_second_begun() {
-        // 100 probes at 100 ms span 10 s: handshakes at 0 s, 1 s, ... 9 s.
-        assert_eq!(probes_during(Duration::from_secs(10)), 10);
-        assert_eq!(probes_during(Duration::from_millis(1001)), 2);
-        assert_eq!(probes_during(Duration::from_millis(2500)), 3);
-    }
 
     #[test]
     fn a_handshake_with_a_listening_port_is_answered() {

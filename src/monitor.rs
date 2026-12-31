@@ -272,7 +272,9 @@ fn start_handshake_probe(
         start: timing.start,
         first_offset: timing.offsets.handshake,
         timeout: plan.timeout,
-        count: plan.count.map(|count| handshake_count(plan, count)),
+        count: plan
+            .count
+            .map(|count| handshake_count(plan.interval, count)),
     };
     let timetable = settings.timetable();
     let events = events.clone();
@@ -283,19 +285,22 @@ fn start_handshake_probe(
     Ok(timetable)
 }
 
-/// Returns how many handshakes go with `count` probes of each RPC type: the
-/// handshakes cover the same stretch of time at their own, slower rate. An
-/// endpoint's offset shifts that stretch as a whole, so the number is the
-/// same for every endpoint.
-fn handshake_count(plan: &ProbePlan, count: u64) -> u64 {
+/// Returns how many handshakes go with `count` probes of each RPC type sent
+/// `interval` apart: the handshakes cover the same stretch of time at their
+/// own, slower rate. An endpoint's offset shifts that stretch as a whole, so
+/// the number is the same for every endpoint.
+fn handshake_count(interval: Duration, count: u64) -> u64 {
+    // Each NULL probe stands for one interval of the run. A GETATTR probe is
+    // sent half an interval after its NULL probe, which is still inside
+    // that interval, so an export does not make the run longer.
     let probes = u32::try_from(count).unwrap_or(u32::MAX);
-    let mut run_length = plan.interval.saturating_mul(probes);
-    if plan.export.is_some() {
-        // The GETATTR probes start half an interval after the NULL probes,
-        // so the last of them is sent that much later.
-        run_length = run_length.saturating_add(plan.interval / 2);
-    }
-    handshake::probes_during(run_length)
+    let run_length = interval.saturating_mul(probes);
+    let handshakes = Timetable {
+        first_offset: Duration::ZERO,
+        interval: handshake::HANDSHAKE_INTERVAL,
+        limit: None,
+    };
+    handshakes.slots_before(run_length)
 }
 
 /// Why the probing threads could not be started.
@@ -335,5 +340,31 @@ impl Error for StartError {
             StartError::Socket(error) => Some(error),
             StartError::Export { source, .. } => Some(source),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INTERVAL: Duration = Duration::from_millis(100);
+
+    #[test]
+    fn a_run_has_one_handshake_for_every_second_it_begins() {
+        // Five probes take half a second, 25 take two and a half.
+        assert_eq!(handshake_count(INTERVAL, 1), 1);
+        assert_eq!(handshake_count(INTERVAL, 5), 1);
+        assert_eq!(handshake_count(INTERVAL, 11), 2);
+        assert_eq!(handshake_count(INTERVAL, 25), 3);
+    }
+
+    #[test]
+    fn a_run_of_whole_seconds_has_no_handshake_after_its_last_probe() {
+        // 100 probes fill ten seconds. The last NULL probe is due after
+        // 9.9 s and the last GETATTR probe after 9.95 s, so a handshake at
+        // 10 s would stand alone in an eleventh second.
+        assert_eq!(handshake_count(INTERVAL, 10), 1);
+        assert_eq!(handshake_count(INTERVAL, 100), 10);
+        assert_eq!(handshake_count(Duration::from_secs(1), 10), 10);
     }
 }

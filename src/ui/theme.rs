@@ -8,6 +8,8 @@
 //! Color is never the only signal on screen. The numbers and the labels say
 //! the same thing in text, and with `NO_COLOR` set each band of the graph is
 //! drawn with a character of its own instead; see [`Theme::band_shade`].
+//! The selected endpoint is told apart without color as well; see
+//! [`SELECTED_FRAME_MODIFIER`] and [`SELECTED_LINE_MODIFIER`].
 //!
 //! The characters that only one module draws are kept in that module: the
 //! blocks of the layer graph, the shades of the heatmap, and the marks in
@@ -15,7 +17,7 @@
 
 use std::env;
 
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
 use crate::history::Band;
@@ -23,6 +25,16 @@ use crate::history::Band;
 /// The mark of a second whose probes went unanswered, and of the row of a
 /// heatmap that counts such probes.
 pub const UNANSWERED_MARK: &str = "×";
+
+/// What the frame of the selected endpoint has that the other frames do
+/// not, besides its thicker lines. Neither needs color, and the color of
+/// the frame stays free to say how the endpoint is.
+pub const SELECTED_FRAME_MODIFIER: Modifier = Modifier::BOLD;
+
+/// What lights up the line of the selected endpoint in a list: the two
+/// colors of each cell change places. That shows on a dark terminal and on
+/// a light one, and needs no color.
+pub const SELECTED_LINE_MODIFIER: Modifier = Modifier::REVERSED;
 
 /// The character that stands for a band in a legend when there is color to
 /// tell the bands apart.

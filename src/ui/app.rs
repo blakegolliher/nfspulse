@@ -844,7 +844,7 @@ mod tests {
             "┌ 127.0.0.3 ▲ rpc slow ───────────────────────────────── p50 0.31  p99 1.10 ms ┐"
         );
         assert!(
-            row_of(&buffer, first_top).starts_with("┌ ▶ 127.0.0.1 ────"),
+            row_of(&buffer, first_top).starts_with("┏ ▶ 127.0.0.1 ━━━━"),
             "a healthy endpoint has no label"
         );
         assert!(row_of(&buffer, second_top).starts_with("┌ 127.0.0.2 ────"));

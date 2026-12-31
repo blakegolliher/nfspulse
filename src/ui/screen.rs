@@ -850,12 +850,12 @@ mod tests {
             [
                 " nfspulse v3/tcp                                          3 endpoints, last 60s ",
                 " █ network  █ rpc  █ metadata  × no answer  █ unknown                           ",
-                "┌ ▶ 10.0.0.1 ─────────────────────────────────────────── p50 0.31  p99 0.31 ms ┐",
-                "│  1.50 ┤                                                                      │",
-                "│  1.00 ┤                                                                      │",
-                "│  0.50 ┤                                                                      │",
-                "│  0.00 ┤▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅                                        │",
-                "└ net 0.09  rpc 0.05  meta 0.17 ──────────────────────────────────── loss 0.0% ┘",
+                "┏ ▶ 10.0.0.1 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ p50 0.31  p99 0.31 ms ┓",
+                "┃  1.50 ┤                                                                      ┃",
+                "┃  1.00 ┤                                                                      ┃",
+                "┃  0.50 ┤                                                                      ┃",
+                "┃  0.00 ┤▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅                                        ┃",
+                "┗ net 0.09  rpc 0.05  meta 0.17 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ loss 0.0% ┛",
                 "┌ 10.0.0.2 ───────────────────────────────────────────── p50 0.31  p99 0.31 ms ┐",
                 "│  1.50 ┤                                                                      │",
                 "│  1.00 ┤                                                                      │",
@@ -1206,10 +1206,10 @@ mod tests {
         // row and a half high. Its lowest row is network, which ends just
         // below 0.1 ms. The row above holds RPC and metadata up to 0.31 ms,
         // which is half a power of ten above 0.1 ms.
-        assert!(rows[3].starts_with("│  10.0 ┤       "), "{}", rows[3]);
-        assert!(rows[4].starts_with("│  1.00 ┤       "), "{}", rows[4]);
-        assert!(rows[5].starts_with("│ 0.100 ┤▄▄▄▄▄▄ "), "{}", rows[5]);
-        assert!(rows[6].starts_with("│ 0.010 ┤██████ "), "{}", rows[6]);
+        assert!(rows[3].starts_with("┃  10.0 ┤       "), "{}", rows[3]);
+        assert!(rows[4].starts_with("┃  1.00 ┤       "), "{}", rows[4]);
+        assert!(rows[5].starts_with("┃ 0.100 ┤▄▄▄▄▄▄ "), "{}", rows[5]);
+        assert!(rows[6].starts_with("┃ 0.010 ┤██████ "), "{}", rows[6]);
         // The slow endpoint reaches 73 ms, most of the way up the top row.
         // RPC ends at 30 ms, about half way up that row, and metadata is
         // above it. The little that is empty at the top is the smallest of
@@ -1258,10 +1258,10 @@ mod tests {
         );
         let rows = rows_of(&draw(&screen, 80, 15, ColorMode::TrueColor));
         // 73 ms rounds up to a scale of 100 ms, in both panels.
-        assert!(rows[3].starts_with("│    75 ┤"), "{}", rows[3]);
+        assert!(rows[3].starts_with("┃    75 ┤"), "{}", rows[3]);
         assert!(rows[9].starts_with("│    75 ┤"), "{}", rows[9]);
         // On that scale the fast endpoint is a sliver, but it is not blank.
-        assert!(rows[6].starts_with("│     0 ┤▁▁▁▁▁▁ "), "{}", rows[6]);
+        assert!(rows[6].starts_with("┃     0 ┤▁▁▁▁▁▁ "), "{}", rows[6]);
         assert!(rows[10].starts_with("│    50 ┤▇▇▇▇▇▇ "), "{}", rows[10]);
     }
 

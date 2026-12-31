@@ -166,6 +166,7 @@ the bottom carries the three layers and the share of probes lost.
 | `×` in red | A second in which the deepest probe got no answer |
 | gray band, `?` without color | Latency that was measured but cannot be given to one layer, because a probe below it was not answered in that second |
 | blank column | No data yet |
+| `▶` | The selected endpoint, which `enter` and `h` act on. Its panel has a thick, bright frame, and its line in a list is shown in reverse video |
 | `▼ down` | The connection failed; the bottom of the frame says why |
 | `▲ rpc slow` | The layer stands out from the other endpoints |
 

@@ -87,6 +87,8 @@ pub fn lines(theme: &Theme) -> Vec<Line<'static>> {
         ]),
         plain(""),
         heading(" The marks"),
+        plain("   ▶            the selected endpoint, which enter and h act on; its"),
+        plain("                frame is thick and bright, or its line is lit up"),
         plain("   ▼ down       the connection failed; the bottom of the panel says why"),
         Line::raw(format!(
             "   ▲ rpc slow   the layer is more than {SLOW_FACTOR} times the median of the other"

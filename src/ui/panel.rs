@@ -20,6 +20,13 @@
 //! to its name (`▼ down`, `▲ rpc slow`; see
 //! [`endpoint_title`](crate::ui::endpoint_title)), in the figures, and in
 //! the color of its frame. The words and figures are enough without color.
+//!
+//! The panel of the selected endpoint has a frame of thick lines, bold and
+//! bright, with the mark of the selection in front of the name:
+//!
+//! ```text
+//! ┏ ▶ 10.0.0.1 ━━━━━━━━━━━━━━━━━━━━━━━━━━━ p50 0.31  p99 0.42 ms ┓
+//! ```
 
 use std::time::Duration;
 
@@ -27,7 +34,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Widget};
+use ratatui::widgets::{Block, BorderType, Widget};
 
 use crate::history::{Band, Column, WindowSummary};
 use crate::output::NOT_AVAILABLE;
@@ -99,7 +106,9 @@ pub fn render(area: Rect, buffer: &mut Buffer, panel: &Panel<'_>, scale: Scale, 
     if area.width < FRAME_WIDTH || area.height < FRAME_HEIGHT {
         return;
     }
-    let frame = Block::bordered().border_style(panel.title.frame_style(theme));
+    let frame = Block::bordered()
+        .border_type(frame_lines(&panel.title))
+        .border_style(panel.title.frame_style(theme));
     let inside = frame.inner(area);
     frame.render(area, buffer);
 
@@ -140,10 +149,27 @@ pub fn render(area: Rect, buffer: &mut Buffer, panel: &Panel<'_>, scale: Scale, 
     }
 }
 
+/// Returns the lines that the frame of an endpoint is drawn with: thick
+/// ones for the selected endpoint and thin ones for the others.
+///
+/// How thick a line is shows without color. With color, it leaves the color
+/// of the frame to say how the endpoint is.
+fn frame_lines(title: &EndpointTitle<'_>) -> BorderType {
+    if title.is_selected() {
+        BorderType::Thick
+    } else {
+        BorderType::Plain
+    }
+}
+
 /// Writes one text at the left and one at the right of a row of the frame.
 ///
 /// The right text holds numbers and is written first. The left text gets the
 /// room that remains and is cut off if it is longer.
+///
+/// Both are written onto the line of the frame and keep its style where
+/// they have none of their own, so the texts of a frame are lit up or stay
+/// in the background together with its lines.
 fn write_frame_texts(buffer: &mut Buffer, area: Rect, y: u16, left: &Line<'_>, right: &Line<'_>) {
     let inside_corners = area.width.saturating_sub(FRAME_WIDTH);
     let right_width = width_of(right).min(inside_corners);
@@ -326,6 +352,8 @@ fn write_axis_row(
 
 #[cfg(test)]
 mod tests {
+    use ratatui::style::{Color, Modifier};
+
     use super::*;
     use crate::event::LinkState;
     use crate::history::Segment;
@@ -602,14 +630,101 @@ mod tests {
     }
 
     #[test]
-    fn the_selected_panel_has_a_mark_before_its_name() {
-        let mut selected = panel(&[], healthy_summary());
+    fn the_selected_panel_has_a_mark_before_its_name_and_a_frame_that_is_lit_up() {
+        let columns = vec![healthy_column(); 5];
+        let mut selected = panel(&columns, healthy_summary());
         selected.title.selection = Selection::Selected;
-        let rows = draw(&selected, 64, 6, Duration::from_millis(2));
+        let buffer = draw_buffer(&selected, 64, 6, Duration::from_millis(2));
+        // The lines of the frame are thick. Inside it nothing changes.
         assert_eq!(
-            rows[0],
-            "┌ ▶ vip (10.0.0.1) ───────────────────── p50 0.31  p99 0.42 ms ┐"
+            rows_of(&buffer),
+            [
+                "┏ ▶ vip (10.0.0.1) ━━━━━━━━━━━━━━━━━━━━━ p50 0.31  p99 0.42 ms ┓",
+                "┃  1.50 ┤                                                      ┃",
+                "┃  1.00 ┤                                                      ┃",
+                "┃  0.50 ┤                                                      ┃",
+                "┃  0.00 ┤▅▅▅▅▅                                                 ┃",
+                "┗ net 0.09  rpc 0.05  meta 0.17 ━━━━━━━━━━━━━━━━━━━━ loss 0.0% ┛",
+            ]
         );
+
+        // The frame and the texts on it are bold, in the terminal's own
+        // color: a corner, the name, a piece of the top line, a figure,
+        // the two sides and a piece of the bottom line.
+        let on_the_frame = [(0, 0), (4, 0), (30, 0), (50, 0), (0, 3), (63, 3), (40, 5)];
+        for position in on_the_frame {
+            let cell = &buffer[position];
+            assert!(cell.modifier.contains(Modifier::BOLD), "{position:?}");
+            assert_eq!(cell.fg, Color::Reset, "{position:?}");
+        }
+        // The axis and the graph are not part of the frame.
+        let theme = Theme::new(ColorMode::TrueColor);
+        assert_eq!(buffer[(8, 2)].symbol(), AXIS_TICK);
+        assert_eq!(Some(buffer[(8, 2)].fg), theme.muted_style().fg);
+        assert!(!buffer[(8, 2)].modifier.contains(Modifier::BOLD));
+        assert!(!buffer[(9, 4)].modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn a_panel_that_is_not_selected_has_a_thin_frame_that_is_not_bold() {
+        let columns = vec![healthy_column(); 5];
+        let buffer = draw_buffer(
+            &panel(&columns, healthy_summary()),
+            64,
+            6,
+            Duration::from_millis(2),
+        );
+        for position in [(0, 0), (4, 0), (30, 0), (0, 3), (63, 3), (40, 5)] {
+            assert!(
+                !buffer[position].modifier.contains(Modifier::BOLD),
+                "{position:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_frame_of_a_selected_panel_keeps_the_color_that_says_how_the_endpoint_is() {
+        let columns = vec![healthy_column(); 5];
+        let theme = Theme::new(ColorMode::TrueColor);
+
+        let mut slow = panel(&columns, healthy_summary());
+        slow.title.selection = Selection::Selected;
+        slow.title.slow_layers = &[Band::Rpc];
+        let buffer = draw_buffer(&slow, 64, 6, Duration::from_millis(2));
+        assert_eq!(buffer[(0, 0)].symbol(), "┏");
+        assert_eq!(Some(buffer[(0, 0)].fg), theme.warning_style().fg);
+        assert!(buffer[(0, 0)].modifier.contains(Modifier::BOLD));
+
+        let mut down = panel(&columns, healthy_summary());
+        down.title.selection = Selection::Selected;
+        down.title.link = Some(LinkState::Down);
+        let buffer = draw_buffer(&down, 64, 6, Duration::from_millis(2));
+        assert_eq!(buffer[(63, 5)].symbol(), "┛");
+        assert_eq!(Some(buffer[(63, 5)].fg), theme.lost_style().fg);
+        assert!(buffer[(63, 5)].modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn without_color_the_selected_panel_is_told_apart_by_its_lines() {
+        let columns = vec![healthy_column(); 5];
+        let mut selected = panel(&columns, healthy_summary());
+        selected.title.selection = Selection::Selected;
+        let area = Rect::new(0, 0, 64, 6);
+        let mut buffer = Buffer::empty(area);
+        let scale = Scale::Linear {
+            top: Duration::from_millis(2),
+        };
+        render(
+            area,
+            &mut buffer,
+            &selected,
+            scale,
+            &Theme::new(ColorMode::Monochrome),
+        );
+        assert_eq!(buffer[(0, 0)].symbol(), "┏");
+        assert_eq!(buffer[(63, 2)].symbol(), "┃");
+        assert_eq!(buffer[(0, 0)].fg, Color::Reset);
+        assert!(buffer[(0, 0)].modifier.contains(Modifier::BOLD));
     }
 
     #[test]

@@ -9,6 +9,8 @@
 //!
 //! The display switches to this list when there are too many endpoints to
 //! give each a panel. The panel of the selected endpoint is drawn below it.
+//! The line of that endpoint is lit up: its name and its figures have their
+//! two colors exchanged.
 //!
 //! The graph of a line is a [`sparkline`]. All of them share one scale, so
 //! that a slow endpoint looks slow next to the others. The figures of a line
@@ -34,7 +36,7 @@ use crate::ui::endpoint_title::{EndpointTitle, Selection};
 use crate::ui::panel;
 use crate::ui::scale::Scale;
 use crate::ui::sparkline;
-use crate::ui::theme::Theme;
+use crate::ui::theme::{SELECTED_LINE_MODIFIER, Theme};
 
 /// Width of one column of figures: six characters, as in `123.45` or
 /// `100.0%`, and a space before them.
@@ -368,6 +370,41 @@ fn render_row(
         write_figure(buffer, x, y, &figure.value(&row.summary), style);
         x += FIGURE_WIDTH;
     }
+
+    if row.title.is_selected() {
+        light_up_row(area, y, buffer, division);
+    }
+}
+
+/// Lights up the line of the selected endpoint in row `y`: the name and
+/// the figures, and with them the whole row if there is no graph.
+///
+/// A graph and the empty cell on either side of it are left as they are.
+/// With its two colors exchanged, a block would show the latency as a gap
+/// that hangs from the top of the row.
+fn light_up_row(area: Rect, y: u16, buffer: &mut Buffer, division: &Division) {
+    let lit = Style::new().add_modifier(SELECTED_LINE_MODIFIER);
+    let row = Rect {
+        y,
+        height: 1,
+        ..area
+    };
+    if division.graph_width == 0 {
+        buffer.set_style(row, lit);
+        return;
+    }
+    let name = Rect {
+        width: division.name_width.saturating_sub(1),
+        ..row
+    };
+    let figures_x = division.figures_x(area);
+    let figures = Rect {
+        x: figures_x,
+        width: area.right().saturating_sub(figures_x),
+        ..row
+    };
+    buffer.set_style(name, lit);
+    buffer.set_style(figures, lit);
 }
 
 /// Writes a heading or a value at the right edge of the column of figures
@@ -719,6 +756,54 @@ mod tests {
         assert_eq!(Some(buffer[(11, 1)].fg), lost);
         assert_eq!(Some(buffer[(71, 1)].fg), lost);
         assert_ne!(Some(buffer[(40, 1)].fg), lost);
+    }
+
+    /// Returns for each cell of row `y` whether its two colors are
+    /// exchanged, as `#` or `.`.
+    fn lit_cells(buffer: &Buffer, y: u16) -> String {
+        let mut cells = String::new();
+        for x in 0..buffer.area().width {
+            let is_lit = buffer[(x, y)].modifier.contains(SELECTED_LINE_MODIFIER);
+            cells.push(if is_lit { '#' } else { '.' });
+        }
+        cells
+    }
+
+    #[test]
+    fn the_line_of_the_selected_endpoint_is_lit_up_around_its_graph() {
+        let mut selected = row("10.0.0.3", summary(90, 830, 180, 4_800));
+        selected.columns = vec![column(90, 830, 180); 10];
+        let other = row("10.0.0.1", summary(90, 50, 170, 420));
+        let buffer = draw_buffer(&[other, selected], 1, 80, 3, DeepestProbe::Getattr);
+
+        // The 27 cells of the name end with an empty one. Then come the
+        // ten cells of the graph, an empty one, and 42 cells of figures.
+        let name = "#".repeat(26);
+        let graph_and_the_cell_on_either_side = ".".repeat(12);
+        let figures = "#".repeat(42);
+        assert_eq!(
+            lit_cells(&buffer, 2),
+            format!("{name}{graph_and_the_cell_on_either_side}{figures}")
+        );
+        // The heading and the other line stay as they are.
+        assert_eq!(lit_cells(&buffer, 0), ".".repeat(80));
+        assert_eq!(lit_cells(&buffer, 1), ".".repeat(80));
+        // The blocks of the graph keep the color of their band.
+        let theme = Theme::new(ColorMode::TrueColor);
+        assert_eq!(buffer[(27, 2)].symbol(), "▄");
+        assert_eq!(buffer[(27, 2)].fg, theme.band_color(Band::Rpc));
+    }
+
+    #[test]
+    fn a_line_without_a_graph_is_lit_up_from_end_to_end() {
+        let rows = [
+            row("10.0.0.3", summary(90, 830, 180, 4_800)),
+            row("10.0.0.1", summary(90, 50, 170, 420)),
+        ];
+        let buffer = draw_buffer(&rows, 0, 72, 3, DeepestProbe::Getattr);
+        assert_eq!(lit_cells(&buffer, 0), ".".repeat(72));
+        assert_eq!(lit_cells(&buffer, 1), "#".repeat(72));
+        assert_eq!(lit_cells(&buffer, 2), ".".repeat(72));
     }
 
     #[test]

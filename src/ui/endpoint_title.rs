@@ -7,13 +7,17 @@
 //!
 //! An endpoint that needs attention says so in words here. Color repeats
 //! the message and is never the only carrier of it.
+//!
+//! The selected endpoint has the mark in front of its name. So that it is
+//! found at a glance, the frame of its panel is lit up as well, see
+//! [`EndpointTitle::frame_style`], and so is its line in the compact list.
 
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
 use crate::event::LinkState;
 use crate::history::Band;
-use crate::ui::theme::Theme;
+use crate::ui::theme::{SELECTED_FRAME_MODIFIER, Theme};
 
 /// The mark in front of the endpoint that the keys act on.
 const SELECTED_MARK: &str = "▶";
@@ -90,7 +94,7 @@ impl<'run> EndpointTitle<'run> {
     /// state said in the given way.
     fn line_with(&self, label: &'run str, wording: StateWording, theme: &Theme) -> Line<'run> {
         let mut spans = Vec::new();
-        if self.selection == Selection::Selected {
+        if self.is_selected() {
             spans.push(Span::raw(SELECTED_MARK));
             spans.push(Span::raw(" "));
         }
@@ -118,16 +122,34 @@ impl<'run> EndpointTitle<'run> {
         self.link == Some(LinkState::Down)
     }
 
-    /// Returns the style for the frame around the endpoint: that of a lost
-    /// probe if the endpoint is down, that of a warning if one of its
-    /// layers is slow, and one that stays in the background otherwise.
+    /// Returns true if this is the endpoint that the keys act on.
+    pub fn is_selected(&self) -> bool {
+        self.selection == Selection::Selected
+    }
+
+    /// Returns the style for the frame around the endpoint.
+    ///
+    /// Its color says how the endpoint is: that of a lost probe if the
+    /// endpoint is down, and that of a warning if one of its layers is
+    /// slow. A frame with nothing to say stays in the background.
+    ///
+    /// The frame of the selected endpoint is lit up. It is bold in any
+    /// color, and where the others stay in the background it has the
+    /// terminal's own text color.
     pub fn frame_style(&self, theme: &Theme) -> Style {
-        if self.is_down() {
+        let style = if self.is_down() {
             theme.lost_style()
         } else if !self.slow_layers.is_empty() {
             theme.warning_style()
+        } else if self.is_selected() {
+            Style::new()
         } else {
             theme.muted_style()
+        };
+        if self.is_selected() {
+            style.add_modifier(SELECTED_FRAME_MODIFIER)
+        } else {
+            style
         }
     }
 }
@@ -244,5 +266,21 @@ mod tests {
         let line = title.line(40, &theme);
         assert_eq!(line.spans[1].content, " ▼ down");
         assert_eq!(line.spans[1].style, theme.lost_style());
+    }
+
+    #[test]
+    fn the_frame_of_the_selected_endpoint_is_bold_in_the_color_of_its_state() {
+        let theme = Theme::new(ColorMode::TrueColor);
+        let bold = |style: Style| style.add_modifier(SELECTED_FRAME_MODIFIER);
+        let mut title = title();
+        title.selection = Selection::Selected;
+        // With nothing to say it has the terminal's own color, and does
+        // not stay in the background like the other frames.
+        assert_eq!(title.frame_style(&theme), bold(Style::new()));
+
+        title.slow_layers = &[Band::Rpc];
+        assert_eq!(title.frame_style(&theme), bold(theme.warning_style()));
+        title.link = Some(LinkState::Down);
+        assert_eq!(title.frame_style(&theme), bold(theme.lost_style()));
     }
 }

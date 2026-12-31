@@ -108,14 +108,8 @@ impl XidSequence {
     /// XID could match an entry left by an earlier run that used the same
     /// source port, which `--reserved-port` makes likely.
     pub fn new() -> Self {
-        // This is the one place nfspulse reads the wall clock. The value only
-        // has to differ between runs; it is never part of a latency.
-        let since_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        let clock_bits = since_epoch.subsec_nanos() ^ (since_epoch.as_secs() as u32);
         Self {
-            next: clock_bits ^ process::id().rotate_left(16),
+            next: start_from_clock_and_process(),
         }
     }
 
@@ -132,6 +126,38 @@ impl Default for XidSequence {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Returns a number that is unlikely to repeat from one run of nfspulse to
+/// the next, for [`XidSequence::new`] to start at.
+///
+/// The number only has to differ. Nobody has to be kept from guessing it, so
+/// it is three numbers that are at hand, combined with XOR.
+fn start_from_clock_and_process() -> u32 {
+    // The wall clock is read here only for a number that differs between
+    // runs. It is never part of a latency. A clock set to before 1970 counts
+    // as zero, and the process identifier still varies the result.
+    let since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+
+    // The nanoseconds differ between two runs that start within the same
+    // second.
+    let nanoseconds = since_epoch.subsec_nanos();
+
+    // The seconds differ between two runs that are far apart, whose
+    // nanoseconds could happen to be the same. The cast keeps the low 32
+    // bits on purpose: the bits above them change once in 136 years.
+    let seconds = since_epoch.as_secs() as u32;
+
+    // The process identifier differs between two runs that start at the same
+    // moment, for example from a script that starts one for each server.
+    // Process identifiers are small numbers, and the nanoseconds stay below
+    // 2^30, so the identifier is rotated by half a word to make the upper
+    // bits of the result vary as well.
+    let process_bits = process::id().rotate_left(16);
+
+    nanoseconds ^ seconds ^ process_bits
 }
 
 /// The address of one remote procedure: a program, a version of that program,

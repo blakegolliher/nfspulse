@@ -18,6 +18,7 @@
 //! produce are checked against the RFCs by the unit tests, so reusing them
 //! here does not hide an encoding mistake.
 
+use std::fmt;
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
@@ -265,7 +266,8 @@ struct PendingReply {
 }
 
 /// Reads calls until the client closes the connection or sends something
-/// that is not a call.
+/// that is not a call. In the second case the server says why on standard
+/// error and hangs up.
 fn read_calls(
     mut stream: TcpStream,
     context: &ConnectionContext,
@@ -286,8 +288,18 @@ fn read_calls(
         let received_at = Instant::now();
         assembler.extend(&buffer[..length]);
         while let Ok(Some(record)) = assembler.next_record() {
-            let Ok(call) = decode_call(&record) else {
-                return;
+            let call = match decode_call(&record) {
+                Ok(call) => call,
+                Err(error) => {
+                    // This runs on a thread of the server, where a panic
+                    // would not fail the test that caused it. The test sees
+                    // its connection close, and this line says why.
+                    eprintln!(
+                        "the fake NFS server closes connection {}: {error}",
+                        context.connection
+                    );
+                    return;
+                }
             };
             let _ = context.call_log.send(ReceivedCall {
                 received_at,
@@ -335,20 +347,52 @@ struct Call<'record> {
     arguments: &'record [u8],
 }
 
+/// Why a record from a client is not a call that the server can answer.
+#[derive(Debug)]
+enum CallDecodeError {
+    /// The record is not laid out as RFC 5531 describes a call.
+    Malformed(XdrError),
+    /// The message is not a call. A client must only send calls.
+    NotACall { message_type: u32 },
+    /// The client does not speak RPC version 2.
+    WrongRpcVersion { rpc_version: u32 },
+}
+
+impl fmt::Display for CallDecodeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CallDecodeError::Malformed(error) => write!(formatter, "malformed call: {error}"),
+            CallDecodeError::NotACall { message_type } => write!(
+                formatter,
+                "a client must only send calls, but this message has type {message_type}"
+            ),
+            CallDecodeError::WrongRpcVersion { rpc_version } => write!(
+                formatter,
+                "a client must speak RPC version {RPC_VERSION}, but this call has version \
+                 {rpc_version}"
+            ),
+        }
+    }
+}
+
+impl From<XdrError> for CallDecodeError {
+    fn from(error: XdrError) -> Self {
+        CallDecodeError::Malformed(error)
+    }
+}
+
 /// Decodes a call message (RFC 5531 section 9).
-fn decode_call(record: &[u8]) -> Result<Call<'_>, XdrError> {
+fn decode_call(record: &[u8]) -> Result<Call<'_>, CallDecodeError> {
     let mut reader = XdrReader::new(record);
     let xid = reader.read_u32()?;
     let message_type = reader.read_u32()?;
+    if message_type != MESSAGE_TYPE_CALL {
+        return Err(CallDecodeError::NotACall { message_type });
+    }
     let rpc_version = reader.read_u32()?;
-    assert_eq!(
-        message_type, MESSAGE_TYPE_CALL,
-        "a client must only send calls"
-    );
-    assert_eq!(
-        rpc_version, RPC_VERSION,
-        "a client must speak RPC version 2"
-    );
+    if rpc_version != RPC_VERSION {
+        return Err(CallDecodeError::WrongRpcVersion { rpc_version });
+    }
     let program = reader.read_u32()?;
     let version = reader.read_u32()?;
     let procedure = reader.read_u32()?;

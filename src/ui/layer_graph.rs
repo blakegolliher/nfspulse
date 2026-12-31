@@ -236,7 +236,44 @@ pub fn render(area: Rect, buffer: &mut Buffer, columns: &[Column], scale: Scale,
     }
 }
 
+/// Draws one column into the cells of `area` at `x`: its bands, and the two
+/// marks that keep a second from being taken for another kind of second.
 fn render_column(
+    area: Rect,
+    x: u16,
+    buffer: &mut Buffer,
+    column: &Column,
+    scale: Scale,
+    theme: &Theme,
+) {
+    let baseline_y = area.bottom() - 1;
+
+    render_bands(area, x, buffer, column, scale, theme);
+
+    // A column that has a latency, but one too small for the scale to show,
+    // would be empty and say that there is no data. It gets the smallest
+    // mark there is.
+    if let Some(lowest_segment) = column.segments.first()
+        && lowest_cell_is_empty(column, area.height, scale)
+    {
+        paint_smallest_mark(buffer, x, baseline_y, lowest_segment.band, theme);
+    }
+
+    if column.is_unanswered {
+        let row = unanswered_mark_row(column, area.height, scale);
+        set_cell(
+            buffer,
+            x,
+            baseline_y - row,
+            UNANSWERED_MARK,
+            theme.lost_style(),
+        );
+    }
+}
+
+/// Draws the bands of one column: for each row of `area`, what
+/// [`choose_fill`] makes of the parts in that cell.
+fn render_bands(
     area: Rect,
     x: u16,
     buffer: &mut Buffer,
@@ -250,25 +287,13 @@ fn render_column(
         let y = area.bottom() - 1 - row;
         paint_fill(buffer, x, y, fill, theme);
     }
-
-    let lowest_cell_is_empty =
-        lowest_row_fill(column, area.height, scale) == CellFill::Whole(CellPart::Background);
-    if let (Some(lowest_segment), true) = (column.segments.first(), lowest_cell_is_empty) {
-        // The column has a latency, but one too small for the scale to
-        // show. An empty column would say that there is no data, so the
-        // column gets the smallest mark there is.
-        paint_smallest_mark(buffer, x, area.bottom() - 1, lowest_segment.band, theme);
-    }
-
-    if column.is_unanswered {
-        let row = unanswered_mark_row(column, area.height, scale);
-        let y = area.bottom() - 1 - row;
-        set_cell(buffer, x, y, UNANSWERED_MARK, theme.lost_style());
-    }
 }
 
-fn lowest_row_fill(column: &Column, rows: u16, scale: Scale) -> CellFill {
-    choose_fill(&cell_coverage(column, 0, rows, scale))
+/// Returns true if [`choose_fill`] leaves the lowest cell of the column to
+/// the background. The cells above it are then background as well.
+fn lowest_cell_is_empty(column: &Column, rows: u16, scale: Scale) -> bool {
+    let lowest_fill = choose_fill(&cell_coverage(column, 0, rows, scale));
+    lowest_fill == CellFill::Whole(CellPart::Background)
 }
 
 /// Returns the row, counted from the bottom, for the mark of an unanswered
@@ -289,6 +314,8 @@ fn unanswered_mark_row(column: &Column, rows: u16, scale: Scale) -> u16 {
     occupied_rows.min(rows - 1)
 }
 
+/// Paints one cell with its fill. A cell that shows only the background is
+/// left as it is.
 fn paint_fill(buffer: &mut Buffer, x: u16, y: u16, fill: CellFill, theme: &Theme) {
     match fill {
         CellFill::Whole(CellPart::Background) => {}
@@ -301,6 +328,8 @@ fn paint_fill(buffer: &mut Buffer, x: u16, y: u16, fill: CellFill, theme: &Theme
     }
 }
 
+/// Paints a cell that one band fills: a full block in the band's color, or
+/// without color the band's own character.
 fn paint_whole_cell(buffer: &mut Buffer, x: u16, y: u16, band: Band, theme: &Theme) {
     if theme.is_monochrome() {
         set_cell(buffer, x, y, Theme::band_shade(band), Style::new());
@@ -309,6 +338,8 @@ fn paint_whole_cell(buffer: &mut Buffer, x: u16, y: u16, band: Band, theme: &The
     }
 }
 
+/// Paints a cell that two parts share: the block as high as the lower part,
+/// in that part's color, on the color of the upper part.
 fn paint_split_cell(
     buffer: &mut Buffer,
     x: u16,
@@ -340,6 +371,9 @@ fn paint_split_cell(
     set_cell(buffer, x, y, BLOCKS[usize::from(lower_eighths)], style);
 }
 
+/// Paints the mark of a latency too small to have a height in the graph:
+/// the lowest block in the band's color, or without color the band's own
+/// character.
 fn paint_smallest_mark(buffer: &mut Buffer, x: u16, y: u16, band: Band, theme: &Theme) {
     if theme.is_monochrome() {
         set_cell(buffer, x, y, Theme::band_shade(band), Style::new());

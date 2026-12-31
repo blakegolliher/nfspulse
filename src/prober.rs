@@ -123,17 +123,18 @@ impl ProberSettings {
 /// Probes the endpoint until the configured number of probes has been sent
 /// and resolved, or until the main thread stops listening.
 ///
-/// `connection` is the RPC connection to start with, and `root_handle` the
-/// file handle of the export's root, if the settings name an export. Pass
-/// `None` for what could not be had because the endpoint was out of reach.
-/// The prober then starts in the down state and gets both by itself.
+/// `stream` is the stream of the RPC connection to start with, already
+/// connected, and `root_handle` the file handle of the export's root, if the
+/// settings name an export. Pass `None` for what could not be had because the
+/// endpoint was out of reach. The prober then starts in the down state and
+/// gets both by itself.
 pub fn run(
     settings: ProberSettings,
-    connection: Option<TcpStream>,
+    stream: Option<TcpStream>,
     root_handle: Option<FileHandle>,
     events: Sender<Event>,
 ) {
-    let mut prober = Prober::new(settings, connection, root_handle, events);
+    let mut prober = Prober::new(settings, stream, root_handle, events);
     // The only error is that nobody is listening any more, and then there is
     // nobody to report it to either.
     let _ = prober.probe_until_finished();
@@ -183,6 +184,28 @@ struct Connection {
     outstanding: VecDeque<OutstandingProbe>,
 }
 
+impl Connection {
+    /// Prepares a connected stream for the prober's loop.
+    fn try_new(stream: TcpStream) -> io::Result<Self> {
+        // The loop must never block in a read or a write, or probes would go
+        // out late. It waits in `poll` only.
+        stream.set_nonblocking(true)?;
+        Ok(Self {
+            stream,
+            assembler: RecordAssembler::new(),
+            outstanding: VecDeque::new(),
+        })
+    }
+}
+
+/// What [`Prober::open_connection`] achieved.
+struct OpenedConnection {
+    connection: Connection,
+    /// Set if the file handle was fetched but the client could not be taken
+    /// off the server's mount list afterwards.
+    unmount_failure: Option<String>,
+}
+
 /// Whether the prober has a connection.
 #[derive(Debug)]
 enum Link {
@@ -193,11 +216,43 @@ enum Link {
     },
 }
 
+/// Returns the link that a prober starts with: up if it was handed a stream
+/// it can use, and down otherwise.
+fn initial_link(
+    settings: &ProberSettings,
+    stream: Option<TcpStream>,
+    root_handle: Option<&FileHandle>,
+) -> Link {
+    // The prober takes over the attempts to connect, starting at once.
+    let down = Link::Down {
+        retry_at: Instant::now(),
+    };
+    let Some(stream) = stream else {
+        return down;
+    };
+    // A connection is of no use for GETATTR probes without the handle they
+    // ask about. If the handle is missing, the prober starts down and
+    // fetches it as part of connecting.
+    let lacks_root_handle = settings.export.is_some() && root_handle.is_none();
+    if lacks_root_handle {
+        return down;
+    }
+    match Connection::try_new(stream) {
+        Ok(connection) => Link::Up(connection),
+        // The stream cannot be used. The error is not reported, because the
+        // prober opens another stream at once and reports the error if that
+        // one fails in the same way.
+        Err(_) => down,
+    }
+}
+
+/// One endpoint's prober: its settings, its two schedules, and the state of
+/// its connection.
 struct Prober {
     settings: ProberSettings,
     events: Sender<Event>,
     null_schedule: Schedule,
-    /// The timetable of the GETATTR probes. It is empty when the settings
+    /// The schedule of the GETATTR probes. It has no slots when the settings
     /// name no export.
     getattr_schedule: Schedule,
     /// The file handle that the GETATTR probes ask about. It is fetched once
@@ -221,7 +276,7 @@ struct Prober {
 impl Prober {
     fn new(
         settings: ProberSettings,
-        connection: Option<TcpStream>,
+        stream: Option<TcpStream>,
         root_handle: Option<FileHandle>,
         events: Sender<Event>,
     ) -> Self {
@@ -230,23 +285,10 @@ impl Prober {
 
         let mut connector =
             Connector::new(settings.address, settings.timeout, settings.source_port);
-        if let Some(stream) = &connection {
+        if let Some(stream) = &stream {
             connector.avoid_source_port_of(stream);
         }
-
-        // A connection is of no use for GETATTR probes without the handle
-        // they ask about. If the handle is missing, the prober starts down
-        // and fetches it as part of connecting.
-        let lacks_root_handle = settings.export.is_some() && root_handle.is_none();
-        let usable_connection = if lacks_root_handle { None } else { connection };
-        let link = match usable_connection.and_then(|stream| Connection::try_new(stream).ok()) {
-            Some(connection) => Link::Up(connection),
-            // The prober takes over the attempts to connect, starting at
-            // once.
-            None => Link::Down {
-                retry_at: Instant::now(),
-            },
-        };
+        let link = initial_link(&settings, stream, root_handle.as_ref());
         Self {
             settings,
             events,
@@ -663,28 +705,6 @@ impl Prober {
 
     fn emit(&self, event: Event) -> Result<(), ReceiverGone> {
         event::send(&self.events, event)
-    }
-}
-
-/// What [`Prober::open_connection`] achieved.
-struct OpenedConnection {
-    connection: Connection,
-    /// Set if the file handle was fetched but the client could not be taken
-    /// off the server's mount list afterwards.
-    unmount_failure: Option<String>,
-}
-
-impl Connection {
-    /// Prepares a connected stream for the prober's loop.
-    fn try_new(stream: TcpStream) -> io::Result<Self> {
-        // The loop must never block in a read or a write, or probes would go
-        // out late. It waits in `poll` only.
-        stream.set_nonblocking(true)?;
-        Ok(Self {
-            stream,
-            assembler: RecordAssembler::new(),
-            outstanding: VecDeque::new(),
-        })
     }
 }
 

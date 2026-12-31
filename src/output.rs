@@ -310,6 +310,35 @@ mod tests {
     }
 
     #[test]
+    fn the_whole_text_of_a_summary_has_its_columns_lined_up() {
+        let samples = [
+            answered(ProbeKind::Handshake, 1),
+            answered(ProbeKind::Null, 3),
+            null_sample(ProbeOutcome::Lost),
+            answered(ProbeKind::Getattr, 7),
+        ];
+        let text = summary_text(&samples, DeepestProbe::Getattr);
+        let lines: Vec<&str> = text.lines().collect();
+
+        // The label of a row is flush left, and every number ends where its
+        // heading ends.
+        let expected_table = [
+            "nfspulse summary: NFSv3 over TCP, interval 100 ms, timeout 2000 ms",
+            "",
+            "127.0.0.1",
+            "  probe       probes    lost  errors    late       min       p50       p90       p99     p99.9       max",
+            "  handshake        1       0       0       0     1.000     1.000     1.000     1.000       n/a     1.000",
+            "  null             2       1       0       0     3.000     3.000     3.000     3.000       n/a     3.000",
+            "  getattr          1       0       0       0     7.000     7.000     7.000     7.000       n/a     7.000",
+            "  layers    network 1.000   rpc 2.000   metadata 4.000",
+            "",
+        ];
+        assert_eq!(lines[..expected_table.len()], expected_table);
+        assert_eq!(lines[expected_table.len()..], EXPLANATION);
+        assert!(text.ends_with("that.\n"), "the last line ends the text");
+    }
+
+    #[test]
     fn a_row_counts_the_probes_and_gives_the_percentiles_of_the_answers() {
         let mut samples = Vec::new();
         for microseconds in [200, 100, 300] {

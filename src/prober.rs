@@ -63,7 +63,12 @@ const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(250);
 const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
 /// Bytes asked of the socket in one read. A probe reply is about 100 bytes,
-/// so this holds every reply that can pile up during a stall of many seconds.
+/// so one read takes in about 160 replies. At the default interval of 100 ms
+/// an endpoint is sent at most 20 RPC probes a second, and one read holds
+/// every reply that can pile up during a stall of eight seconds. At the
+/// shortest interval, 1 ms, it holds the replies of 80 ms. Replies that do
+/// not fit stay in the socket, and the loop reads them on its next turn
+/// without waiting.
 const READ_BUFFER_SIZE: usize = 16 * 1024;
 
 /// What a prober needs to know to probe one endpoint.
@@ -378,7 +383,9 @@ impl Prober {
     /// endpoint that was out of reach when nfspulse started has had no chance
     /// to hand it out.
     ///
-    /// Returns a sentence for the user if either step fails.
+    /// Returns a sentence for the user if a step fails. The error is a
+    /// sentence and not a type of its own, because the caller does nothing
+    /// with it but show it in a note.
     fn open_connection(&mut self) -> Result<OpenedConnection, String> {
         let stream = self
             .connector
@@ -772,7 +779,8 @@ fn encode_request(
 }
 
 /// Checks that a reply is a proper answer to a probe. Returns a sentence for
-/// the user if it is not.
+/// the user if it is not. The error is a sentence and not a type of its own,
+/// because the caller does nothing with it but show it in a note.
 fn check_reply(kind: RpcProbeKind, result: Result<&[u8], Rejection>) -> Result<(), String> {
     match kind {
         RpcProbeKind::Null => {

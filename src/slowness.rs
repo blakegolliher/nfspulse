@@ -146,12 +146,12 @@ fn thickness_of(layers: &Layers, layer: Band) -> Option<Duration> {
 /// Sorts the slice.
 ///
 /// The median of a probe's latencies is always a latency that was observed
-/// and never a mean of two, because it is reported as a measurement. This
-/// median is not reported. It is the level an endpoint is compared with,
-/// and among an even number of peers no single one is in the middle. A run
-/// of three endpoints gives each of them two peers: the lower of the two
-/// would compare an endpoint with its fastest peer alone, and the mean
-/// lets both count.
+/// and never a mean of two, so that no figure shown is a latency that
+/// nobody measured. This median is not shown. It is the level an endpoint
+/// is compared with, and among an even number of peers no single one is in
+/// the middle. A run of three endpoints gives each of them two peers: the
+/// lower of the two would compare an endpoint with its fastest peer alone,
+/// and the mean lets both count.
 ///
 /// # Panics
 ///

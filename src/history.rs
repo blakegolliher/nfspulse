@@ -259,27 +259,32 @@ impl Column {
 /// layers whose shares cannot be told apart, and becomes one
 /// [`Band::Unknown`]. Giving it to either layer would draw a measurement
 /// that was not made.
+///
+/// A band without thickness is left out. That is a layer whose two edges
+/// are the same latency, so there is nothing of it to draw.
 fn segments_between(boundaries: Boundaries) -> Vec<Segment> {
-    let edges = [
+    let upper_edges = [
         (Band::Network, boundaries.network_top),
         (Band::Rpc, boundaries.rpc_top),
         (Band::Metadata, boundaries.metadata_top),
     ];
     let mut segments = Vec::new();
+    // The highest edge passed so far, which the next band stands on.
     let mut floor = Duration::ZERO;
-    // Zero latency is the lower edge of the network layer, and it is always
+    // Whether `floor` is the lower edge of the layer whose turn it is. Zero
+    // latency is the lower edge of the network layer, and it is always
     // known.
-    let mut floor_is_an_edge = true;
-    for (band, top) in edges {
+    let mut edge_below_is_known = true;
+    for (layer, top) in upper_edges {
         let Some(top) = top else {
-            floor_is_an_edge = false;
+            edge_below_is_known = false;
             continue;
         };
         let thickness = top.saturating_sub(floor);
         if !thickness.is_zero() {
             segments.push(Segment {
-                band: if floor_is_an_edge {
-                    band
+                band: if edge_below_is_known {
+                    layer
                 } else {
                     Band::Unknown
                 },
@@ -287,7 +292,7 @@ fn segments_between(boundaries: Boundaries) -> Vec<Segment> {
             });
         }
         floor = top;
-        floor_is_an_edge = true;
+        edge_below_is_known = true;
     }
     segments
 }

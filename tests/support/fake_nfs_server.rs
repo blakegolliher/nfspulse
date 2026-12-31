@@ -14,9 +14,16 @@
 //! procedure does not hold back a fast one, and replies leave in a different
 //! order than their calls arrived, as they do on a real server.
 //!
-//! The server reuses nfspulse's XDR reader and writer. The byte layouts those
-//! produce are checked against the RFCs by the unit tests, so reusing them
-//! here does not hide an encoding mistake.
+//! The server reuses nfspulse's XDR reader and writer, and its record
+//! assembler for reading calls. What those do with bytes is checked against
+//! the RFCs by the unit tests, so reusing them here does not hide an encoding
+//! mistake.
+//!
+//! The server does not reuse nfspulse's constants for the numbers of
+//! programs, procedures and statuses or for the limits on lengths. It states
+//! each number itself, from the same RFCs. If both sides of a connection
+//! took a number from one constant, a wrong number would agree with itself
+//! and every test would still pass.
 
 use std::fmt;
 use std::io;
@@ -57,6 +64,10 @@ pub const EXPORT_PATH: &str = "/export";
 /// multiple of four, so that it travels with padding.
 pub const ROOT_HANDLE: [u8; 10] = [0xfa, 0xce, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
 
+// The numbers below, like the public ones above, are the server's own copies
+// of numbers that nfspulse has constants for. The module documentation says
+// why they are repeated. They come from RFC 1833 (the port mapper), RFC 5531
+// (RPC and record marking) and RFC 1813 (MOUNT and NFS).
 const PORTMAP_VERSION: u32 = 2;
 const MOUNT_VERSION: u32 = 3;
 const NFS_VERSION: u32 = 3;
@@ -78,6 +89,11 @@ const MOUNT_STATUS_NO_SUCH_PATH: u32 = 2;
 const NFS_STATUS_OK: u32 = 0;
 const NFS_STATUS_BAD_HANDLE: u32 = 10_001;
 const FILE_TYPE_DIRECTORY: u32 = 2;
+
+/// The time that the export's root was last read, written and changed, in
+/// seconds since the start of 1970. It is a moment in November 2023. Any
+/// time would do, because nfspulse does not look at the attributes.
+const ATTRIBUTE_TIME_SECONDS: u32 = 1_700_000_000;
 
 /// Bytes asked of the socket in one read. A call from nfspulse is under 200
 /// bytes, so one read nearly always returns whole calls.
@@ -133,7 +149,8 @@ pub struct ReceivedCall {
     pub procedure: u32,
     /// The `auth_flavor` of the call's credential.
     pub credential_flavor: u32,
-    /// The user and group that an AUTH_SYS credential states.
+    /// The user id and the group id, in this order, that an AUTH_SYS
+    /// credential states. `None` for a credential of another flavor.
     pub user_and_group: Option<(u32, u32)>,
     /// Which connection the call arrived on, counting accepted connections
     /// from zero.
@@ -217,8 +234,8 @@ impl FakeNfsServer {
 
 /// What the thread that reads one connection needs to know.
 struct ConnectionContext {
-    /// Counts accepted connections from zero.
-    connection: usize,
+    /// Which connection this is, counting accepted connections from zero.
+    connection_index: usize,
     /// The port the server listens on, which is where the port mapper says
     /// the MOUNT service is.
     server_port: u16,
@@ -233,7 +250,7 @@ fn accept_connections(
     call_log: &Sender<ReceivedCall>,
     accept_log: &Sender<Instant>,
 ) {
-    for (connection, stream) in listener.incoming().enumerate() {
+    for (connection_index, stream) in listener.incoming().enumerate() {
         let Ok(stream) = stream else {
             return;
         };
@@ -251,7 +268,7 @@ fn accept_connections(
         };
         let (scheduled_replies_sender, scheduled_replies) = mpsc::channel();
         let context = ConnectionContext {
-            connection,
+            connection_index,
             server_port,
             behavior: behavior.clone(),
             call_log: call_log.clone(),
@@ -308,7 +325,7 @@ fn read_calls(
                     // its connection close, and this line says why.
                     eprintln!(
                         "the fake NFS server closes connection {}: {error}",
-                        context.connection
+                        context.connection_index
                     );
                     return;
                 }
@@ -354,7 +371,7 @@ fn log_call(call: &Call, received_at: Instant, context: &ConnectionContext) {
         procedure: call.procedure,
         credential_flavor: call.credential_flavor,
         user_and_group: call.user_and_group,
-        connection: context.connection,
+        connection: context.connection_index,
     };
     // The test may have stopped listening to the log. The server keeps
     // serving regardless.
@@ -471,8 +488,8 @@ fn decode_call(record: &[u8]) -> Result<Call<'_>, CallDecodeError> {
     })
 }
 
-/// Decodes the user and group from the body of an AUTH_SYS credential (RFC
-/// 5531 appendix A).
+/// Decodes the user id and the group id, in this order, from the body of an
+/// AUTH_SYS credential (RFC 5531 appendix A).
 fn decode_user_and_group(credential_body: &[u8]) -> Result<(u32, u32), XdrError> {
     let mut reader = XdrReader::new(credential_body);
     let _stamp = reader.read_u32()?;
@@ -594,10 +611,12 @@ fn write_directory_attributes(results: &mut XdrWriter) {
     results.write_u32(1); // fsid, low half
     results.write_u32(0); // fileid, high half
     results.write_u32(2); // fileid, low half
-    for _time in ["atime", "mtime", "ctime"] {
-        results.write_u32(1_700_000_000); // seconds
-        results.write_u32(0); // nseconds
-    }
+    results.write_u32(ATTRIBUTE_TIME_SECONDS); // atime.seconds
+    results.write_u32(0); // atime.nseconds
+    results.write_u32(ATTRIBUTE_TIME_SECONDS); // mtime.seconds
+    results.write_u32(0); // mtime.nseconds
+    results.write_u32(ATTRIBUTE_TIME_SECONDS); // ctime.seconds
+    results.write_u32(0); // ctime.nseconds
 }
 
 /// Encodes an accepted reply (RFC 5531 section 9) without its record mark.

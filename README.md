@@ -112,6 +112,12 @@ Without `--count` and `--json`, nfspulse shows the live display if standard
 output is a terminal. If it is not, as in `nfspulse vip1 > file`, it probes
 until it is interrupted and then prints the summary.
 
+`--count` counts the NULL calls, and the GETATTR calls if there is an
+export. Handshakes go out once a second for as long as those calls take:
+`--count 100` at the default interval is a run of ten seconds, with ten
+handshakes to each endpoint. With `--json` as well, the run writes its JSON
+lines and no summary.
+
 ## What the layers mean
 
 Each endpoint is probed in three ways, each of which reaches a little

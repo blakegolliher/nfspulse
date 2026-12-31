@@ -328,7 +328,10 @@ fn split_rows(area: Rect, top_height: u16) -> (Rect, Rect) {
 
 /// Builds the text at the right end of the title row: how many endpoints
 /// there are, the settings that differ from the usual, and how much time
-/// the graphs cover.
+/// the graphs cover. `width` is the width of the terminal.
+///
+/// A terminal too narrow for all of it gets fewer parts, and no part that
+/// is cut off; see [`join_parts_that_fit`].
 fn status_text(screen: &Screen<'_>, layout: Layout, width: u16) -> String {
     let endpoint_count = screen.endpoints.len();
     let mut parts = Vec::new();
@@ -354,7 +357,26 @@ fn status_text(screen: &Screen<'_>, layout: Layout, width: u16) -> String {
         }
     }
     parts.push(format!("last {}s", window_length(width)));
-    parts.join(", ")
+    let room = usize::from(width).saturating_sub(STATUS_MARGIN);
+    join_parts_that_fit(parts, room)
+}
+
+/// Joins the parts of the status into a text of at most `room` cells, as
+/// long as one part alone fits.
+///
+/// If they do not all fit, the settings in the middle are left out first,
+/// from the left. The endpoints are left out after them, and the time that
+/// the graphs cover stays, because nothing else on the display says it.
+fn join_parts_that_fit(mut parts: Vec<String>, room: usize) -> String {
+    loop {
+        let status = parts.join(", ");
+        if status.chars().count() <= room || parts.len() <= 1 {
+            return status;
+        }
+        let has_a_setting = parts.len() > 2;
+        let position_to_leave_out = if has_a_setting { 1 } else { 0 };
+        parts.remove(position_to_leave_out);
+    }
 }
 
 /// Draws the title row into `area`: the name of the program at the left
@@ -1175,6 +1197,41 @@ mod tests {
             title_row(49),
             format!("{:>49}", "endpoint 1 of 3, worst first, last 38s ")
         );
+    }
+
+    #[test]
+    fn a_status_too_long_for_the_title_row_leaves_out_parts_and_cuts_none() {
+        let history = steady_history(0..=5, 90, 140, 310);
+        let screen = Screen {
+            sort_order: SortOrder::WorstFirst,
+            scale_kind: ScaleKind::Logarithmic,
+            ..screen_of(vec![view("vip", "10.0.0.1", &history); 3], 5)
+        };
+        let title_row = rows_of(&draw(&screen, 40, 9, ColorMode::TrueColor))[0].clone();
+        // All four parts take 49 cells. The sort order is the first to go.
+        assert_eq!(
+            title_row,
+            format!("{:>40}", "endpoint 1 of 3, log scale, last 29s ")
+        );
+    }
+
+    #[test]
+    fn the_time_that_the_graphs_cover_is_the_last_part_of_the_status_to_go() {
+        let parts = || {
+            ["3 endpoints", "worst first", "log scale", "last 29s"]
+                .map(str::to_string)
+                .to_vec()
+        };
+        assert_eq!(
+            join_parts_that_fit(parts(), 45),
+            "3 endpoints, worst first, log scale, last 29s"
+        );
+        assert_eq!(
+            join_parts_that_fit(parts(), 44),
+            "3 endpoints, log scale, last 29s"
+        );
+        assert_eq!(join_parts_that_fit(parts(), 31), "3 endpoints, last 29s");
+        assert_eq!(join_parts_that_fit(parts(), 20), "last 29s");
     }
 
     #[test]

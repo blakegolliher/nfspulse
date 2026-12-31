@@ -36,7 +36,7 @@ use nfspulse::nfs3::FileHandle;
 use nfspulse::prober;
 use nfspulse::prober::ProberSettings;
 use nfspulse::probing;
-use nfspulse::probing::ProbePlan;
+use nfspulse::probing::{ProbePlan, StartError};
 use nfspulse::root_handle;
 use nfspulse::root_handle::{ExportSettings, FetchError, MountPort};
 use nfspulse::rpc::{AuthSys, Credential};
@@ -1273,6 +1273,93 @@ fn an_endpoint_whose_mount_service_is_out_of_reach_starts_as_down() {
     assert!(first_note.contains("starts as down"), "{first_note}");
 }
 
+#[test]
+fn a_mount_port_that_no_endpoint_answers_on_stops_the_run_at_its_start() {
+    // Both endpoints answer on their NFS port, and neither has anything
+    // listening on the port that stands for a mistyped --mount-port.
+    let first_server = FakeNfsServer::start(Behavior::default());
+    let port = first_server.address().port();
+    let second_server = FakeNfsServer::start_at(
+        SocketAddr::from(([127, 0, 0, 2], port)),
+        Behavior::default(),
+    );
+    let wrong_port = ClosedPort::reserve();
+    let mount_port = wrong_port.address.port();
+    let targets = ["127.0.0.1", "127.0.0.2"].map(str::to_string);
+    let endpoints =
+        endpoint::resolve_targets(&targets).expect("address literals need no name server");
+
+    let plan = ProbePlan {
+        port,
+        interval: Duration::from_millis(20),
+        timeout: LONG_TIMEOUT,
+        count: Some(3),
+        source_port: SourcePort::Ephemeral,
+        export: Some(export_settings(MountPort::Fixed(mount_port))),
+    };
+    let (sender, receiver) = mpsc::channel();
+    let error = probing::start(&endpoints, &plan, &sender)
+        .expect_err("a MOUNT port that no endpoint answers on is an error");
+
+    let message = error.to_string();
+    assert!(matches!(error, StartError::MountPort { .. }), "{message}");
+    // The message names the first endpoint that showed the mistake, the
+    // option at fault, and a way to find the right port.
+    assert!(message.starts_with("127.0.0.1: "), "{message}");
+    assert!(
+        message.contains(&format!("--mount-port {mount_port} looks wrong")),
+        "{message}"
+    );
+    assert!(message.contains("rpcinfo -p"), "{message}");
+
+    // Nothing was probed. No thread was started, so the channel closes with
+    // the test's own sender, and it holds no sample.
+    drop(sender);
+    let events: Vec<Event> = receiver.iter().collect();
+    for kind in ProbeKind::ALL {
+        assert!(samples_of(&events, kind).is_empty(), "{kind:?}");
+    }
+    for server in [&first_server, &second_server] {
+        assert!(nfs_calls(&server.take_received_calls(), NFS_PROCEDURE_NULL).is_empty());
+    }
+}
+
+#[test]
+fn endpoints_that_are_all_out_of_reach_say_nothing_about_the_mount_port() {
+    // Nothing answers on the NFS port. That nothing answers on the MOUNT
+    // port either is then no sign of a mistyped --mount-port: the endpoint
+    // is down altogether, and the run waits for it like for any other.
+    let closed_nfs_port = ClosedPort::reserve();
+    let closed_mount_port = ClosedPort::reserve();
+    let targets = ["127.0.0.1"].map(str::to_string);
+    let endpoints =
+        endpoint::resolve_targets(&targets).expect("address literals need no name server");
+
+    let plan = ProbePlan {
+        port: closed_nfs_port.address.port(),
+        interval: Duration::from_millis(20),
+        timeout: LONG_TIMEOUT,
+        count: Some(3),
+        source_port: SourcePort::Ephemeral,
+        export: Some(export_settings(MountPort::Fixed(
+            closed_mount_port.address.port(),
+        ))),
+    };
+    let (sender, receiver) = mpsc::channel();
+    let started = probing::start(&endpoints, &plan, &sender)
+        .expect("an endpoint that is down altogether does not stop the run");
+    let events = collect_events(&receiver, started.thread_count);
+
+    let null_samples = samples_of(&events, ProbeKind::Null);
+    assert_eq!(null_samples.len(), 3);
+    assert!(
+        null_samples
+            .iter()
+            .all(|sample| sample.outcome == ProbeOutcome::Lost),
+        "{null_samples:?}"
+    );
+}
+
 // Section 6: the command.
 //
 // The `nfspulse` binary runs against the fake server, and the tests read what
@@ -1504,6 +1591,42 @@ fn the_command_fails_with_advice_when_the_export_is_refused() {
     assert!(stderr.contains("'/export'"), "{stderr}");
     assert!(stderr.contains("--reserved-port"), "{stderr}");
     // The refusal came before any probe was sent.
+    assert!(nfs_calls(&server.take_received_calls(), NFS_PROCEDURE_NULL).is_empty());
+}
+
+#[test]
+fn the_command_fails_at_once_when_nothing_answers_on_the_mount_port() {
+    let server = FakeNfsServer::start(Behavior::default());
+    let port = server.address().port().to_string();
+    let wrong_port = ClosedPort::reserve();
+    let mount_port = wrong_port.address.port().to_string();
+    let output = nfspulse(&[
+        "--export",
+        EXPORT_PATH,
+        "--mount-port",
+        &mount_port,
+        "--port",
+        &port,
+        "--count",
+        "20",
+        "--interval",
+        "10",
+        "127.0.0.1",
+    ]);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "a wrong MOUNT port is an error");
+    assert!(stdout.is_empty(), "no summary without a run: {stdout}");
+    assert!(
+        stderr.contains(&format!("--mount-port {mount_port} looks wrong")),
+        "{stderr}"
+    );
+    // The error is all there is to read: no note says that the endpoint
+    // starts as down, because it does not start.
+    assert!(!stderr.contains("starts as down"), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    // The run ended before any probe was sent.
     assert!(nfs_calls(&server.take_received_calls(), NFS_PROCEDURE_NULL).is_empty());
 }
 

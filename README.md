@@ -381,8 +381,12 @@ nfspulse --export /data --json vip1 vip2 |
 - An endpoint that is out of reach when nfspulse starts is shown as down
   from the first second and tried again in the same way. That includes an
   endpoint whose NFS port answers while its MOUNT service or its port
-  mapper gives no answer. nfspulse refuses to start only when a server
-  answers and says no, as for an export that it does not have.
+  mapper gives no answer. nfspulse refuses to start in two cases only. One
+  is a server that answers and says no, as for an export that it does not
+  have. The other is a port given with `--mount-port` on which no endpoint
+  hands out the export's file handle, although the NFS port of at least
+  one of them answers: that port is most likely mistyped, and the run
+  would lose every probe.
 - The endpoints of a run are probed at different moments within the
   interval, so that the client does not have to send to all of them at
   once.

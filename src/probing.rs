@@ -32,7 +32,7 @@ use crate::nfs3::FileHandle;
 use crate::prober;
 use crate::prober::ProberSettings;
 use crate::root_handle;
-use crate::root_handle::{ExportSettings, FetchError};
+use crate::root_handle::{ExportSettings, FetchError, MountPort};
 use crate::sample::ProbeKind;
 use crate::schedule;
 use crate::schedule::Timetable;
@@ -62,13 +62,25 @@ pub struct ProbePlan {
 }
 
 /// What the setup phase obtained for one endpoint.
-struct Preparation {
-    /// The connected stream of the RPC connection, or `None` if the endpoint
-    /// is out of reach.
-    stream: Option<TcpStream>,
-    /// The file handle of the export's root, if the plan names an export and
-    /// the endpoint is in reach.
-    root_handle: Option<FileHandle>,
+enum Preparation {
+    /// The endpoint is in reach.
+    Ready {
+        /// The connected stream of the RPC connection.
+        stream: TcpStream,
+        /// The file handle of the export's root, if the plan names an
+        /// export.
+        root_handle: Option<FileHandle>,
+    },
+    /// The NFS port is out of reach.
+    OutOfReach,
+    /// The NFS port answers, but the services that hand out the export's
+    /// file handle do not.
+    WithoutRootHandle {
+        /// What the attempt to fetch the handle ran into, as a sentence for
+        /// the user. It is a sentence and not an error, because all that
+        /// is ever done with it is to show it.
+        reason: String,
+    },
 }
 
 /// When each kind of probe of one endpoint is due, as time since the start
@@ -122,8 +134,9 @@ pub struct StartedProbes {
 /// # Errors
 ///
 /// Returns a [`StartError`] if something is wrong that waiting will not
-/// cure: a socket or a thread cannot be had on this machine, or a server
-/// that answers will not hand out the export's file handle.
+/// cure: a socket or a thread cannot be had on this machine, a server that
+/// answers will not hand out the export's file handle, or the port given
+/// with `--mount-port` is one that no endpoint hands it out on.
 pub fn start(
     endpoints: &[Endpoint],
     plan: &ProbePlan,
@@ -133,6 +146,7 @@ pub fn start(
     for endpoint in endpoints {
         preparations.push(prepare(endpoint, plan, events)?);
     }
+    check_mount_port(endpoints, plan, &preparations)?;
 
     let run_start = Instant::now() + START_DELAY;
     let mut thread_count = 0;
@@ -178,16 +192,13 @@ fn prepare(
                 events,
                 format!("{error}; the endpoint starts as down"),
             );
-            return Ok(Preparation {
-                stream: None,
-                root_handle: None,
-            });
+            return Ok(Preparation::OutOfReach);
         }
     };
 
     let Some(export) = &plan.export else {
-        return Ok(Preparation {
-            stream: Some(stream),
+        return Ok(Preparation::Ready {
+            stream,
             root_handle: None,
         });
     };
@@ -198,17 +209,15 @@ fn prepare(
         // starting, and it must not keep the other endpoints from being
         // probed. The endpoint is treated like one whose NFS port is out of
         // reach: its prober starts down and fetches the handle when it
-        // connects.
+        // connects. `check_mount_port` has the last word on that.
         Err(error) if error.is_out_of_reach() => {
+            let reason = error.to_string();
             send_note(
                 endpoint,
                 events,
-                format!("{error}; the endpoint starts as down"),
+                format!("{reason}; the endpoint starts as down"),
             );
-            return Ok(Preparation {
-                stream: None,
-                root_handle: None,
-            });
+            return Ok(Preparation::WithoutRootHandle { reason });
         }
         // A server answered and will not hand out the file handle. The
         // cause is the export's settings or the options given, and asking
@@ -223,10 +232,65 @@ fn prepare(
     if let Some(failure) = fetched.unmount_failure {
         send_note(endpoint, events, failure);
     }
-    Ok(Preparation {
-        stream: Some(stream),
+    Ok(Preparation::Ready {
+        stream,
         root_handle: Some(fetched.handle),
     })
+}
+
+/// Fails if the port given with `--mount-port` is one that no endpoint
+/// hands out the export's file handle on, although the NFS port of at least
+/// one of them answers.
+///
+/// A single endpoint cannot tell a wrong port from a MOUNT service that is
+/// down for the moment: in both cases nothing answers there. The endpoints
+/// together can. The option names one port for all of them, so one handle
+/// that was fetched through it proves it right, and an endpoint that does
+/// not answer on it then starts as down, like any other that is out of
+/// reach. Without that proof the port is most likely wrong. The run would
+/// lose every RPC probe for as long as it lasts, with the NULL probes among
+/// them, because a prober does not bring its connection up without the
+/// handle. So the run ends here, with advice.
+///
+/// Endpoints whose NFS port is out of reach say nothing about the port
+/// either way. If there are no others, the run starts.
+fn check_mount_port(
+    endpoints: &[Endpoint],
+    plan: &ProbePlan,
+    preparations: &[Preparation],
+) -> Result<(), StartError> {
+    let Some(export) = &plan.export else {
+        return Ok(());
+    };
+    // Without the option, each endpoint's port mapper names the port, and
+    // there is no one port that could be wrong for all of them.
+    let MountPort::Fixed(port) = export.mount_port else {
+        return Ok(());
+    };
+
+    let mut first_failure = None;
+    for (endpoint, preparation) in endpoints.iter().zip(preparations) {
+        match preparation {
+            // With an export in the plan, an endpoint is only ready once
+            // its handle has been fetched, and it was fetched through this
+            // port.
+            Preparation::Ready { .. } => return Ok(()),
+            Preparation::WithoutRootHandle { reason } => {
+                if first_failure.is_none() {
+                    first_failure = Some((endpoint, reason));
+                }
+            }
+            Preparation::OutOfReach => {}
+        }
+    }
+    match first_failure {
+        Some((endpoint, reason)) => Err(StartError::MountPort {
+            port,
+            endpoint: endpoint.label(),
+            reason: reason.clone(),
+        }),
+        None => Ok(()),
+    }
 }
 
 fn send_note(endpoint: &Endpoint, events: &Sender<Event>, text: String) {
@@ -304,17 +368,19 @@ fn spawn_prober(
     preparation: Preparation,
     events: &Sender<Event>,
 ) -> Result<(), StartError> {
+    // A prober that is handed no connection starts in the down state, and
+    // gets the connection and the file handle by itself.
+    let (stream, root_handle) = match preparation {
+        Preparation::Ready {
+            stream,
+            root_handle,
+        } => (Some(stream), root_handle),
+        Preparation::OutOfReach | Preparation::WithoutRootHandle { .. } => (None, None),
+    };
     let events = events.clone();
     thread::Builder::new()
         .name(format!("rpc {}", settings.address.ip()))
-        .spawn(move || {
-            prober::run(
-                settings,
-                preparation.stream,
-                preparation.root_handle,
-                events,
-            );
-        })
+        .spawn(move || prober::run(settings, stream, root_handle, events))
         .map_err(StartError::Thread)?;
     Ok(())
 }
@@ -346,6 +412,19 @@ pub enum StartError {
         /// What went wrong.
         source: FetchError,
     },
+    /// The NFS port of at least one endpoint answers, and no endpoint
+    /// handed out the export's file handle on the port given with
+    /// `--mount-port`. That port is most likely wrong.
+    MountPort {
+        /// The port that was given.
+        port: u16,
+        /// The label of the first endpoint that did not answer on the port
+        /// although its NFS port answers.
+        endpoint: String,
+        /// What the attempt to fetch the handle from that endpoint ran
+        /// into.
+        reason: String,
+    },
 }
 
 impl fmt::Display for StartError {
@@ -358,6 +437,17 @@ impl fmt::Display for StartError {
             ),
             StartError::Socket(error) => write!(formatter, "{error}"),
             StartError::Export { endpoint, source } => write!(formatter, "{endpoint}: {source}"),
+            StartError::MountPort {
+                port,
+                endpoint,
+                reason,
+            } => write!(
+                formatter,
+                "{endpoint}: {reason}. No endpoint handed out the export's file handle on port \
+                 {port}, so --mount-port {port} looks wrong and nothing was probed. 'rpcinfo -p \
+                 SERVER' lists the port that mountd listens on; without --mount-port, nfspulse \
+                 asks the server for it"
+            ),
         }
     }
 }
@@ -368,6 +458,7 @@ impl Error for StartError {
             StartError::Thread(error) => Some(error),
             StartError::Socket(error) => Some(error),
             StartError::Export { source, .. } => Some(source),
+            StartError::MountPort { .. } => None,
         }
     }
 }

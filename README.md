@@ -46,10 +46,63 @@ selected one, which the keys act on.
 
 Version 1 covers NFSv3 over TCP, on IPv4 and IPv6, on Linux.
 
+## Quick start
+
+On any x86-64 Linux machine, these four lines download nfspulse and point
+it at an NFS server. Put the name or an address of your server in place of
+`nfs.example.com`:
+
+```sh
+curl -LO https://github.com/blakegolliher/nfspulse/releases/latest/download/nfspulse-x86_64-linux.tar.gz
+tar xzf nfspulse-x86_64-linux.tar.gz
+cd nfspulse-x86_64-linux
+./nfspulse nfs.example.com
+```
+
+The live display comes up, with a graph for each address of the server.
+`?` explains what is on it, and `q` quits and prints a summary of the run.
+Nothing is installed and nothing is mounted. The download is one program
+that needs no libraries and, for this, no root.
+
+Three more things to try:
+
+```sh
+./nfspulse 10.0.0.{1..6}                   # six addresses side by side
+./nfspulse --count 100 nfs.example.com     # no display: ten seconds, then a summary
+sudo ./nfspulse --export /data --reserved-port nfs.example.com
+```
+
+The shell turns `10.0.0.{1..6}` into the six addresses from `10.0.0.1` to
+`10.0.0.6`. The last line adds the metadata layer: nfspulse then also reads
+the attributes of the root directory of the export `/data`. Most servers
+allow that only from a reserved port, which is what `sudo` and
+`--reserved-port` are for; see [Reserved ports](#reserved-ports).
+
 ## Installation
 
-nfspulse is a single program without configuration files. Building it needs
-Rust 1.88 or later.
+nfspulse is a single program without configuration files.
+
+### A released build
+
+The archive of the [quick start](#quick-start) holds a program for x86-64
+Linux that is linked statically, so it does not depend on the libraries of
+the system it runs on. It works from wherever it was unpacked. To put it on
+the path of every user:
+
+```sh
+sudo install -m 755 nfspulse-x86_64-linux/nfspulse /usr/local/bin/
+```
+
+Every release has a checksum next to its archive. To compare the two:
+
+```sh
+curl -LO https://github.com/blakegolliher/nfspulse/releases/latest/download/nfspulse-x86_64-linux.tar.gz.sha256
+sha256sum -c nfspulse-x86_64-linux.tar.gz.sha256
+```
+
+### From source
+
+Building nfspulse needs Rust 1.88 or later.
 
 ```sh
 cargo build --release
@@ -409,8 +462,14 @@ neither a real server nor root.
 The source is meant to be read. `src/lib.rs` lists the modules from the
 wire upwards, and every module begins with a description of what it is for.
 
+`packaging/package.sh` builds the archive of a release into `target/dist`.
+
 ## License
 
 nfspulse is released under the MIT license; see [LICENSE](LICENSE). The
 licenses of the crates it is built from are in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+A released build also contains the Rust standard library and the C library
+musl, which it is linked against statically. Their notices are in the
+`licenses` directory of the archive.

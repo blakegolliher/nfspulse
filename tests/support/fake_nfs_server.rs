@@ -20,6 +20,7 @@
 
 use std::fmt;
 use std::io;
+use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -288,8 +289,6 @@ fn read_calls(
     context: &ConnectionContext,
     scheduled_replies_sender: &Sender<ScheduledReply>,
 ) {
-    use std::io::Read;
-
     let mut assembler = RecordAssembler::new();
     let mut buffer = [0u8; READ_BUFFER_SIZE];
     let mut counts = CallCounts::default();
@@ -690,30 +689,51 @@ fn take_due(waiting: &mut Vec<ScheduledReply>, now: Instant) -> Vec<ScheduledRep
     due
 }
 
-/// Writes one reply as a record (RFC 5531 section 11).
-fn write_record(stream: &mut TcpStream, message: &[u8], fragmented: bool) -> io::Result<()> {
-    use std::io::Write;
-
-    if !fragmented {
-        let mut record = record_mark(message.len(), true).to_vec();
-        record.extend_from_slice(message);
-        return stream.write_all(&record);
+/// Writes one reply as a record (RFC 5531 section 11): in one piece, or
+/// broken up if the test asked for fragmented replies.
+fn write_record(stream: &mut TcpStream, message: &[u8], fragment_replies: bool) -> io::Result<()> {
+    if fragment_replies {
+        write_two_fragments(stream, message)
+    } else {
+        write_one_fragment(stream, message)
     }
+}
 
+/// Writes a reply as a single fragment, in one write.
+fn write_one_fragment(stream: &mut TcpStream, message: &[u8]) -> io::Result<()> {
+    let mut record = record_mark(message.len(), FragmentPosition::Last).to_vec();
+    record.extend_from_slice(message);
+    stream.write_all(&record)
+}
+
+/// Writes a reply as two fragments in three writes, the first of which ends
+/// in the middle of a record mark.
+fn write_two_fragments(stream: &mut TcpStream, message: &[u8]) -> io::Result<()> {
     // The first fragment carries five bytes, so that it ends in the middle of
     // an XDR item. Every reply is at least 24 bytes long.
     let (first, second) = message.split_at(5);
-    let first_mark = record_mark(first.len(), false);
-    let second_mark = record_mark(second.len(), true);
+    let first_mark = record_mark(first.len(), FragmentPosition::NotLast);
+    let second_mark = record_mark(second.len(), FragmentPosition::Last);
     stream.write_all(&first_mark[..2])?;
     stream.write_all(&[&first_mark[2..], first].concat())?;
     stream.write_all(&[&second_mark[..], second].concat())
 }
 
-fn record_mark(length: usize, is_last_fragment: bool) -> [u8; 4] {
-    let mut mark = u32::try_from(length).expect("test replies are small");
-    if is_last_fragment {
-        mark |= LAST_FRAGMENT_FLAG;
-    }
+/// Where a fragment stands in its record (RFC 5531 section 11).
+enum FragmentPosition {
+    /// Another fragment of the same record follows.
+    NotLast,
+    /// The record ends with this fragment.
+    Last,
+}
+
+/// Builds the record mark of a fragment (RFC 5531 section 11): the length of
+/// the fragment, with the top bit set if it is the last of its record.
+fn record_mark(length: usize, position: FragmentPosition) -> [u8; 4] {
+    let length = u32::try_from(length).expect("test replies are small");
+    let mark = match position {
+        FragmentPosition::NotLast => length,
+        FragmentPosition::Last => length | LAST_FRAGMENT_FLAG,
+    };
     mark.to_be_bytes()
 }

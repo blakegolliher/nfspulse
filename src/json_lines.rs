@@ -85,12 +85,11 @@ pub fn run(options: &Options) -> Result<(), RunError> {
     }
 }
 
-/// Returns the wall-clock time of a moment on the monotonic clock, as time
-/// since the start of 1970 (UTC). Returns `None` if the wall clock is set
-/// to a time before that.
-fn wall_clock_at(moment: Instant) -> Option<Duration> {
+/// Returns the wall-clock time of a moment on the monotonic clock, or `None`
+/// if the wall clock of this system cannot hold that time.
+fn wall_clock_at(moment: Instant) -> Option<SystemTime> {
     let now = Instant::now();
-    let wall_clock_now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let wall_clock_now = SystemTime::now();
     if moment >= now {
         wall_clock_now.checked_add(moment.duration_since(now))
     } else {
@@ -178,14 +177,16 @@ pub struct SecondLog {
     endpoints: Vec<EndpointLog>,
     /// Number of the oldest second that has not been written.
     next_second: u64,
-    /// The wall-clock time at the start of the run, as time since the
-    /// start of 1970, or `None` if it is not known.
-    wall_clock_start: Option<Duration>,
+    /// The wall-clock time at the start of the run, or `None` if it is not
+    /// known.
+    wall_clock_start: Option<SystemTime>,
 }
 
 impl SecondLog {
     /// Creates the log of a run. `timetables` holds the timetables of each
-    /// endpoint in the order of `endpoints`.
+    /// endpoint in the order of `endpoints`. `wall_clock_start` is the
+    /// wall-clock time at the start of the run, or `None` if it is not
+    /// known.
     ///
     /// # Panics
     ///
@@ -194,7 +195,7 @@ impl SecondLog {
         endpoints: &[Endpoint],
         timetables: &[EndpointTimetables],
         deepest_probe: DeepestProbe,
-        wall_clock_start: Option<Duration>,
+        wall_clock_start: Option<SystemTime>,
     ) -> Self {
         assert_eq!(
             endpoints.len(),
@@ -286,10 +287,11 @@ impl SecondLog {
     }
 
     /// Returns the wall-clock time at which the second with the given
-    /// number began, in milliseconds since the start of 1970 (UTC), or
-    /// `None` if the wall-clock time of the start of the run is not known.
+    /// number began, in milliseconds since the start of 1970 (UTC). Returns
+    /// `None` if the wall-clock time of the start of the run is not known,
+    /// or if the wall clock was set to a time before 1970 then.
     fn timestamp_ms(&self, number: u64) -> Option<u64> {
-        let start = self.wall_clock_start?;
+        let start = self.wall_clock_start?.duration_since(UNIX_EPOCH).ok()?;
         let begin = start.saturating_add(history::start_of_second(number));
         // Milliseconds since 1970 fit in 64 bits for the next 500 million
         // years.
@@ -448,7 +450,7 @@ mod tests {
             &endpoints,
             &vec![timetables; endpoint_count],
             deepest_probe,
-            Some(Duration::from_millis(1_798_545_600_370)),
+            Some(UNIX_EPOCH + Duration::from_millis(1_798_545_600_370)),
         )
     }
 
@@ -692,6 +694,26 @@ mod tests {
     }
 
     #[test]
+    fn a_wall_clock_set_before_1970_gives_a_line_without_a_time() {
+        let endpoints = endpoint::resolve_targets(&["127.0.0.1".to_string()]).unwrap();
+        let ten_seconds_before_1970 = UNIX_EPOCH - Duration::from_secs(10);
+        let mut log = SecondLog::new(
+            &endpoints,
+            &[timetables(None, None, true)],
+            DeepestProbe::Getattr,
+            Some(ten_seconds_before_1970),
+        );
+        record_healthy_second(&mut log, 0, 0);
+        let lines = log.take_complete();
+        assert_eq!(lines[0].timestamp_ms, None);
+        assert!(
+            serde_json::to_string(&lines[0])
+                .unwrap()
+                .starts_with(r#"{"second":0,"timestamp_ms":null,"#)
+        );
+    }
+
+    #[test]
     fn a_run_with_a_count_ends_with_its_last_second_and_is_written_whole() {
         // Six probes of each RPC type, 250 ms apart: four in second 0 and
         // two in second 1. Two handshakes cover that stretch.
@@ -735,7 +757,9 @@ mod tests {
         let earlier = wall_clock_at(now).unwrap();
         let later = wall_clock_at(now + Duration::from_secs(10)).unwrap();
         // The two readings are taken a moment apart, so allow a second.
-        let difference = later.saturating_sub(earlier);
+        let difference = later
+            .duration_since(earlier)
+            .expect("the later moment is not before the earlier one");
         assert!(
             difference >= Duration::from_secs(9) && difference <= Duration::from_secs(11),
             "{difference:?}"

@@ -212,3 +212,129 @@ impl From<RpcError> for CallError {
         CallError::Malformed(error)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use super::*;
+    use crate::nfs3;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Length in bytes of the record that carries a NULL call with an
+    /// AUTH_NONE credential: a record mark and ten 32-bit words.
+    const NULL_CALL_RECORD_LENGTH: usize = 44;
+
+    /// Starts a server on a loopback port and returns its address. The
+    /// server accepts one connection, reads one NULL call from it, and hands
+    /// the XID of the call and the connection to `answer`.
+    fn serve_one_call(answer: impl FnOnce([u8; 4], TcpStream) + Send + 'static) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            let (mut stream, _client_address) = listener.accept().unwrap();
+            let mut call = [0u8; NULL_CALL_RECORD_LENGTH];
+            stream.read_exact(&mut call).unwrap();
+            // The XID follows the four bytes of the record mark.
+            let xid = [call[4], call[5], call[6], call[7]];
+            answer(xid, stream);
+        });
+        address
+    }
+
+    /// Makes one NULL call to the server at `address`.
+    fn call_null(address: SocketAddr, timeout: Duration) -> Result<Vec<u8>, CallError> {
+        let mut client = RpcClient::try_new(address, timeout, SourcePort::Ephemeral).unwrap();
+        client.call(nfs3::NULL, &Credential::None, &[])
+    }
+
+    /// Returns the record of a reply to the call with the given XID, written
+    /// out from RFC 5531 sections 9 and 11. `accept_status` is the low byte
+    /// of `accept_stat`, and `results` follow it.
+    fn reply_record(xid: [u8; 4], accept_status: u8, results: &[u8]) -> Vec<u8> {
+        let mut message = Vec::new();
+        message.extend_from_slice(&xid);
+        message.extend_from_slice(&[0, 0, 0, 1]); // msg_type = REPLY
+        message.extend_from_slice(&[0, 0, 0, 0]); // reply_stat = MSG_ACCEPTED
+        message.extend_from_slice(&[0, 0, 0, 0]); // verf.flavor = AUTH_NONE
+        message.extend_from_slice(&[0, 0, 0, 0]); // verf.body length = 0
+        message.extend_from_slice(&[0, 0, 0, accept_status]);
+        message.extend_from_slice(results);
+
+        // The record mark: the flag of a last fragment and the length.
+        let mark = 0x8000_0000 | message.len() as u32;
+        let mut record = mark.to_be_bytes().to_vec();
+        record.extend_from_slice(&message);
+        record
+    }
+
+    #[test]
+    fn returns_the_results_of_a_reply_that_arrives_in_two_pieces() {
+        let address = serve_one_call(|xid, mut stream| {
+            let record = reply_record(xid, 0, &[0xde, 0xad, 0xbe, 0xef]);
+            // The first piece ends in the middle of the record mark.
+            stream.write_all(&record[..2]).unwrap();
+            thread::sleep(Duration::from_millis(20));
+            stream.write_all(&record[2..]).unwrap();
+        });
+        let results = call_null(address, TEST_TIMEOUT).unwrap();
+        assert_eq!(results, [0xde, 0xad, 0xbe, 0xef]);
+    }
+
+    #[test]
+    fn skips_a_reply_to_another_call() {
+        let address = serve_one_call(|xid, mut stream| {
+            let other_xid = [xid[0], xid[1], xid[2], xid[3] ^ 0xff];
+            let mut records = reply_record(other_xid, 0, &[1, 1, 1, 1]);
+            records.extend(reply_record(xid, 0, &[2, 2, 2, 2]));
+            stream.write_all(&records).unwrap();
+        });
+        let results = call_null(address, TEST_TIMEOUT).unwrap();
+        assert_eq!(results, [2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn reports_a_call_that_the_server_refuses() {
+        let address = serve_one_call(|xid, mut stream| {
+            // accept_stat = PROG_UNAVAIL
+            stream.write_all(&reply_record(xid, 1, &[])).unwrap();
+        });
+        let error = call_null(address, TEST_TIMEOUT).unwrap_err();
+        assert!(
+            matches!(error, CallError::Rejected(Rejection::ProgramUnavailable)),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn reports_a_server_that_hangs_up_without_replying() {
+        let address = serve_one_call(|_xid, stream| drop(stream));
+        let error = call_null(address, TEST_TIMEOUT).unwrap_err();
+        assert!(matches!(error, CallError::ConnectionClosed), "{error:?}");
+    }
+
+    #[test]
+    fn gives_up_when_no_reply_arrives_within_the_timeout() {
+        let timeout = Duration::from_millis(100);
+        // The server keeps the connection open and silent until the test is
+        // over, which it learns when `end_of_test` is dropped.
+        let (end_of_test, wait_for_end_of_test) = mpsc::channel::<()>();
+        let address = serve_one_call(move |_xid, stream| {
+            let _ = wait_for_end_of_test.recv();
+            drop(stream);
+        });
+
+        let started = Instant::now();
+        let error = call_null(address, timeout).unwrap_err();
+        // A wait cannot end early, so this bound is exact.
+        assert!(started.elapsed() >= timeout);
+        assert!(
+            matches!(error, CallError::TimedOut { timeout: reported } if reported == timeout),
+            "{error:?}"
+        );
+        drop(end_of_test);
+    }
+}

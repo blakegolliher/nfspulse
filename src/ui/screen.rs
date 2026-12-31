@@ -588,7 +588,7 @@ fn title_of<'run>(
 /// Returns the scale for graphs that show the given columns.
 fn scale_for(kind: ScaleKind, columns_of_each: &[Vec<Column>]) -> Scale {
     let mut tallest: Option<Duration> = None;
-    let mut lowest_edge: Option<Duration> = None;
+    let mut lowest_band_top: Option<Duration> = None;
     for columns in columns_of_each {
         for column in columns {
             let Some(lowest_segment) = column.segments.first() else {
@@ -598,13 +598,13 @@ fn scale_for(kind: ScaleKind, columns_of_each: &[Vec<Column>]) -> Scale {
             if tallest.is_none_or(|tallest| height > tallest) {
                 tallest = Some(height);
             }
-            let edge = lowest_segment.thickness;
-            if lowest_edge.is_none_or(|lowest_edge| edge < lowest_edge) {
-                lowest_edge = Some(edge);
+            let band_top = lowest_segment.thickness;
+            if lowest_band_top.is_none_or(|lowest_band_top| band_top < lowest_band_top) {
+                lowest_band_top = Some(band_top);
             }
         }
     }
-    Scale::for_columns(kind, lowest_edge, tallest)
+    Scale::for_columns(kind, lowest_band_top, tallest)
 }
 
 /// Returns the hints for the keys that do something in the present state

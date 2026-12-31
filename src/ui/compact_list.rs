@@ -287,19 +287,14 @@ mod tests {
         }
     }
 
+    /// Draws the list as [`draw_buffer`] does and returns the rows of text.
     fn draw(rows: &[Row<'_>], selected: usize, width: u16, height: u16) -> Vec<String> {
-        let buffer = draw_buffer(rows, selected, width, height);
-        let mut lines = Vec::new();
-        for y in 0..height {
-            let mut line = String::new();
-            for x in 0..width {
-                line.push_str(buffer[(x, y)].symbol());
-            }
-            lines.push(line);
-        }
-        lines
+        rows_of(&draw_buffer(rows, selected, width, height))
     }
 
+    /// Draws the list of a run with an export into a buffer of the given
+    /// size. The row at `selected` carries the mark of the selection and is
+    /// the one kept in sight, as the screen draws it.
     fn draw_buffer(rows: &[Row<'_>], selected: usize, width: u16, height: u16) -> Buffer {
         let area = Rect::new(0, 0, width, height);
         let mut buffer = Buffer::empty(area);
@@ -314,6 +309,19 @@ mod tests {
             &Theme::new(ColorMode::TrueColor),
         );
         buffer
+    }
+
+    fn rows_of(buffer: &Buffer) -> Vec<String> {
+        let area = *buffer.area();
+        let mut rows = Vec::new();
+        for y in 0..area.height {
+            let mut row = String::new();
+            for x in 0..area.width {
+                row.push_str(buffer[(x, y)].symbol());
+            }
+            rows.push(row);
+        }
+        rows
     }
 
     #[test]
@@ -377,12 +385,8 @@ mod tests {
             DeepestProbe::Null,
             &Theme::new(ColorMode::TrueColor),
         );
-        let mut heading = String::new();
-        for x in 0..60 {
-            heading.push_str(buffer[(x, 0)].symbol());
-        }
         assert_eq!(
-            heading,
+            rows_of(&buffer)[0],
             format!(
                 "{:<25}{:>7}{:>7}{:>7}{:>7}{:>7}",
                 "  endpoint", "p50", "p99", "net", "rpc", "loss"
@@ -397,11 +401,15 @@ mod tests {
         for address in &addresses {
             rows.push(row(address, summary(90, 50, 170, 420)));
         }
+        // A list of 40 cells has two columns of figures, which leave 26
+        // cells for the names.
         let names = |selected: usize| -> Vec<String> {
-            draw(&rows, selected, 40, 4)
-                .iter()
-                .map(|line| line[..line.len().min(28)].trim_end().to_string())
-                .collect()
+            let mut names = Vec::new();
+            for line in draw(&rows, selected, 40, 4) {
+                let name: String = line.chars().take(26).collect();
+                names.push(name.trim_end().to_string());
+            }
+            names
         };
         // Three of nine rows fit. At the top the list starts with the first.
         assert_eq!(
@@ -453,12 +461,8 @@ mod tests {
         let mut down = row("10.0.0.6", lossy);
         down.title.link = Some(LinkState::Down);
         let buffer = draw_buffer(&[down], 0, 72, 2);
-        let mut line = String::new();
-        for x in 0..72 {
-            line.push_str(buffer[(x, 1)].symbol());
-        }
         assert_eq!(
-            line,
+            rows_of(&buffer)[1],
             "▶ 10.0.0.6 ▼ down                0.31   0.42   0.09   0.05   0.17  57.3%"
         );
         let lost = Theme::new(ColorMode::TrueColor).lost_style().fg;

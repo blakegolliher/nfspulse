@@ -460,8 +460,7 @@ impl Prober {
         if let Some(export) = &self.settings.export
             && self.root_handle.is_none()
         {
-            let server = self.settings.address.ip();
-            let fetched = root_handle::fetch(server, export, self.settings.timeout)
+            let fetched = root_handle::fetch(self.settings.address, export, self.settings.timeout)
                 .map_err(|error| error.to_string())?;
             self.root_handle = Some(fetched.handle);
             unmount_failure = fetched.unmount_failure;

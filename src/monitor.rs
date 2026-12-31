@@ -197,12 +197,11 @@ fn prepare(
     // The NFS port answers, so the server is up. If it will not hand out the
     // file handle now, the cause is the export's settings or the options
     // given, and trying again would not change the answer.
-    let fetched = root_handle::fetch(endpoint.ip(), export, plan.timeout).map_err(|source| {
-        StartError::Export {
+    let fetched =
+        root_handle::fetch(address, export, plan.timeout).map_err(|source| StartError::Export {
             endpoint: endpoint.label(),
             source,
-        }
-    })?;
+        })?;
     if let Some(failure) = fetched.unmount_failure {
         send_note(endpoint, events, failure);
     }

@@ -900,7 +900,7 @@ fn the_root_handle_is_fetched_through_the_port_mapper_and_the_mount_is_undone() 
     let export = export_settings(MountPort::AskPortMapper {
         port: server.address().port(),
     });
-    let fetched = root_handle::fetch(server.address().ip(), &export, LONG_TIMEOUT)
+    let fetched = root_handle::fetch(server.address(), &export, LONG_TIMEOUT)
         .expect("the fake server hands out its export");
 
     assert_eq!(fetched.handle.as_bytes(), ROOT_HANDLE);
@@ -928,7 +928,7 @@ fn a_refused_mount_suggests_a_reserved_port_and_is_not_followed_by_umnt() {
         ..Behavior::default()
     });
     let export = export_settings(MountPort::Fixed(server.address().port()));
-    let error = root_handle::fetch(server.address().ip(), &export, LONG_TIMEOUT)
+    let error = root_handle::fetch(server.address(), &export, LONG_TIMEOUT)
         .expect_err("the server refuses the mount");
 
     assert!(matches!(error, FetchError::Refused { .. }), "{error:?}");
@@ -950,7 +950,7 @@ fn an_export_the_server_does_not_have_is_reported_by_name() {
         path: ExportPath::try_new("/no/such/export").expect("the export path is valid"),
         ..export_settings(MountPort::Fixed(server.address().port()))
     };
-    let error = root_handle::fetch(server.address().ip(), &export, LONG_TIMEOUT)
+    let error = root_handle::fetch(server.address(), &export, LONG_TIMEOUT)
         .expect_err("the server has no such export");
 
     let message = error.to_string();
@@ -968,7 +968,7 @@ fn a_port_mapper_without_a_mount_service_is_reported() {
     let export = export_settings(MountPort::AskPortMapper {
         port: server.address().port(),
     });
-    let error = root_handle::fetch(server.address().ip(), &export, LONG_TIMEOUT)
+    let error = root_handle::fetch(server.address(), &export, LONG_TIMEOUT)
         .expect_err("the port mapper knows no MOUNT service");
 
     assert!(

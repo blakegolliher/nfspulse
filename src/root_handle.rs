@@ -11,7 +11,7 @@
 
 use std::error::Error;
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::connection::{ConnectError, SourcePort};
@@ -65,23 +65,25 @@ pub struct RootHandle {
 /// Fetches the file handle of the root of an export from the server at
 /// `server`. Each step of the conversation may take up to `timeout`.
 ///
+/// The port of `server` plays no part: the conversation goes to the ports of
+/// the port mapper and the MOUNT service. The rest of the address is used
+/// as it is, including the scope that an IPv6 link-local address needs.
+///
 /// # Errors
 ///
 /// Returns a [`FetchError`] if the port mapper or the MOUNT service cannot be
 /// reached, answers with something other than the protocol describes, or
 /// refuses the request.
 pub fn fetch(
-    server: IpAddr,
+    server: SocketAddr,
     export: &ExportSettings,
     timeout: Duration,
 ) -> Result<RootHandle, FetchError> {
     let mount_port = match export.mount_port {
         MountPort::Fixed(port) => port,
-        MountPort::AskPortMapper { port } => {
-            ask_port_mapper(SocketAddr::new(server, port), timeout)?
-        }
+        MountPort::AskPortMapper { port } => ask_port_mapper(at_port(server, port), timeout)?,
     };
-    let address = SocketAddr::new(server, mount_port);
+    let address = at_port(server, mount_port);
     let mut client = RpcClient::try_new(address, timeout, export.source_port)
         .map_err(FetchError::MountUnreachable)?;
 
@@ -91,6 +93,15 @@ pub fn fetch(
         handle,
         unmount_failure,
     })
+}
+
+/// Returns the address of another port on the same server.
+///
+/// Building the address anew from the server's IP address would drop the
+/// scope of an IPv6 link-local address, and a connection to it would fail.
+fn at_port(mut server: SocketAddr, port: u16) -> SocketAddr {
+    server.set_port(port);
+    server
 }
 
 /// Asks the port mapper at `address` for the TCP port of the MOUNT service.
@@ -310,8 +321,25 @@ impl Error for FetchError {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv6Addr, SocketAddrV6};
+
     use super::*;
     use crate::rpc::Rejection;
+
+    #[test]
+    fn another_port_of_a_link_local_address_keeps_its_scope() {
+        let link_local = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
+        let scope_id = 3;
+        let nfs_port = SocketAddr::V6(SocketAddrV6::new(link_local, 2049, 0, scope_id));
+
+        let SocketAddr::V6(port_mapper) = at_port(nfs_port, 111) else {
+            panic!("the address is still an IPv6 address");
+        };
+
+        assert_eq!(port_mapper.ip(), &link_local);
+        assert_eq!(port_mapper.port(), 111);
+        assert_eq!(port_mapper.scope_id(), scope_id);
+    }
 
     fn refusal(status: u32, source_port: SourcePort) -> String {
         let error = FetchError::Refused {

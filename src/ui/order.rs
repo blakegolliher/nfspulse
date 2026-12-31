@@ -1,4 +1,12 @@
 //! The order in which the display lists the endpoints.
+//!
+//! There are two, see [`SortOrder`]. The user switches between them with
+//! the `s` key. Until then the layout decides: panels are in the order the
+//! endpoints were given in, and the compact list starts with the worst.
+//!
+//! [`App`](crate::ui::app::App) works out the order from worst to best once
+//! a second with [`worst_first`], from the summaries of the seconds that
+//! the graphs show.
 
 use std::cmp::Ordering;
 
@@ -34,8 +42,12 @@ impl SortOrder {
 /// without a reason.
 pub fn worst_first(summaries: &[WindowSummary]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..summaries.len()).collect();
-    // The sort is stable, which is what keeps equal endpoints in place.
-    order.sort_by(|&first, &second| compare_badness(&summaries[second], &summaries[first]));
+    // Worst first is descending badness, which is why the comparison is
+    // reversed. The sort is stable, which is what keeps equal endpoints in
+    // place.
+    order.sort_by(|&first, &second| {
+        compare_badness(&summaries[first], &summaries[second]).reverse()
+    });
     order
 }
 

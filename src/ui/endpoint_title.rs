@@ -68,21 +68,21 @@ impl<'run> EndpointTitle<'run> {
     /// apart. If that is still too long, the state shrinks to its mark.
     /// Whatever does not fit then is for the caller to cut off.
     pub fn line(&self, room: u16, theme: &Theme) -> Line<'run> {
-        let candidates = [
-            (self.label, StateWording::InWords),
-            (self.address, StateWording::InWords),
-            (self.address, StateWording::MarkOnly),
-        ];
-        let mut title = Line::default();
-        for (label, wording) in candidates {
-            title = self.line_with(label, wording, theme);
-            if title.width() <= usize::from(room) {
-                break;
-            }
+        let room = usize::from(room);
+
+        let full = self.line_with(self.label, StateWording::InWords, theme);
+        if full.width() <= room {
+            return full;
         }
-        title
+        let with_address = self.line_with(self.address, StateWording::InWords, theme);
+        if with_address.width() <= room {
+            return with_address;
+        }
+        self.line_with(self.address, StateWording::MarkOnly, theme)
     }
 
+    /// Builds the title with the given name for the endpoint, and with its
+    /// state said in the given way.
     fn line_with(&self, label: &'run str, wording: StateWording, theme: &Theme) -> Line<'run> {
         let mut spans = Vec::new();
         if self.selection == Selection::Selected {

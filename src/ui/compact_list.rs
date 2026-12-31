@@ -84,6 +84,9 @@ impl Figure {
 /// in words next to the endpoint, and then the 99th percentile. The median
 /// and the loss are what the list is sorted by, so they stay.
 fn figures_for(width: u16, deepest_probe: DeepestProbe) -> Vec<Figure> {
+    let leaves_room_for_the_name =
+        |figures: &[Figure]| width >= MIN_NAME_WIDTH + figures_width(figures);
+
     let mut everything = vec![
         Figure::Median,
         Figure::Percentile99,
@@ -94,19 +97,15 @@ fn figures_for(width: u16, deepest_probe: DeepestProbe) -> Vec<Figure> {
         everything.push(Figure::Metadata);
     }
     everything.push(Figure::Loss);
-
-    let choices = [
-        everything,
-        vec![Figure::Median, Figure::Percentile99, Figure::Loss],
-        vec![Figure::Median, Figure::Loss],
-    ];
-    let fewest = choices[choices.len() - 1].clone();
-    for figures in choices {
-        if width >= MIN_NAME_WIDTH + figures_width(&figures) {
-            return figures;
-        }
+    if leaves_room_for_the_name(&everything) {
+        return everything;
     }
-    fewest
+
+    let without_layers = vec![Figure::Median, Figure::Percentile99, Figure::Loss];
+    if leaves_room_for_the_name(&without_layers) {
+        return without_layers;
+    }
+    vec![Figure::Median, Figure::Loss]
 }
 
 /// Returns the width that the given columns of figures take together.

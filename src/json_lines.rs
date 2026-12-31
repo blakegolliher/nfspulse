@@ -406,46 +406,72 @@ mod tests {
     use crate::sample::ProbeOutcome;
     use crate::schedule::Timetable;
 
-    /// Timetables like those of a run with `--interval 250`: a handshake
-    /// at 100 ms of each second, NULL at 0, 250, 500 and 750 ms, and
-    /// GETATTR half an interval after each NULL. `limit` is the number of
-    /// probes of each RPC type, and `handshake_limit` that of handshakes.
-    fn timetables(
-        limit: Option<u64>,
-        handshake_limit: Option<u64>,
-        has_export: bool,
-    ) -> EndpointTimetables {
+    /// Timetables like those of a run with `--interval 250` and an export,
+    /// and without `--count`: a handshake at 100 ms of each second, NULL at
+    /// 0, 250, 500 and 750 ms, and GETATTR half an interval after each
+    /// NULL.
+    fn timetables_with_export() -> EndpointTimetables {
         let interval = Duration::from_millis(250);
         EndpointTimetables {
             handshake: Timetable {
                 first_offset: Duration::from_millis(100),
                 interval: Duration::from_secs(1),
-                limit: handshake_limit,
+                limit: None,
             },
             null: Timetable {
                 first_offset: Duration::ZERO,
                 interval,
-                limit,
+                limit: None,
             },
             getattr: Timetable {
                 first_offset: interval / 2,
                 interval,
-                limit: if has_export { limit } else { Some(0) },
+                limit: None,
             },
         }
     }
 
-    fn log_of(endpoint_count: usize, timetables: EndpointTimetables) -> SecondLog {
+    /// The same timetables for a run without an export, in which no GETATTR
+    /// probe is ever due.
+    fn timetables_without_export() -> EndpointTimetables {
+        let mut timetables = timetables_with_export();
+        timetables.getattr.limit = Some(0);
+        timetables
+    }
+
+    /// Returns the log of a run with an export against the given number of
+    /// endpoints.
+    fn log_with_export(endpoint_count: usize) -> SecondLog {
+        log_of(
+            endpoint_count,
+            timetables_with_export(),
+            DeepestProbe::Getattr,
+        )
+    }
+
+    /// Returns the log of a run without an export against the given number
+    /// of endpoints.
+    fn log_without_export(endpoint_count: usize) -> SecondLog {
+        log_of(
+            endpoint_count,
+            timetables_without_export(),
+            DeepestProbe::Null,
+        )
+    }
+
+    /// Returns the log of a run against the addresses 127.0.0.1, 127.0.0.2
+    /// and so on, each with the given timetables. The run starts at a
+    /// wall-clock time of 1,798,545,600,370 ms since 1970.
+    fn log_of(
+        endpoint_count: usize,
+        timetables: EndpointTimetables,
+        deepest_probe: DeepestProbe,
+    ) -> SecondLog {
         let mut targets = Vec::new();
         for last in 1..=endpoint_count {
             targets.push(format!("127.0.0.{last}"));
         }
         let endpoints = endpoint::resolve_targets(&targets).unwrap();
-        let deepest_probe = if timetables.getattr.limit == Some(0) {
-            DeepestProbe::Null
-        } else {
-            DeepestProbe::Getattr
-        };
         SecondLog::new(
             &endpoints,
             &vec![timetables; endpoint_count],
@@ -499,7 +525,7 @@ mod tests {
 
     #[test]
     fn a_second_is_written_when_its_last_probe_has_an_outcome() {
-        let mut log = log_of(1, timetables(None, None, true));
+        let mut log = log_with_export(1);
         log.record(&sample(0, ProbeKind::Handshake, 100, answered(90)));
         for quarter in 0..4 {
             log.record(&sample(0, ProbeKind::Null, quarter * 250, answered(140)));
@@ -521,7 +547,7 @@ mod tests {
 
     #[test]
     fn a_lost_probe_holds_back_its_second_and_the_seconds_after_it() {
-        let mut log = log_of(1, timetables(None, None, true));
+        let mut log = log_with_export(1);
         // Second 0 is complete but for one NULL probe, whose answer has not
         // come. Seconds 1 and 2 are complete.
         log.record(&sample(0, ProbeKind::Handshake, 100, answered(90)));
@@ -550,7 +576,7 @@ mod tests {
 
     #[test]
     fn a_second_waits_for_every_endpoint() {
-        let mut log = log_of(2, timetables(None, None, true));
+        let mut log = log_with_export(2);
         record_healthy_second(&mut log, 0, 0);
         assert_eq!(log.take_complete(), []);
         record_healthy_second(&mut log, 1, 0);
@@ -563,7 +589,7 @@ mod tests {
 
     #[test]
     fn a_line_holds_the_counts_latencies_and_layers_of_its_second() {
-        let mut log = log_of(1, timetables(None, None, true));
+        let mut log = log_with_export(1);
         log.record(&sample(0, ProbeKind::Handshake, 100, answered(90)));
         // NULL: 130, 150 and 170 µs, and one lost.
         log.record(&sample(0, ProbeKind::Null, 0, answered(150)));
@@ -636,7 +662,7 @@ mod tests {
 
     #[test]
     fn a_line_is_one_json_object_with_nanoseconds_and_nulls() {
-        let mut log = log_of(1, timetables(None, None, true));
+        let mut log = log_with_export(1);
         // The handshake of this second was lost, so the network layer is
         // not known, and neither is how much of NULL is the RPC layer.
         log.record(&sample(0, ProbeKind::Handshake, 100, ProbeOutcome::Lost));
@@ -665,7 +691,7 @@ mod tests {
 
     #[test]
     fn without_an_export_a_line_has_no_getattr_and_no_metadata_layer() {
-        let mut log = log_of(1, timetables(None, None, false));
+        let mut log = log_without_export(1);
         log.record(&sample(0, ProbeKind::Handshake, 100, answered(90)));
         for quarter in 0..4 {
             log.record(&sample(0, ProbeKind::Null, quarter * 250, answered(140)));
@@ -684,7 +710,7 @@ mod tests {
 
     #[test]
     fn the_time_of_a_line_is_the_start_of_the_run_plus_its_second() {
-        let mut log = log_of(1, timetables(None, None, true));
+        let mut log = log_with_export(1);
         for second in 0..3 {
             record_healthy_second(&mut log, 0, second);
         }
@@ -699,7 +725,7 @@ mod tests {
         let ten_seconds_before_1970 = UNIX_EPOCH - Duration::from_secs(10);
         let mut log = SecondLog::new(
             &endpoints,
-            &[timetables(None, None, true)],
+            &[timetables_with_export()],
             DeepestProbe::Getattr,
             Some(ten_seconds_before_1970),
         );
@@ -717,7 +743,11 @@ mod tests {
     fn a_run_with_a_count_ends_with_its_last_second_and_is_written_whole() {
         // Six probes of each RPC type, 250 ms apart: four in second 0 and
         // two in second 1. Two handshakes cover that stretch.
-        let mut log = log_of(1, timetables(Some(6), Some(2), true));
+        let mut timetables = timetables_with_export();
+        timetables.null.limit = Some(6);
+        timetables.getattr.limit = Some(6);
+        timetables.handshake.limit = Some(2);
+        let mut log = log_of(1, timetables, DeepestProbe::Getattr);
         record_healthy_second(&mut log, 0, 0);
         log.record(&sample(0, ProbeKind::Handshake, 1_100, answered(90)));
         for quarter in 0..2 {
@@ -735,7 +765,7 @@ mod tests {
 
     #[test]
     fn samples_may_arrive_in_any_order() {
-        let mut log = log_of(1, timetables(None, None, true));
+        let mut log = log_with_export(1);
         // All of second 1 arrives before the last probe of second 0.
         record_healthy_second(&mut log, 0, 1);
         log.record(&sample(0, ProbeKind::Handshake, 100, answered(90)));
@@ -768,7 +798,7 @@ mod tests {
 
     #[test]
     fn lines_are_written_one_object_to_a_line() {
-        let mut log = log_of(1, timetables(None, None, false));
+        let mut log = log_without_export(1);
         for second in 0..2 {
             let begin = second * 1000;
             log.record(&sample(0, ProbeKind::Handshake, begin + 100, answered(90)));

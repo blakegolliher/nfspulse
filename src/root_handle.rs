@@ -88,7 +88,13 @@ pub fn fetch(
         .map_err(FetchError::MountUnreachable)?;
 
     let handle = mount_export(&mut client, address, export)?;
-    let unmount_failure = unmount_export(&mut client, export).err();
+    // The handle is good whether or not the server takes the client off its
+    // mount list again, so a failure of that is passed on as a sentence for
+    // the user and not as an error.
+    let unmount_failure = match unmount_export(&mut client, export) {
+        Ok(()) => None,
+        Err(error) => Some(error.to_string()),
+    };
     Ok(RootHandle {
         handle,
         unmount_failure,
@@ -148,24 +154,41 @@ fn mount_export(
 }
 
 /// Sends UMNT, so that the server's mount list does not keep an entry for a
-/// client that has mounted nothing. Returns a sentence for the user if that
-/// fails.
+/// client that has mounted nothing.
 ///
 /// The mount list is a courtesy to administrators and plays no part in
 /// access control. A failure here costs a stale line in `showmount -a` and
 /// nothing else, which is why it does not fail the fetch.
-fn unmount_export(client: &mut RpcClient, export: &ExportSettings) -> Result<(), String> {
+fn unmount_export(client: &mut RpcClient, export: &ExportSettings) -> Result<(), UnmountError> {
     let arguments = mount::encode_path_argument(&export.path);
-    let explain = |reason: String| {
-        format!(
-            "could not take this client off the server's mount list again: {reason}; the stale \
-             entry is harmless"
-        )
-    };
     let results = client
         .call(mount::UMNT, &export.credential, &arguments)
-        .map_err(|error| explain(error.to_string()))?;
-    mount::decode_umnt_result(&results).map_err(|error| explain(error.to_string()))
+        .map_err(UnmountError::Call)?;
+    mount::decode_umnt_result(&results).map_err(UnmountError::Reply)
+}
+
+/// Why the client may still be on the server's mount list.
+#[derive(Debug)]
+enum UnmountError {
+    /// The UMNT call brought back no results: it failed on the way, or the
+    /// server refused it.
+    Call(CallError),
+    /// The reply to UMNT was not what the protocol describes.
+    Reply(MountError),
+}
+
+impl fmt::Display for UnmountError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "could not take this client off the server's mount list again: "
+        )?;
+        match self {
+            UnmountError::Call(error) => write!(formatter, "{error}")?,
+            UnmountError::Reply(error) => write!(formatter, "{error}")?,
+        }
+        write!(formatter, "; the stale entry is harmless")
+    }
 }
 
 /// Why the file handle of an export's root could not be fetched.
@@ -401,6 +424,15 @@ mod tests {
             source_port: SourcePort::Ephemeral,
         };
         assert!(!error.to_string().contains("--reserved-port"));
+    }
+
+    #[test]
+    fn a_failed_unmount_is_explained_as_harmless() {
+        let error = UnmountError::Call(CallError::ConnectionClosed);
+        let message = error.to_string();
+        assert!(message.contains("mount list"), "{message}");
+        assert!(message.contains("closed the connection"), "{message}");
+        assert!(message.contains("harmless"), "{message}");
     }
 
     #[test]

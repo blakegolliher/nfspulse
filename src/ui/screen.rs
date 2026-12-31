@@ -65,8 +65,10 @@ const HEADER_HEIGHT: u16 = TITLE_HEIGHT + LEGEND_HEIGHT;
 /// Rows of the key hints, at the bottom of the display.
 const HINTS_HEIGHT: u16 = 1;
 
-/// Narrowest terminal the display is drawn on. Below this the figures in a
-/// panel's frame no longer fit.
+/// Narrowest terminal the display is drawn on. A panel of this width has a
+/// graph of 29 seconds. Not every text fits at this width: the figures of
+/// the three layers at the foot of a panel need 45 columns or more, and a
+/// narrower panel cuts them off where its room ends.
 const MIN_WIDTH: u16 = 40;
 
 /// Lowest terminal the display is drawn on: room for the header, one panel

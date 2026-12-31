@@ -6,8 +6,8 @@
 //! │  1.50 ┤                                                      │
 //! │  1.00 ┤                                                      │
 //! │  0.50 ┤                                                      │
-//! │  0.00 ┤▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃ │
-//! └ net 0.09  rpc 0.05  meta 0.17                       loss 0.0% ┘
+//! │  0.00 ┤▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅ │
+//! └ net 0.09  rpc 0.05  meta 0.17 ──────────────────── loss 0.0% ┘
 //! ```
 //!
 //! The 99th percentile is a number in the title and not a line in the graph.
@@ -26,7 +26,7 @@ use std::time::Duration;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Block;
+use ratatui::widgets::{Block, Widget};
 
 use crate::history::{Band, Column, WindowSummary};
 use crate::output::NOT_AVAILABLE;
@@ -45,6 +45,9 @@ pub const MIN_HEIGHT: u16 = 6;
 
 /// Width of the frame's two vertical lines together.
 const FRAME_WIDTH: u16 = 2;
+
+/// Height of the frame's two horizontal lines together.
+const FRAME_HEIGHT: u16 = 2;
 
 /// Width of the axis left of the graph: a space, the label, a space and the
 /// tick mark.
@@ -92,9 +95,7 @@ pub fn graph_width(panel_width: u16) -> u16 {
 /// Draws the panel into `area`. `scale` says which latencies the bottom and
 /// the top of its graph stand for.
 pub fn render(area: Rect, buffer: &mut Buffer, panel: &Panel<'_>, scale: Scale, theme: &Theme) {
-    use ratatui::widgets::Widget;
-
-    if area.width < FRAME_WIDTH || area.height < FRAME_WIDTH {
+    if area.width < FRAME_WIDTH || area.height < FRAME_HEIGHT {
         return;
     }
     let frame = Block::bordered().border_style(panel.title.frame_style(theme));

@@ -140,25 +140,41 @@ mod tests {
         Duration::from_micros(value)
     }
 
-    /// Layers in microseconds.
-    fn layers(network: u64, rpc: u64, metadata: u64) -> Layers {
+    /// The layers of a healthy endpoint: a network layer of 90, an RPC
+    /// layer of 50 and a metadata layer of 170 microseconds.
+    const HEALTHY: Layers = Layers {
+        network: Some(Duration::from_micros(90)),
+        rpc: Some(Duration::from_micros(50)),
+        metadata: Some(Duration::from_micros(170)),
+    };
+
+    /// Healthy layers, but for an RPC layer of `rpc` microseconds.
+    fn with_rpc(rpc: u64) -> Layers {
         Layers {
-            network: Some(micros(network)),
             rpc: Some(micros(rpc)),
-            metadata: Some(micros(metadata)),
+            ..HEALTHY
         }
     }
 
-    const HEALTHY: (u64, u64, u64) = (90, 50, 170);
+    /// Healthy layers, but for a metadata layer of `metadata` microseconds.
+    fn with_metadata(metadata: u64) -> Layers {
+        Layers {
+            metadata: Some(micros(metadata)),
+            ..HEALTHY
+        }
+    }
 
     /// Builds the recent seconds of a run: every endpoint is healthy in
     /// every second, except that the layers of the last endpoint are
     /// `odd_one` in the seconds listed in `odd_seconds`.
-    fn run(endpoints: usize, odd_one: (u64, u64, u64), odd_seconds: &[usize]) -> Vec<Vec<Layers>> {
-        let healthy = layers(HEALTHY.0, HEALTHY.1, HEALTHY.2);
-        let mut recent = vec![vec![healthy; SLOW_SECONDS]; endpoints];
+    fn recent_seconds(
+        endpoints: usize,
+        odd_one: Layers,
+        odd_seconds: &[usize],
+    ) -> Vec<Vec<Layers>> {
+        let mut recent = vec![vec![HEALTHY; SLOW_SECONDS]; endpoints];
         for &second in odd_seconds {
-            recent[endpoints - 1][second] = layers(odd_one.0, odd_one.1, odd_one.2);
+            recent[endpoints - 1][second] = odd_one;
         }
         recent
     }
@@ -182,7 +198,7 @@ mod tests {
     #[test]
     fn a_layer_far_above_its_peers_for_five_seconds_is_slow() {
         // RPC at 0.83 ms next to peers at 0.05 ms.
-        let recent = run(3, (90, 830, 170), &EVERY_SECOND);
+        let recent = recent_seconds(3, with_rpc(830), &EVERY_SECOND);
         assert_eq!(
             slow_layers(&recent),
             [vec![], vec![], vec![Band::Rpc]],
@@ -192,22 +208,22 @@ mod tests {
 
     #[test]
     fn four_seconds_in_a_row_are_not_enough() {
-        let recent = run(3, (90, 830, 170), &[1, 2, 3, 4]);
+        let recent = recent_seconds(3, with_rpc(830), &[1, 2, 3, 4]);
         assert_eq!(slow_layers(&recent), [vec![], vec![], vec![]]);
     }
 
     #[test]
     fn one_normal_second_in_the_middle_breaks_the_run() {
-        let recent = run(3, (90, 830, 170), &[0, 1, 3, 4]);
+        let recent = recent_seconds(3, with_rpc(830), &[0, 1, 3, 4]);
         assert_eq!(slow_layers(&recent), [vec![], vec![], vec![]]);
     }
 
     #[test]
     fn exactly_three_times_the_peers_is_not_more_than_three_times() {
         // Peers have a metadata layer of 170. Three times that is 510.
-        let at_the_limit = run(3, (90, 50, 510), &EVERY_SECOND);
+        let at_the_limit = recent_seconds(3, with_metadata(510), &EVERY_SECOND);
         assert_eq!(slow_layers(&at_the_limit)[2], Vec::<Band>::new());
-        let just_above = run(3, (90, 50, 511), &EVERY_SECOND);
+        let just_above = recent_seconds(3, with_metadata(511), &EVERY_SECOND);
         assert_eq!(slow_layers(&just_above)[2], [Band::Metadata]);
     }
 
@@ -215,23 +231,29 @@ mod tests {
     fn a_small_layer_must_also_be_a_tenth_of_a_millisecond_above_its_peers() {
         // Peers have an RPC layer of 0.02 ms. An endpoint at 0.11 ms is
         // more than five times that, but only 0.09 ms above it.
-        let mut recent = vec![vec![layers(90, 20, 170); SLOW_SECONDS]; 3];
-        recent[2] = vec![layers(90, 110, 170); SLOW_SECONDS];
+        let mut recent = vec![vec![with_rpc(20); SLOW_SECONDS]; 3];
+        recent[2] = vec![with_rpc(110); SLOW_SECONDS];
         assert_eq!(slow_layers(&recent)[2], Vec::<Band>::new());
         // At 0.12 ms it is 0.10 ms above, which is enough.
-        recent[2] = vec![layers(90, 120, 170); SLOW_SECONDS];
+        recent[2] = vec![with_rpc(120); SLOW_SECONDS];
         assert_eq!(slow_layers(&recent)[2], [Band::Rpc]);
     }
 
     #[test]
     fn two_endpoints_are_too_few_to_call_either_slow() {
-        let recent = run(2, (90, 830, 170), &EVERY_SECOND);
+        let recent = recent_seconds(2, with_rpc(830), &EVERY_SECOND);
         assert_eq!(slow_layers(&recent), [vec![], vec![]]);
     }
 
     #[test]
     fn several_layers_of_one_endpoint_can_be_slow_at_once() {
-        let recent = run(4, (900, 830, 170), &EVERY_SECOND);
+        // A network layer of 900 next to peers at 90, and an RPC layer of
+        // 830 next to peers at 50.
+        let network_and_rpc = Layers {
+            network: Some(micros(900)),
+            ..with_rpc(830)
+        };
+        let recent = recent_seconds(4, network_and_rpc, &EVERY_SECOND);
         assert_eq!(slow_layers(&recent)[3], [Band::Network, Band::Rpc]);
     }
 
@@ -240,8 +262,8 @@ mod tests {
         // Of five endpoints, two have a slow RPC layer. For each of them
         // the peers are three healthy endpoints and the other slow one, and
         // the median of those four is (50 + 50) / 2.
-        let mut recent = run(5, (90, 830, 170), &EVERY_SECOND);
-        recent[0] = vec![layers(90, 700, 170); SLOW_SECONDS];
+        let mut recent = recent_seconds(5, with_rpc(830), &EVERY_SECOND);
+        recent[0] = vec![with_rpc(700); SLOW_SECONDS];
         let slow = slow_layers(&recent);
         assert_eq!(slow[0], [Band::Rpc]);
         assert_eq!(slow[4], [Band::Rpc]);
@@ -252,18 +274,18 @@ mod tests {
     fn a_layer_without_a_value_is_neither_slow_nor_a_peer() {
         // The third endpoint's RPC layer is unknown in one second, so its
         // run of slow seconds is broken.
-        let mut recent = run(3, (90, 830, 170), &EVERY_SECOND);
+        let mut recent = recent_seconds(3, with_rpc(830), &EVERY_SECOND);
         recent[2][2].rpc = None;
         assert_eq!(slow_layers(&recent)[2], Vec::<Band>::new());
 
         // One peer has no value in one second. That leaves a single peer
         // there, which is no group to stand out from.
-        let mut recent = run(3, (90, 830, 170), &EVERY_SECOND);
+        let mut recent = recent_seconds(3, with_rpc(830), &EVERY_SECOND);
         recent[0][2].rpc = None;
         assert_eq!(slow_layers(&recent)[2], Vec::<Band>::new());
 
         // With four endpoints, two peers are left and the rule still works.
-        let mut recent = run(4, (90, 830, 170), &EVERY_SECOND);
+        let mut recent = recent_seconds(4, with_rpc(830), &EVERY_SECOND);
         recent[0][2].rpc = None;
         assert_eq!(slow_layers(&recent)[3], [Band::Rpc]);
     }

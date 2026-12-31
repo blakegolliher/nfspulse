@@ -78,6 +78,10 @@ const NFS_STATUS_OK: u32 = 0;
 const NFS_STATUS_BAD_HANDLE: u32 = 10_001;
 const FILE_TYPE_DIRECTORY: u32 = 2;
 
+/// Bytes asked of the socket in one read. A call from nfspulse is under 200
+/// bytes, so one read nearly always returns whole calls.
+const READ_BUFFER_SIZE: usize = 4096;
+
 /// How the fake server behaves. `Behavior::default()` answers everything at
 /// once.
 #[derive(Debug, Clone, Default)]
@@ -265,6 +269,16 @@ struct PendingReply {
     closes_connection: bool,
 }
 
+/// How many calls have arrived on one connection so far.
+#[derive(Default)]
+struct CallCounts {
+    /// Calls of any kind. A test can have the connection closed after a
+    /// number of them.
+    all: u64,
+    /// NFS NULL calls. A test can have every second one answered slowly.
+    null: u64,
+}
+
 /// Reads calls until the client closes the connection or sends something
 /// that is not a call. In the second case the server says why on standard
 /// error and hangs up.
@@ -275,11 +289,9 @@ fn read_calls(
 ) {
     use std::io::Read;
 
-    let behavior = &context.behavior;
     let mut assembler = RecordAssembler::new();
-    let mut buffer = [0u8; 4096];
-    let mut calls_on_this_connection = 0u64;
-    let mut null_calls_on_this_connection = 0u64;
+    let mut buffer = [0u8; READ_BUFFER_SIZE];
+    let mut counts = CallCounts::default();
     loop {
         let length = match stream.read(&mut buffer) {
             Ok(0) | Err(_) => return,
@@ -301,30 +313,50 @@ fn read_calls(
                     return;
                 }
             };
-            let _ = context.call_log.send(ReceivedCall {
-                received_at,
-                program: call.program,
-                procedure: call.procedure,
-                credential_flavor: call.credential_flavor,
-                user_and_group: call.user_and_group,
-                connection: context.connection,
-            });
-            calls_on_this_connection += 1;
-            if call.program == NFS_PROGRAM && call.procedure == NFS_PROCEDURE_NULL {
-                null_calls_on_this_connection += 1;
-            }
-
-            let delay = delay_for(&call, behavior, null_calls_on_this_connection);
-            let pending = PendingReply {
-                due: departure_time(received_at + delay, behavior.stall),
-                message: build_reply(&call, context),
-                closes_connection: behavior.close_after_calls == Some(calls_on_this_connection),
-            };
+            let pending = handle_call(&call, received_at, &mut counts, context);
             if reply_queue.send(pending).is_err() {
                 return;
             }
         }
     }
+}
+
+/// Deals with one call: enters it in the log, counts it, and returns its
+/// reply together with the moment the reply may leave.
+fn handle_call(
+    call: &Call,
+    received_at: Instant,
+    counts: &mut CallCounts,
+    context: &ConnectionContext,
+) -> PendingReply {
+    log_call(call, received_at, context);
+    counts.all += 1;
+    if call.program == NFS_PROGRAM && call.procedure == NFS_PROCEDURE_NULL {
+        counts.null += 1;
+    }
+
+    let behavior = &context.behavior;
+    let delay = delay_for(call, behavior, counts.null);
+    PendingReply {
+        due: departure_time(received_at + delay, behavior.stall),
+        message: build_reply(call, context),
+        closes_connection: behavior.close_after_calls == Some(counts.all),
+    }
+}
+
+/// Enters `call` in the log that the test reads.
+fn log_call(call: &Call, received_at: Instant, context: &ConnectionContext) {
+    let received = ReceivedCall {
+        received_at,
+        program: call.program,
+        procedure: call.procedure,
+        credential_flavor: call.credential_flavor,
+        user_and_group: call.user_and_group,
+        connection: context.connection,
+    };
+    // The test may have stopped listening to the log. The server keeps
+    // serving regardless.
+    let _ = context.call_log.send(received);
 }
 
 /// Returns how long the server sits on the reply to `call`.

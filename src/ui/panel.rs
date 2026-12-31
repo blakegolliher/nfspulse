@@ -18,8 +18,8 @@
 //!
 //! An endpoint that needs attention says so three times over: in words next
 //! to its name (`▼ down`, `▲ rpc slow`; see
-//! [`endpoint_title`]), in the figures, and in the color of its frame. The
-//! words and figures are enough without color.
+//! [`endpoint_title`](crate::ui::endpoint_title)), in the figures, and in
+//! the color of its frame. The words and figures are enough without color.
 
 use std::time::Duration;
 

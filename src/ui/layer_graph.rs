@@ -17,7 +17,12 @@
 //!
 //! Two kinds of second must never look like a latency of zero. A second
 //! without any sample yet is left blank. A second whose probes went
-//! unanswered gets a red `×`.
+//! unanswered gets a red `×`. The reverse holds as well: a latency too small
+//! for the scale to show still gets the lowest block, so that its second
+//! does not look like one without a sample.
+//!
+//! Without color each band is drawn with a character of its own, and a
+//! cell shows one band only; see `fill_without_color`.
 
 use std::time::Duration;
 
@@ -255,8 +260,9 @@ pub fn render(area: Rect, buffer: &mut Buffer, columns: &[Column], scale: Scale,
     }
 }
 
-/// Draws one column into the cells of `area` at `x`: its bands, and the two
-/// marks that keep a second from being taken for another kind of second.
+/// Draws one column into the cells of `area` at `x`: its bands, the
+/// smallest mark if the bands are too low to show, and the mark of an
+/// unanswered second.
 fn render_column(
     area: Rect,
     x: u16,

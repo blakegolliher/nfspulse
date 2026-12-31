@@ -123,7 +123,7 @@ impl Scale {
     /// The top is the smallest power of ten that is not below the tallest
     /// column. The bottom is the largest power of ten that is not above
     /// `lowest_band_top`, so that every band has room. The scale spans at
-    /// least one power of ten and at most [`MOST_POWERS_OF_TEN`]. A band
+    /// least one power of ten and at most `MOST_POWERS_OF_TEN`. A band
     /// that ends below such a bottom is drawn at the bottom.
     pub fn logarithmic_for_columns(
         lowest_band_top: Option<Duration>,

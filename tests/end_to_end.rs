@@ -355,12 +355,22 @@ fn a_reply_slower_than_the_timeout_is_lost_and_stays_lost() {
     assert_eq!(link_states_of(&events), [LinkState::Up]);
 }
 
-#[test]
-fn a_stalled_server_delays_many_probes_and_none_is_sent_late() {
-    // The server stops answering for one second in the middle of a run of 40
-    // probes, 50 ms apart. A prober that waited for each reply would send
-    // one probe into the stall and see one slow sample. This one must keep to
-    // its timetable, so that about 20 probes are caught by the stall.
+/// A run of 40 NULL probes, 50 ms apart, and two handshakes against a
+/// server that stops answering for one second in the middle of it.
+struct StalledRun {
+    /// The start of the run.
+    start: Instant,
+    /// The time between two NULL probes.
+    interval: Duration,
+    /// When the server sent nothing.
+    stall: Stall,
+    /// Everything the prober and the handshake probe reported.
+    events: Vec<Event>,
+    /// The calls that reached the server, in the order they arrived.
+    calls: Vec<ReceivedCall>,
+}
+
+fn run_through_a_stall() -> StalledRun {
     let interval = Duration::from_millis(50);
     let start = Instant::now() + START_DELAY;
     let stall = Stall {
@@ -379,16 +389,29 @@ fn a_stalled_server_delays_many_probes_and_none_is_sent_late() {
         ..settings(server.address())
     };
     let events = run_all_probes(prober_settings, 2);
+    StalledRun {
+        start,
+        interval,
+        stall,
+        events,
+        calls: server.take_received_calls(),
+    }
+}
 
-    let samples = samples_of(&events, ProbeKind::Null);
+#[test]
+fn a_stalled_server_delays_many_probes_and_each_is_sent_on_schedule() {
+    // A prober that waited for each reply would send one probe into the
+    // stall and see one slow sample. This one must keep to its timetable, so
+    // that every probe due during the stall is caught by it.
+    let run = run_through_a_stall();
+    let samples = samples_of(&run.events, ProbeKind::Null);
     assert_eq!(samples.len(), 40);
 
     // Every probe was sent on schedule: each call reached the server close to
     // its scheduled time, including those scheduled during the stall.
-    let calls = server.take_received_calls();
-    assert_eq!(calls.len(), 40);
-    for (index, call) in calls.iter().enumerate() {
-        let due = start + interval * index as u32;
+    assert_eq!(run.calls.len(), 40);
+    for (index, call) in run.calls.iter().enumerate() {
+        let due = run.start + run.interval * index as u32;
         let lateness = call.received_at.saturating_duration_since(due);
         assert!(
             lateness < LATENESS_MARGIN,
@@ -400,11 +423,11 @@ fn a_stalled_server_delays_many_probes_and_none_is_sent_late() {
     // its latency is the time from its send to the end of the stall.
     let mut probes_caught_by_the_stall = 0;
     for sample in &samples {
-        let due = start + sample.scheduled_at;
+        let due = run.start + sample.scheduled_at;
         let latency = latency_of(sample);
-        if due >= stall.begins && due < stall.ends {
+        if due >= run.stall.begins && due < run.stall.ends {
             probes_caught_by_the_stall += 1;
-            let expected = stall.ends - due;
+            let expected = run.stall.ends - due;
             assert!(
                 latency + LATENESS_MARGIN >= expected && latency < expected + LATENCY_MARGIN,
                 "the probe at {:?} took {latency:?}, expected about {expected:?}",
@@ -418,23 +441,36 @@ fn a_stalled_server_delays_many_probes_and_none_is_sent_late() {
             );
         }
     }
+    // The stall lasts one second, which is 20 probes at 50 ms.
     assert_eq!(probes_caught_by_the_stall, 20);
+
+    // The stall shows in many samples and not in one. The 20 probes sent
+    // into it wait from 1000 ms down to 50 ms, in steps of 50 ms. A probe
+    // may be sent up to `LATENESS_MARGIN`, 250 ms, behind its time, and then
+    // it waits that much less. So only the 12 probes that are due 450 ms or
+    // more before the stall ends are sure to wait for 200 ms.
+    let clearly_stalled = Duration::from_millis(200);
     let slow_samples = samples
         .iter()
-        .filter(|sample| latency_of(sample) >= Duration::from_millis(200))
+        .filter(|sample| latency_of(sample) >= clearly_stalled)
         .count();
     assert!(
         slow_samples >= 12,
         "only {slow_samples} samples show the one-second stall"
     );
+}
 
+#[test]
+fn handshakes_stay_fast_while_the_rpc_layer_is_stalled() {
     // The stall is in the server's RPC layer. Its kernel still completes
     // handshakes, so the network probe stays fast right through the stall.
-    // The second handshake is due in the middle of it.
-    let handshakes = samples_of(&events, ProbeKind::Handshake);
+    let run = run_through_a_stall();
+    let handshakes = samples_of(&run.events, ProbeKind::Handshake);
     assert_eq!(handshakes.len(), 2);
-    let second_handshake_due = start + handshakes[1].scheduled_at;
-    assert!(second_handshake_due >= stall.begins && second_handshake_due < stall.ends);
+
+    // The second handshake is due in the middle of the stall.
+    let second_handshake_due = run.start + handshakes[1].scheduled_at;
+    assert!(second_handshake_due >= run.stall.begins && second_handshake_due < run.stall.ends);
     for handshake in &handshakes {
         assert!(latency_of(handshake) < LATENCY_MARGIN);
     }
@@ -554,13 +590,15 @@ fn an_unreachable_endpoint_loses_every_probe_and_still_finishes() {
 
 #[test]
 fn probes_behind_schedule_are_sent_at_once_and_counted_as_late() {
-    // The run "started" 100 ms ago, so the first five probes are overdue by
-    // 100 to 20 ms the moment the prober begins. That is what a client short
+    // The run "started" 500 ms ago, so the first five probes are overdue by
+    // 500 to 100 ms the moment the prober begins. That is what a client short
     // of CPU looks like.
+    let interval = Duration::from_millis(100);
+    let overdue_probes = 5;
     let server = FakeNfsServer::start(Behavior::default());
     let events = run_prober(ProberSettings {
-        start: Instant::now() - Duration::from_millis(100),
-        interval: Duration::from_millis(20),
+        start: Instant::now() - interval * overdue_probes,
+        interval,
         count: Some(10),
         ..settings(server.address())
     });
@@ -568,13 +606,24 @@ fn probes_behind_schedule_are_sent_at_once_and_counted_as_late() {
 
     assert_eq!(samples.len(), 10);
     assert!(samples.iter().all(is_answered));
-    for sample in &samples[..4] {
+    for sample in &samples[..5] {
         assert!(
             sample.sent_late,
             "the probe at {:?} was overdue",
             sample.scheduled_at
         );
     }
+
+    // The overdue probes left together. Had the prober kept them 100 ms
+    // apart, as they were scheduled, the fifth would have reached the server
+    // 400 ms after the first.
+    let calls = server.take_received_calls();
+    assert_eq!(calls.len(), 10);
+    let first_to_fifth = calls[4].received_at - calls[0].received_at;
+    assert!(
+        first_to_fifth < LATENESS_MARGIN,
+        "the overdue probes reached the server over {first_to_fifth:?}"
+    );
 }
 
 #[test]

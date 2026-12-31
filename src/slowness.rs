@@ -15,6 +15,10 @@
 //!
 //! With fewer than [`MIN_ENDPOINTS`] endpoints nothing is called slow. Of
 //! two endpoints that differ, neither is the odd one out.
+//!
+//! Which seconds count is up to the caller. [`slow_layers`] judges the
+//! seconds it is given, and the live display gives it the latest
+//! [`SLOW_SECONDS`] seconds in which every probe has its outcome.
 
 use std::time::Duration;
 
@@ -46,34 +50,87 @@ const LAYERS: [Band; 3] = [Band::Network, Band::Rpc, Band::Metadata];
 /// is not slow in that second, and is left out of the median of the peers.
 ///
 /// The result has one entry for each endpoint, in the same order.
+///
+/// # Panics
+///
+/// Panics if the endpoints do not all have the same number of seconds,
+/// which would be a bug in the caller.
 pub fn slow_layers(recent: &[Vec<Layers>]) -> Vec<Vec<Band>> {
+    let second_count = seconds_per_endpoint(recent);
     let mut slow = vec![Vec::new(); recent.len()];
-    if recent.len() < MIN_ENDPOINTS {
+    // Without a second to judge by, "slow in every second" would hold for
+    // every layer.
+    if recent.len() < MIN_ENDPOINTS || second_count == 0 {
         return slow;
     }
-    let second_count = recent[0].len();
-    if second_count == 0 {
-        return slow;
-    }
-    for layer in LAYERS {
-        for (endpoint, slow_layers) in slow.iter_mut().enumerate() {
-            let mut slow_in_every_second = true;
-            for second in 0..second_count {
-                if !is_slow_in_second(recent, endpoint, second, layer) {
-                    slow_in_every_second = false;
-                    break;
-                }
-            }
-            if slow_in_every_second {
-                slow_layers.push(layer);
+    for (endpoint, slow_of_endpoint) in slow.iter_mut().enumerate() {
+        for layer in LAYERS {
+            if is_slow_in_every_second(recent, endpoint, layer) {
+                slow_of_endpoint.push(layer);
             }
         }
     }
     slow
 }
 
+/// Returns the number of seconds that each endpoint is judged by, or zero
+/// if there is no endpoint.
+///
+/// # Panics
+///
+/// Panics if the endpoints do not all have the same number of seconds.
+fn seconds_per_endpoint(recent: &[Vec<Layers>]) -> usize {
+    let Some(first) = recent.first() else {
+        return 0;
+    };
+    for seconds in recent {
+        assert_eq!(
+            seconds.len(),
+            first.len(),
+            "the caller passes the same seconds for every endpoint"
+        );
+    }
+    first.len()
+}
+
+/// Returns true if `layer` of `endpoint` stood out from its peers in every
+/// one of the seconds.
+fn is_slow_in_every_second(recent: &[Vec<Layers>], endpoint: usize, layer: Band) -> bool {
+    for second in 0..recent[endpoint].len() {
+        if !is_slow_in_second(recent, endpoint, second, layer) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns true if `layer` of `endpoint` stood out from its peers in one
+/// second.
+fn is_slow_in_second(recent: &[Vec<Layers>], endpoint: usize, second: usize, layer: Band) -> bool {
+    let Some(own) = thickness_of(&recent[endpoint][second], layer) else {
+        return false;
+    };
+    let mut peers = Vec::with_capacity(recent.len() - 1);
+    for (peer, seconds) in recent.iter().enumerate() {
+        if peer == endpoint {
+            continue;
+        }
+        if let Some(value) = thickness_of(&seconds[second], layer) {
+            peers.push(value);
+        }
+    }
+    // The rule needs three endpoints so that one can be compared with a
+    // group. In a second in which only one peer has a value there is no
+    // group.
+    if peers.len() + 1 < MIN_ENDPOINTS {
+        return false;
+    }
+    let peer_median = median_of_peers(&mut peers);
+    own > peer_median * SLOW_FACTOR && own >= peer_median + SLOW_MARGIN
+}
+
 /// Returns the thickness of one layer, if it is known.
-fn thickness(layers: &Layers, layer: Band) -> Option<Duration> {
+fn thickness_of(layers: &Layers, layer: Band) -> Option<Duration> {
     match layer {
         Band::Network => layers.network,
         Band::Rpc => layers.rpc,
@@ -84,44 +141,22 @@ fn thickness(layers: &Layers, layer: Band) -> Option<Duration> {
     }
 }
 
-/// Returns true if `layer` of `endpoint` stood out from its peers in one
-/// second.
-fn is_slow_in_second(recent: &[Vec<Layers>], endpoint: usize, second: usize, layer: Band) -> bool {
-    let Some(own) = recent[endpoint]
-        .get(second)
-        .and_then(|layers| thickness(layers, layer))
-    else {
-        return false;
-    };
-    let mut peers = Vec::with_capacity(recent.len() - 1);
-    for (peer, seconds) in recent.iter().enumerate() {
-        if peer == endpoint {
-            continue;
-        }
-        if let Some(value) = seconds
-            .get(second)
-            .and_then(|layers| thickness(layers, layer))
-        {
-            peers.push(value);
-        }
-    }
-    // The rule needs three endpoints so that one can be compared with a
-    // group. In a second in which only one peer has a value there is no
-    // group.
-    if peers.len() + 1 < MIN_ENDPOINTS {
-        return false;
-    }
-    let peer_median = median(&mut peers);
-    own > peer_median * SLOW_FACTOR && own >= peer_median + SLOW_MARGIN
-}
-
-/// Returns the median of `values`: the middle one, or the mean of the two
-/// in the middle if their number is even. Sorts the slice.
+/// Returns the median of what the peers measured: the middle one of
+/// `values`, or the mean of the two in the middle if their number is even.
+/// Sorts the slice.
+///
+/// The median of a probe's latencies is always a latency that was observed
+/// and never a mean of two, because it is reported as a measurement. This
+/// median is not reported. It is the level an endpoint is compared with,
+/// and among an even number of peers no single one is in the middle. A run
+/// of three endpoints gives each of them two peers: the lower of the two
+/// would compare an endpoint with its fastest peer alone, and the mean
+/// lets both count.
 ///
 /// # Panics
 ///
 /// Panics if `values` is empty.
-fn median(values: &mut [Duration]) -> Duration {
+fn median_of_peers(values: &mut [Duration]) -> Duration {
     assert!(!values.is_empty(), "the median of nothing is not defined");
     values.sort_unstable();
     let middle = values.len() / 2;
@@ -182,17 +217,27 @@ mod tests {
     const EVERY_SECOND: [usize; SLOW_SECONDS] = [0, 1, 2, 3, 4];
 
     #[test]
-    fn the_median_is_the_middle_value_or_the_mean_of_the_middle_two() {
-        assert_eq!(median(&mut [micros(7)]), micros(7));
-        assert_eq!(median(&mut [micros(30), micros(10)]), micros(20));
+    fn the_median_of_peers_is_the_middle_value_or_the_mean_of_the_middle_two() {
+        assert_eq!(median_of_peers(&mut [micros(7)]), micros(7));
+        assert_eq!(median_of_peers(&mut [micros(30), micros(10)]), micros(20));
         assert_eq!(
-            median(&mut [micros(30), micros(10), micros(500)]),
+            median_of_peers(&mut [micros(30), micros(10), micros(500)]),
             micros(30)
         );
         assert_eq!(
-            median(&mut [micros(40), micros(10), micros(500), micros(20)]),
+            median_of_peers(&mut [micros(40), micros(10), micros(500), micros(20)]),
             micros(30)
         );
+    }
+
+    #[test]
+    fn with_two_peers_an_endpoint_is_compared_with_both_of_them() {
+        // RPC layers of 50, 300 and 830. Next to the faster of its peers
+        // alone, the endpoint at 300 would be slow as well. Next to the
+        // mean of 50 and 830 it is not.
+        let mut recent = recent_seconds(3, with_rpc(830), &EVERY_SECOND);
+        recent[1] = vec![with_rpc(300); SLOW_SECONDS];
+        assert_eq!(slow_layers(&recent), [vec![], vec![], vec![Band::Rpc]]);
     }
 
     #[test]
@@ -288,6 +333,14 @@ mod tests {
         let mut recent = recent_seconds(4, with_rpc(830), &EVERY_SECOND);
         recent[0][2].rpc = None;
         assert_eq!(slow_layers(&recent)[3], [Band::Rpc]);
+    }
+
+    #[test]
+    #[should_panic(expected = "the same seconds for every endpoint")]
+    fn endpoints_with_different_numbers_of_seconds_are_refused() {
+        let mut recent = recent_seconds(3, with_rpc(830), &EVERY_SECOND);
+        recent[1].pop();
+        slow_layers(&recent);
     }
 
     #[test]

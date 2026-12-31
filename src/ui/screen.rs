@@ -45,27 +45,37 @@ use crate::ui::panel::{Graph, Panel};
 use crate::ui::scale::{Scale, ScaleKind};
 use crate::ui::theme::{Theme, UNANSWERED_MARK};
 
-/// Rows above the endpoints: the title and the legend.
-const HEADER_HEIGHT: u16 = 2;
+/// Rows of the title, at the top of the display.
+const TITLE_HEIGHT: u16 = 1;
 
-/// Rows below the endpoints: the key hints.
-const FOOTER_HEIGHT: u16 = 1;
+/// Rows of the legend, below the title.
+const LEGEND_HEIGHT: u16 = 1;
+
+/// Rows above the endpoints: the title and the legend.
+const HEADER_HEIGHT: u16 = TITLE_HEIGHT + LEGEND_HEIGHT;
+
+/// Rows of the key hints, at the bottom of the display.
+const HINTS_HEIGHT: u16 = 1;
 
 /// Narrowest terminal the display is drawn on. Below this the figures in a
 /// panel's frame no longer fit.
 const MIN_WIDTH: u16 = 40;
 
 /// Lowest terminal the display is drawn on: room for the header, one panel
-/// and the footer.
-const MIN_HEIGHT: u16 = HEADER_HEIGHT + panel::MIN_HEIGHT + FOOTER_HEIGHT;
+/// and the key hints.
+const MIN_HEIGHT: u16 = HEADER_HEIGHT + panel::MIN_HEIGHT + HINTS_HEIGHT;
 
 /// The name of the program and of the protocol it probes, for the title
 /// row, and a shorter form for a terminal without room for it.
 const TITLES: [&str; 2] = [" nfspulse v3/tcp", " nfspulse"];
 
-/// Columns left empty between the title and the text at the right end of
-/// the title row.
+/// Columns left empty between the title and the status, which is the text
+/// at the right end of the title row.
 const TITLE_GAP: usize = 2;
+
+/// Columns left empty between the status and the right end of the title
+/// row.
+const STATUS_MARGIN: usize = 1;
 
 /// The text between two key hints.
 const HINT_SEPARATOR: &str = "   ";
@@ -192,7 +202,7 @@ pub fn layout_for(width: u16, height: u16, endpoint_count: usize, focus: Focus) 
     if focus == Focus::SelectedEndpoint || endpoint_count <= 1 {
         return Some(Layout::Single);
     }
-    let body_height = height - HEADER_HEIGHT - FOOTER_HEIGHT;
+    let body_height = height - HEADER_HEIGHT - HINTS_HEIGHT;
     // More endpoints than a `u16` can count do not fit on any terminal.
     let count = u16::try_from(endpoint_count).unwrap_or(u16::MAX);
     let panel_height = body_height / count;
@@ -213,7 +223,7 @@ pub fn layout_for(width: u16, height: u16, endpoint_count: usize, focus: Focus) 
 /// Returns the rows the help text has on a terminal `height` rows high:
 /// all but the title row and the key hints.
 pub fn help_height(height: u16) -> u16 {
-    height.saturating_sub(1 + FOOTER_HEIGHT)
+    height.saturating_sub(TITLE_HEIGHT + HINTS_HEIGHT)
 }
 
 /// Returns how many seconds the graphs show on a terminal of the given
@@ -242,31 +252,10 @@ pub fn render(area: Rect, buffer: &mut Buffer, screen: &Screen<'_>, theme: &Them
         render_too_small(area, buffer);
         return;
     };
-    if let Some(first_line) = screen.help_first_line {
-        render_help(area, buffer, first_line, theme);
-        return;
+    match screen.help_first_line {
+        Some(first_line) => render_help(area, buffer, first_line, theme),
+        None => render_endpoints(area, buffer, screen, layout, theme),
     }
-
-    render_title_row(
-        area,
-        buffer,
-        &status_text(screen, layout, area.width),
-        theme,
-    );
-    match screen.graph_kind {
-        GraphKind::Layers => render_legend(area, buffer, screen.deepest_probe, theme),
-        GraphKind::Heatmap => {
-            render_heatmap_legend(area, buffer, screen.deepest_probe_name(), theme);
-        }
-    }
-    let body = Rect {
-        x: area.x,
-        y: area.y + HEADER_HEIGHT,
-        width: area.width,
-        height: area.height - HEADER_HEIGHT - FOOTER_HEIGHT,
-    };
-    render_body(body, buffer, screen, layout, theme);
-    render_hints(area, buffer, &hints_for(screen, layout), theme);
 }
 
 /// Draws the endpoints into `area`, the room between the legend and the
@@ -319,20 +308,43 @@ fn render_too_small(area: Rect, buffer: &mut Buffer) {
 
 /// Draws the help screen: the title row, the text, and its own key hints.
 fn render_help(area: Rect, buffer: &mut Buffer, first_line: usize, theme: &Theme) {
-    render_title_row(area, buffer, "help ", theme);
-    let text_area = Rect {
-        x: area.x,
-        y: area.y + 1,
-        width: area.width,
-        height: help_height(area.height),
-    };
+    let (title_area, below_title) = split_rows(area, TITLE_HEIGHT);
+    let (text_area, hints_area) = split_rows(below_title, help_height(area.height));
+
+    render_title_row(title_area, buffer, "help", theme);
     help::render(text_area, buffer, first_line, theme);
     let hints = [
         Hint::new("↑↓ scroll", 1),
         Hint::new("? back", 2),
         Hint::new("q quit", 3),
     ];
-    render_hints(area, buffer, &hints, theme);
+    render_hints(hints_area, buffer, &hints, theme);
+}
+
+/// Draws the endpoints with what belongs to them: the title row, the
+/// legend, the endpoints in the given layout, and the key hints.
+fn render_endpoints(
+    area: Rect,
+    buffer: &mut Buffer,
+    screen: &Screen<'_>,
+    layout: Layout,
+    theme: &Theme,
+) {
+    let (title_area, below_title) = split_rows(area, TITLE_HEIGHT);
+    let (legend_area, below_legend) = split_rows(below_title, LEGEND_HEIGHT);
+    let body_height = below_legend.height.saturating_sub(HINTS_HEIGHT);
+    let (body_area, hints_area) = split_rows(below_legend, body_height);
+
+    let status = status_text(screen, layout, area.width);
+    render_title_row(title_area, buffer, &status, theme);
+    match screen.graph_kind {
+        GraphKind::Layers => render_legend(legend_area, buffer, screen.deepest_probe, theme),
+        GraphKind::Heatmap => {
+            render_heatmap_legend(legend_area, buffer, screen.deepest_probe_name(), theme);
+        }
+    }
+    render_body(body_area, buffer, screen, layout, theme);
+    render_hints(hints_area, buffer, &hints_for(screen, layout), theme);
 }
 
 /// Divides `area` into its top `top_height` rows and the rest.
@@ -378,21 +390,24 @@ fn status_text(screen: &Screen<'_>, layout: Layout, width: u16) -> String {
         }
     }
     parts.push(format!("last {}s", window_length(width)));
-    format!("{} ", parts.join(", "))
+    parts.join(", ")
 }
 
-/// Draws the title row: the name of the program at the left and `status`
-/// at the right.
+/// Draws the title row into `area`: the name of the program at the left
+/// and `status` at the right.
 ///
 /// The status says something the rest of the display does not, so it is
 /// the name that gives way when the row is too short for both.
 fn render_title_row(area: Rect, buffer: &mut Buffer, status: &str, theme: &Theme) {
     let status = Line::raw(status);
-    let status_width = u16::try_from(status.width()).unwrap_or(u16::MAX);
-    let x = area.right().saturating_sub(status_width).max(area.x);
-    buffer.set_line(x, area.y, &status, area.width);
+    let status_width = status.width() + STATUS_MARGIN;
+    let status_x = area
+        .right()
+        .saturating_sub(u16::try_from(status_width).unwrap_or(u16::MAX))
+        .max(area.x);
+    buffer.set_line(status_x, area.y, &status, area.width);
 
-    let room = usize::from(area.width).saturating_sub(status.width() + TITLE_GAP);
+    let room = usize::from(area.width).saturating_sub(status_width + TITLE_GAP);
     for title in TITLES {
         if title.chars().count() <= room {
             buffer.set_string(area.x, area.y, title, theme.title_style());
@@ -420,7 +435,7 @@ impl LegendEntry {
     }
 }
 
-/// Explains the marks of the graphs in one row.
+/// Explains the marks of the graphs in the row `area`.
 ///
 /// The bands come first, from the bottom of a column to its top. The mark
 /// for a second without an answer comes before the unknown band, because it
@@ -454,7 +469,7 @@ fn render_legend(area: Rect, buffer: &mut Buffer, deepest_probe: DeepestProbe, t
         spans.push(Span::raw(format!(" {name} ")));
         used += width + 1;
     }
-    buffer.set_line(area.x, area.y + 1, &Line::from(spans), area.width);
+    buffer.set_line(area.x, area.y, &Line::from(spans), area.width);
 }
 
 /// Returns the entries of the legend in the order they are shown.
@@ -478,9 +493,9 @@ fn legend_entries(deepest_probe: DeepestProbe, theme: &Theme) -> Vec<LegendEntry
     entries
 }
 
-/// Explains the heatmap in the row of the legend: what the shades mean and
-/// what the row marked `×` counts. A row too short for the whole sentence
-/// gets a shorter one.
+/// Explains the heatmap in the row `area`: what the shades mean and what
+/// the row marked `×` counts. A row too short for the whole sentence gets a
+/// shorter one.
 fn render_heatmap_legend(area: Rect, buffer: &mut Buffer, probe_name: &str, theme: &Theme) {
     let shades = heatmap::SHADES.concat();
     let texts = [
@@ -506,7 +521,7 @@ fn render_heatmap_legend(area: Rect, buffer: &mut Buffer, probe_name: &str, them
         Span::styled(UNANSWERED_MARK, theme.lost_style()),
         Span::raw(no_answer),
     ]);
-    buffer.set_line(area.x, area.y + 1, &line, area.width);
+    buffer.set_line(area.x, area.y, &line, area.width);
 }
 
 /// A key and what it does, for the row of hints at the bottom.
@@ -560,8 +575,8 @@ fn hints_for(screen: &Screen<'_>, layout: Layout) -> Vec<Hint> {
     hints
 }
 
-/// Draws the key hints into the last row of `area`. If they do not all
-/// fit, the ones that matter least are left out, whole.
+/// Draws the key hints into the row `area`. If they do not all fit, the
+/// ones that matter least are left out, whole.
 fn render_hints(area: Rect, buffer: &mut Buffer, hints: &[Hint], theme: &Theme) {
     let mut hints = hints.to_vec();
     let room = usize::from(area.width);
@@ -579,7 +594,7 @@ fn render_hints(area: Rect, buffer: &mut Buffer, hints: &[Hint], theme: &Theme) 
         texts.push(hint.text);
     }
     let row = format!(" {}", texts.join(HINT_SEPARATOR));
-    buffer.set_stringn(area.x, area.bottom() - 1, row, room, theme.muted_style());
+    buffer.set_stringn(area.x, area.y, row, room, theme.muted_style());
 }
 
 /// Returns the width of a row of hints: a space, then the hints with the

@@ -16,6 +16,7 @@ use ratatui::style::Style;
 use crate::history::{Band, WindowSummary};
 use crate::output::NOT_AVAILABLE;
 use crate::sample::DeepestProbe;
+use crate::ui::endpoint_title;
 use crate::ui::endpoint_title::{EndpointTitle, Selection};
 use crate::ui::panel;
 use crate::ui::theme::Theme;
@@ -146,10 +147,18 @@ pub fn render(
     let first = first_visible_row(selected, rows.len(), visible);
     let last = (first + visible).min(rows.len());
 
+    // The heading starts in the column of the names, which leave room in
+    // front for the mark of the selection.
+    let indent = " ".repeat(usize::from(endpoint_title::SELECTED_MARK_WIDTH));
     let heading = if last - first < rows.len() {
-        format!("  endpoints {} to {} of {}", first + 1, last, rows.len())
+        format!(
+            "{indent}endpoints {} to {} of {}",
+            first + 1,
+            last,
+            rows.len()
+        )
     } else {
-        "  endpoint".to_string()
+        format!("{indent}endpoint")
     };
     buffer.set_stringn(
         area.x,
@@ -180,11 +189,11 @@ fn render_row(
     name_width: u16,
     theme: &Theme,
 ) {
-    // Rows that are not selected are indented by the width of the mark, so
-    // that all names start in the same column.
+    // The title of the selected row begins with the mark. The other rows
+    // are indented by its width, so that all names start in the same column.
     let indent = match row.title.selection {
         Selection::Selected => 0,
-        Selection::NotSelected => 2,
+        Selection::NotSelected => endpoint_title::SELECTED_MARK_WIDTH,
     };
     // One cell stays free between the name and the first figure.
     let room = name_width.saturating_sub(indent + 1);

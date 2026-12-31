@@ -18,6 +18,11 @@ use crate::ui::theme::Theme;
 /// The mark in front of the endpoint that the keys act on.
 const SELECTED_MARK: &str = "▶";
 
+/// Width in cells of the mark of the selected endpoint together with the
+/// space that follows it. A list indents its other lines by as much, so
+/// that every name starts in the same column.
+pub const SELECTED_MARK_WIDTH: u16 = 2;
+
 /// The mark of an endpoint that is down.
 const DOWN_MARK: &str = "▼";
 
@@ -168,6 +173,18 @@ mod tests {
         let mut title = title();
         title.selection = Selection::Selected;
         assert_eq!(text(&title, 40), "▶ vip (10.0.0.3)");
+    }
+
+    #[test]
+    fn the_mark_of_the_selection_is_as_wide_as_its_constant_says() {
+        let mut title = title();
+        let width_without_mark = text(&title, 40).chars().count();
+        title.selection = Selection::Selected;
+        let width_with_mark = text(&title, 40).chars().count();
+        assert_eq!(
+            width_with_mark - width_without_mark,
+            usize::from(SELECTED_MARK_WIDTH)
+        );
     }
 
     #[test]

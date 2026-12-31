@@ -30,7 +30,7 @@ use crate::event;
 use crate::event::{Event, ReceiverGone};
 use crate::sample;
 use crate::sample::{ProbeKind, ProbeOutcome, Sample};
-use crate::schedule::Timetable;
+use crate::schedule::{Schedule, Timetable};
 
 /// Time between handshake probes of one endpoint. A handshake costs the
 /// server a connection setup and teardown, so it runs far less often than
@@ -91,7 +91,7 @@ fn probe_until_finished(
     events: &Sender<Event>,
 ) -> Result<(), ReceiverGone> {
     let timeout = settings.timeout.min(MAX_HANDSHAKE_TIMEOUT);
-    let mut schedule = settings.timetable().schedule(settings.start);
+    let mut schedule = Schedule::new(settings.timetable(), settings.start);
     while let Some(slot) = schedule.take_next_slot() {
         thread::sleep(slot.due.saturating_duration_since(Instant::now()));
         let handshake = shake_hands(settings.address, timeout);

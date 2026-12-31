@@ -223,8 +223,8 @@ impl Prober {
         root_handle: Option<FileHandle>,
         events: Sender<Event>,
     ) -> Self {
-        let null_schedule = settings.null_timetable().schedule(settings.start);
-        let getattr_schedule = settings.getattr_timetable().schedule(settings.start);
+        let null_schedule = Schedule::new(settings.null_timetable(), settings.start);
+        let getattr_schedule = Schedule::new(settings.getattr_timetable(), settings.start);
 
         let mut connector =
             Connector::new(settings.address, settings.timeout, settings.source_port);

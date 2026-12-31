@@ -50,15 +50,6 @@ pub struct Timetable {
 }
 
 impl Timetable {
-    /// Returns the timetable's slots as they come due after `start`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the interval is zero. See [`Schedule::new`].
-    pub fn schedule(&self, start: Instant) -> Schedule {
-        Schedule::new(start, self.first_offset, self.interval, self.limit)
-    }
-
     /// Returns how many slots are due earlier than `elapsed` after the
     /// start of the run. A slot due exactly then is not counted.
     ///
@@ -98,49 +89,50 @@ impl Timetable {
     }
 }
 
-/// One entry of the timetable.
+/// One entry of a timetable: the moment at which one probe is due.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Slot {
-    /// Time since the start of the run at which the probe is due.
+    /// Time since the start of the run at which the probe is due. The
+    /// probe's [`Sample`](crate::sample::Sample) carries this value as its
+    /// `scheduled_at`.
     pub offset: Duration,
     /// The same moment as a point on the monotonic clock.
     pub due: Instant,
 }
 
-/// A timetable of evenly spaced slots.
+/// Hands out the slots of one [`Timetable`] one by one, as they come due in
+/// a run. A probing thread keeps one for each kind of probe it sends.
 #[derive(Debug, Clone)]
 pub struct Schedule {
+    /// Start of the run. The offsets of the slots count from here.
     start: Instant,
+    /// Offset of the next slot to hand out.
     next_offset: Duration,
+    /// Time between two slots.
     interval: Duration,
     /// Slots still to be handed out, or `None` for a timetable without end.
     remaining: Option<u64>,
 }
 
 impl Schedule {
-    /// Creates a timetable whose first slot is `first_offset` after `start`
-    /// and whose slots are `interval` apart. With a `limit`, the timetable
-    /// ends after that many slots.
+    /// Creates a schedule that hands out the slots of `timetable` in a run
+    /// that starts at `start`.
     ///
     /// # Panics
     ///
-    /// Panics if `interval` is zero, because every slot would then be due at
-    /// once. The command-line parser rejects such an interval.
-    pub fn new(
-        start: Instant,
-        first_offset: Duration,
-        interval: Duration,
-        limit: Option<u64>,
-    ) -> Self {
+    /// Panics if the timetable's interval is zero, because every slot would
+    /// then be due at once. The command-line parser rejects such an
+    /// interval.
+    pub fn new(timetable: Timetable, start: Instant) -> Self {
         assert!(
-            !interval.is_zero(),
+            !timetable.interval.is_zero(),
             "the command-line parser only accepts a positive interval"
         );
         Self {
             start,
-            next_offset: first_offset,
-            interval,
-            remaining: limit,
+            next_offset: timetable.first_offset,
+            interval: timetable.interval,
+            remaining: timetable.limit,
         }
     }
 
@@ -260,6 +252,15 @@ mod tests {
         }
     }
 
+    /// Returns a timetable whose slots are `INTERVAL` apart.
+    fn every_interval(first_offset: Duration, limit: Option<u64>) -> Timetable {
+        Timetable {
+            first_offset,
+            interval: INTERVAL,
+            limit,
+        }
+    }
+
     #[test]
     fn a_timetable_counts_the_slots_due_in_a_stretch_of_time() {
         // Slots at 30, 130, 230, ... ms.
@@ -319,7 +320,7 @@ mod tests {
     fn a_timetable_hands_out_the_slots_it_counts() {
         let start = Instant::now();
         let limited = timetable(30, 400, Some(4));
-        let mut schedule = limited.schedule(start);
+        let mut schedule = Schedule::new(limited, start);
         let mut offsets = Vec::new();
         while let Some(slot) = schedule.take_next_slot() {
             offsets.push(slot.offset);
@@ -340,7 +341,7 @@ mod tests {
     #[test]
     fn slots_are_evenly_spaced_from_the_start() {
         let start = Instant::now();
-        let mut schedule = Schedule::new(start, Duration::ZERO, INTERVAL, None);
+        let mut schedule = Schedule::new(every_interval(Duration::ZERO, None), start);
         for index in 0..5u32 {
             let slot = schedule.take_next_slot().unwrap();
             assert_eq!(slot.offset, INTERVAL * index);
@@ -351,7 +352,7 @@ mod tests {
     #[test]
     fn the_first_offset_shifts_every_slot() {
         let start = Instant::now();
-        let mut schedule = Schedule::new(start, Duration::from_millis(50), INTERVAL, None);
+        let mut schedule = Schedule::new(every_interval(Duration::from_millis(50), None), start);
         assert_eq!(
             schedule.take_next_slot().unwrap().offset,
             Duration::from_millis(50)
@@ -368,7 +369,7 @@ mod tests {
         // long stall. Every missed slot still keeps its own scheduled time,
         // and the timetable does not shift to start again from "now".
         let start = Instant::now();
-        let mut schedule = Schedule::new(start, Duration::ZERO, INTERVAL, None);
+        let mut schedule = Schedule::new(every_interval(Duration::ZERO, None), start);
         let now = start + Duration::from_millis(250);
 
         let mut offsets = Vec::new();
@@ -390,7 +391,7 @@ mod tests {
     #[test]
     fn a_slot_is_due_exactly_at_its_time_and_not_before() {
         let start = Instant::now();
-        let mut schedule = Schedule::new(start, INTERVAL, INTERVAL, None);
+        let mut schedule = Schedule::new(every_interval(INTERVAL, None), start);
         assert_eq!(
             schedule.take_due_slot(start + Duration::from_millis(99)),
             None
@@ -405,7 +406,7 @@ mod tests {
     #[test]
     fn a_limit_ends_the_timetable() {
         let start = Instant::now();
-        let mut schedule = Schedule::new(start, Duration::ZERO, INTERVAL, Some(2));
+        let mut schedule = Schedule::new(every_interval(Duration::ZERO, Some(2)), start);
         assert!(!schedule.is_finished());
         assert!(schedule.take_next_slot().is_some());
         assert!(schedule.take_next_slot().is_some());
@@ -421,7 +422,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "positive interval")]
     fn a_zero_interval_is_a_bug_in_the_caller() {
-        let _ = Schedule::new(Instant::now(), Duration::ZERO, Duration::ZERO, None);
+        let _ = Schedule::new(timetable(0, 0, None), Instant::now());
     }
 
     #[test]

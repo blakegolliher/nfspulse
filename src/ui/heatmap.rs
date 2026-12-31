@@ -231,6 +231,8 @@ fn set_cell(buffer: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::style::Color;
+
     use super::*;
     use crate::ui::theme::ColorMode;
 
@@ -413,19 +415,22 @@ mod tests {
                 unanswered: 10,
             },
         ];
+        // Two rows of scale under the row of the unanswered probes: one
+        // power of ten each.
         let buffer = draw(&columns, two_powers_of_ten(), 3, 3);
         assert_eq!(
             rows_of(&buffer),
             [
                 " ▒█", // five and ten probes without an answer
-                "   ", "█▒ ", // ten and five answers
+                "   ", // 1 to 10 ms: no answer took that long
+                "█▒ ", // 0.1 to 1 ms: ten and five answers
             ]
         );
         // The row above the scale has the color of a lost probe, and the
         // cells of the scale have the terminal's own.
         let theme = Theme::new(ColorMode::TrueColor);
         assert_eq!(Some(buffer[(2, 0)].fg), theme.lost_style().fg);
-        assert_eq!(buffer[(0, 2)].fg, ratatui::style::Color::Reset);
+        assert_eq!(buffer[(0, 2)].fg, Color::Reset);
     }
 
     #[test]

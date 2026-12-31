@@ -78,7 +78,7 @@ pub fn scale_for(columns: &[HeatColumn<'_>]) -> Scale {
             }
         }
     }
-    Scale::logarithmic_covering(lowest, highest)
+    Scale::logarithmic_for_samples(lowest, highest)
 }
 
 /// Returns the row, counted from the bottom, that a latency falls into on

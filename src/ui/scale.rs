@@ -1,16 +1,27 @@
-//! The latency scale shared by every graph on screen.
+//! The latency scale of a graph: which latencies its bottom and its top
+//! stand for, and where a latency lies between them.
 //!
-//! All panels use one scale, so that a slow endpoint looks slow next to its
-//! peers. A scale per panel would stretch every endpoint to the same height
-//! and hide exactly the difference the display exists to show.
+//! This module only does the arithmetic. The [`panel`](crate::ui::panel)
+//! draws the axis from it, and the graphs ask it where to draw a latency.
 //!
-//! The scale is linear unless the user asks for a logarithmic one. On a
+//! The layer graphs that are on screen together share one scale, so that a
+//! slow endpoint looks slow next to its peers. A scale for each panel would
+//! stretch every endpoint to the same height and hide exactly the
+//! difference the display exists to show. [`Scale::for_columns`] takes that
+//! scale from the columns of all these graphs.
+//!
+//! That scale is linear unless the user asks for a logarithmic one. On a
 //! linear scale the bands of a column are as thick as their share of the
 //! latency. One endpoint that is a hundred times slower than the others
 //! turns the others into a line at the bottom, though, and a logarithmic
 //! scale keeps all of them readable. The price is that the thickness of a
 //! band no longer says how large it is: on that scale only the positions of
 //! the edges mean something, and the figures in the frame say the rest.
+//!
+//! The heatmap has a scale of its own, which is always logarithmic; see
+//! [`Scale::logarithmic_for_samples`]. Its rows count samples and have no
+//! bands, so they lose nothing on a logarithmic scale, and the slow samples
+//! it is there to show can take a hundred times as long as the others.
 
 use std::time::Duration;
 
@@ -40,8 +51,8 @@ const DEFAULT_LOG_BOTTOM: Duration = Duration::from_micros(10);
 /// latency a label of three decimals can show.
 const LOWEST_LOG_BOTTOM: Duration = Duration::from_micros(1);
 
-/// The most powers of ten a logarithmic scale covers. With more, a graph of
-/// a few rows would give each power of ten less than a row.
+/// The most powers of ten a logarithmic scale for layer graphs spans. With
+/// more, a graph of a few rows would give each power of ten less than a row.
 const MOST_POWERS_OF_TEN: u32 = 4;
 
 /// The two kinds of scale the user can choose between.
@@ -74,21 +85,28 @@ pub enum Scale {
 }
 
 impl Scale {
-    /// Returns the scale of the given kind for graphs whose columns reach
-    /// up to `tallest`, and whose lowest bands end at `lowest_edge` or
-    /// above. `None` means there is no column yet.
+    /// Returns the scale of the given kind for layer graphs.
+    ///
+    /// `tallest` is the height of the tallest column in these graphs.
+    /// `lowest_band_top` is the latency at which the bottom band of a
+    /// column ends, the smallest among all columns. Only a logarithmic
+    /// scale needs it, to find its bottom.
+    ///
+    /// Both are `None` while there is no column yet, and the scale is then
+    /// a default one. A logarithmic scale needs both, so it is the default
+    /// one as well if only one of them is given.
     pub fn for_columns(
         kind: ScaleKind,
-        lowest_edge: Option<Duration>,
+        lowest_band_top: Option<Duration>,
         tallest: Option<Duration>,
     ) -> Self {
         match kind {
             ScaleKind::Linear => Self::linear(tallest),
-            ScaleKind::Logarithmic => Self::logarithmic(lowest_edge, tallest),
+            ScaleKind::Logarithmic => Self::logarithmic_for_columns(lowest_band_top, tallest),
         }
     }
 
-    /// Returns the linear scale for graphs whose tallest column is
+    /// Returns the linear scale for layer graphs whose tallest column is
     /// `tallest`. Its top is the smallest of 1, 2 or 5 times a power of ten
     /// that is not below the column.
     pub fn linear(tallest: Option<Duration>) -> Self {
@@ -99,26 +117,30 @@ impl Scale {
         Self::Linear { top }
     }
 
-    /// Returns the logarithmic scale for graphs whose tallest column is
-    /// `tallest` and whose lowest band ends at `lowest_edge`.
+    /// Returns the logarithmic scale for layer graphs. The arguments are
+    /// those of [`Scale::for_columns`].
     ///
     /// The top is the smallest power of ten that is not below the tallest
-    /// column. The bottom is the largest power of ten that is not above the
-    /// lowest edge, so that every band has room. The scale covers at least
-    /// one power of ten and at most four.
-    pub fn logarithmic(lowest_edge: Option<Duration>, tallest: Option<Duration>) -> Self {
-        Self::powers_of_ten(lowest_edge, tallest, Some(MOST_POWERS_OF_TEN))
+    /// column. The bottom is the largest power of ten that is not above
+    /// `lowest_band_top`, so that every band has room. The scale spans at
+    /// least one power of ten and at most [`MOST_POWERS_OF_TEN`]. A band
+    /// that ends below such a bottom is drawn at the bottom.
+    pub fn logarithmic_for_columns(
+        lowest_band_top: Option<Duration>,
+        tallest: Option<Duration>,
+    ) -> Self {
+        Self::powers_of_ten(lowest_band_top, tallest, Some(MOST_POWERS_OF_TEN))
     }
 
-    /// Returns the logarithmic scale that covers every latency from
-    /// `lowest` to `highest`, however many powers of ten lie between them.
-    /// `None` means there is no latency yet.
+    /// Returns the logarithmic scale for a heatmap whose samples took from
+    /// `lowest` to `highest`. `None` means there is no sample yet.
     ///
-    /// The heatmap uses it. Each of its rows is a range of latency that
-    /// collects the samples falling into it, so a row that stands for less
-    /// than a power of ten is no loss there, while a sample drawn in a row
-    /// it does not belong to would be.
-    pub fn logarithmic_covering(lowest: Option<Duration>, highest: Option<Duration>) -> Self {
+    /// Unlike the scale for layer graphs, this one spans however many
+    /// powers of ten lie between the two. Each row of a heatmap is a range
+    /// of latency that collects the samples falling into it, so a row that
+    /// stands for less than a power of ten is no loss there, while a sample
+    /// drawn in a row it does not belong to would be.
+    pub fn logarithmic_for_samples(lowest: Option<Duration>, highest: Option<Duration>) -> Self {
         Self::powers_of_ten(lowest, highest, None)
     }
 
@@ -246,8 +268,11 @@ mod tests {
         }
     }
 
-    fn logarithmic(lowest_edge: u64, tallest: u64) -> (Duration, Duration) {
-        match Scale::logarithmic(Some(micros(lowest_edge)), Some(micros(tallest))) {
+    /// Returns the bottom and the top of the logarithmic scale for layer
+    /// graphs with these columns.
+    fn logarithmic_for_columns(lowest_band_top: u64, tallest: u64) -> (Duration, Duration) {
+        let lowest_band_top = Some(micros(lowest_band_top));
+        match Scale::logarithmic_for_columns(lowest_band_top, Some(micros(tallest))) {
             Scale::Logarithmic { bottom, top } => (bottom, top),
             Scale::Linear { .. } => panic!("asked for a logarithmic scale"),
         }
@@ -289,9 +314,17 @@ mod tests {
             bottom: micros(10),
             top: Duration::from_millis(1),
         };
-        assert_eq!(Scale::logarithmic(None, None), default_logarithmic);
         assert_eq!(
-            Scale::logarithmic(None, Some(micros(300))),
+            Scale::logarithmic_for_columns(None, None),
+            default_logarithmic
+        );
+        // One of the two is not enough for a logarithmic scale.
+        assert_eq!(
+            Scale::logarithmic_for_columns(None, Some(micros(300))),
+            default_logarithmic
+        );
+        assert_eq!(
+            Scale::logarithmic_for_columns(Some(micros(90)), None),
             default_logarithmic
         );
     }
@@ -307,15 +340,15 @@ mod tests {
 
     #[test]
     fn the_kind_chooses_between_the_two_scales() {
-        let lowest_edge = Some(micros(90));
+        let lowest_band_top = Some(micros(90));
         let tallest = Some(micros(310));
         assert_eq!(
-            Scale::for_columns(ScaleKind::Linear, lowest_edge, tallest),
+            Scale::for_columns(ScaleKind::Linear, lowest_band_top, tallest),
             Scale::linear(tallest)
         );
         assert_eq!(
-            Scale::for_columns(ScaleKind::Logarithmic, lowest_edge, tallest),
-            Scale::logarithmic(lowest_edge, tallest)
+            Scale::for_columns(ScaleKind::Logarithmic, lowest_band_top, tallest),
+            Scale::logarithmic_for_columns(lowest_band_top, tallest)
         );
     }
 
@@ -333,39 +366,45 @@ mod tests {
     }
 
     #[test]
-    fn a_logarithmic_scale_covers_whole_powers_of_ten_around_the_columns() {
+    fn a_logarithmic_scale_for_columns_ends_at_the_powers_of_ten_around_them() {
         // The lowest band ends at 0.09 ms and the tallest column at
         // 0.31 ms: from 0.01 ms to 1 ms.
-        assert_eq!(logarithmic(90, 310), (micros(10), Duration::from_millis(1)));
+        assert_eq!(
+            logarithmic_for_columns(90, 310),
+            (micros(10), Duration::from_millis(1))
+        );
         // A tallest column of 1.1 ms needs the next power of ten.
         assert_eq!(
-            logarithmic(90, 1_100),
+            logarithmic_for_columns(90, 1_100),
             (micros(10), Duration::from_millis(10))
         );
         // Ends that are powers of ten themselves are kept.
         assert_eq!(
-            logarithmic(100, 1_000),
+            logarithmic_for_columns(100, 1_000),
             (micros(100), Duration::from_millis(1))
         );
     }
 
     #[test]
-    fn a_logarithmic_scale_covers_between_one_and_four_powers_of_ten() {
+    fn a_logarithmic_scale_for_columns_spans_one_to_four_powers_of_ten() {
         // The lowest band ends close below the tallest column. The scale
-        // still covers one power of ten.
+        // still spans one power of ten.
         assert_eq!(
-            logarithmic(800, 900),
+            logarithmic_for_columns(800, 900),
             (micros(100), Duration::from_millis(1))
         );
         // The lowest band ends six powers of ten below the tallest column.
         // The scale stops four below the top.
         assert_eq!(
-            logarithmic(1, 1_000_000),
+            logarithmic_for_columns(1, 1_000_000),
             (micros(100), Duration::from_secs(1))
         );
         // A bottom below a thousandth of a millisecond could not be
         // labelled.
-        assert_eq!(logarithmic(0, 500), (micros(1), Duration::from_millis(1)));
+        assert_eq!(
+            logarithmic_for_columns(0, 500),
+            (micros(1), Duration::from_millis(1))
+        );
     }
 
     #[test]
@@ -440,18 +479,18 @@ mod tests {
     }
 
     #[test]
-    fn a_covering_logarithmic_scale_has_no_limit_of_powers_of_ten() {
+    fn a_logarithmic_scale_for_samples_has_no_limit_of_powers_of_ten() {
         // From 0.02 ms to 3 s there are more than five powers of ten. The
-        // scale for graphs would stop four below its top, at 1 ms.
+        // scale for layer graphs would stop four below its top, at 1 ms.
         assert_eq!(
-            Scale::logarithmic_covering(Some(micros(20)), Some(micros(3_000_000))),
+            Scale::logarithmic_for_samples(Some(micros(20)), Some(micros(3_000_000))),
             Scale::Logarithmic {
                 bottom: micros(10),
                 top: micros(10_000_000),
             }
         );
         assert_eq!(
-            Scale::logarithmic(Some(micros(20)), Some(micros(3_000_000))),
+            Scale::logarithmic_for_columns(Some(micros(20)), Some(micros(3_000_000))),
             Scale::Logarithmic {
                 bottom: micros(1_000),
                 top: micros(10_000_000),
@@ -460,19 +499,19 @@ mod tests {
     }
 
     #[test]
-    fn a_covering_logarithmic_scale_spans_at_least_one_power_of_ten() {
+    fn a_logarithmic_scale_for_samples_spans_at_least_one_power_of_ten() {
         // Every sample is between 0.25 and 0.9 ms: the scale is 0.1 to 1 ms.
         assert_eq!(
-            Scale::logarithmic_covering(Some(micros(250)), Some(micros(900))),
+            Scale::logarithmic_for_samples(Some(micros(250)), Some(micros(900))),
             Scale::Logarithmic {
                 bottom: micros(100),
                 top: micros(1_000),
             }
         );
-        // Without a sample it is the same scale as for graphs.
+        // Without a sample it is the same scale as for layer graphs.
         assert_eq!(
-            Scale::logarithmic_covering(None, None),
-            Scale::logarithmic(None, None)
+            Scale::logarithmic_for_samples(None, None),
+            Scale::logarithmic_for_columns(None, None)
         );
     }
 }

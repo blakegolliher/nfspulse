@@ -12,7 +12,6 @@
 use std::io;
 use std::io::Stdout;
 use std::panic;
-use std::process;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -36,10 +35,6 @@ use crate::ui::theme::{ColorMode, Theme};
 /// a graph that gains a column once a second, and cost the terminal little.
 const FRAME_INTERVAL: Duration = Duration::from_millis(100);
 
-/// The exit status of a Rust program that panics, kept when the panic hook
-/// ends the process itself.
-const PANIC_EXIT_STATUS: i32 = 101;
-
 /// Probes every target named in `options` and shows the results live until
 /// the user quits. Then prints the summary of the run to standard output.
 ///
@@ -48,23 +43,23 @@ const PANIC_EXIT_STATUS: i32 = 101;
 /// Returns a [`RunError`] if the run cannot be started, or if the terminal
 /// cannot be drawn on. The terminal is restored in either case.
 pub fn run(options: &Options) -> Result<(), RunError> {
-    let run = run::start(options)?;
+    let started = run::start(options)?;
     let mut app = App::new(
-        &run.endpoints,
-        run.start,
+        &started.endpoints,
+        started.start,
         options.deepest_probe(),
         options.timeout,
     );
     let theme = Theme::new(ColorMode::from_environment());
 
     let mut session = TerminalSession::try_new().map_err(RunError::Terminal)?;
-    let outcome = show_until_quit(&mut session, &mut app, &run.events, &theme);
+    let outcome = show_until_quit(&mut session, &mut app, &started.events, &theme);
     // The terminal must be back to normal before anything else is printed.
     drop(session);
     outcome.map_err(RunError::Terminal)?;
 
     let summary = Summary {
-        endpoints: &run.endpoints,
+        endpoints: &started.endpoints,
         statistics: app.statistics(),
         deepest_probe: options.deepest_probe(),
         interval: options.interval,
@@ -122,20 +117,18 @@ fn restore_terminal() {
     let _ = terminal::disable_raw_mode();
 }
 
-/// Makes a panic in any thread restore the terminal, print its message and
-/// end the process.
+/// Makes a panic in any thread restore the terminal before anything else
+/// happens.
 ///
-/// Without this, the message of a panic would be written onto the alternate
-/// screen and vanish with it, and the shell would be left in raw mode. The
-/// process must end even if the panic is in a probing thread: the display
-/// would otherwise go on drawing over the restored terminal, showing an
-/// endpoint whose prober no longer exists.
+/// A panic ends the process, as [`run::start`] has arranged, and prints its
+/// message first. Without this, the message would be written onto the
+/// alternate screen and vanish with it, and the shell would be left in raw
+/// mode.
 fn restore_terminal_on_panic() {
-    let print_panic_message = panic::take_hook();
+    let print_message_and_end_the_process = panic::take_hook();
     panic::set_hook(Box::new(move |panic_info| {
         restore_terminal();
-        print_panic_message(panic_info);
-        process::exit(PANIC_EXIT_STATUS);
+        print_message_and_end_the_process(panic_info);
     }));
 }
 

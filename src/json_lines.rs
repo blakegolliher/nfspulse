@@ -50,7 +50,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::endpoint::Endpoint;
-use crate::event::Event;
 use crate::history;
 use crate::history::{History, ProbeSecond, Second};
 use crate::options::Options;
@@ -70,15 +69,15 @@ use crate::statistics::Layers;
 /// Returns a [`RunError`] if the run cannot be started, see
 /// [`run::start`], or if standard output cannot be written to.
 pub fn run(options: &Options) -> Result<(), RunError> {
-    let run = run::start(options)?;
+    let mut started = run::start(options)?;
     let mut log = IntervalLog::new(
-        &run.endpoints,
-        &run.timetables,
+        &started.endpoints,
+        &started.timetables,
         options.deepest_probe(),
-        wall_clock_at(run.start),
+        wall_clock_at(started.start),
     );
     let mut output = io::stdout().lock();
-    match write_lines(&run, &mut log, &mut output) {
+    match write_lines(&mut started, &mut log, &mut output) {
         Ok(()) => Ok(()),
         // The reader of the lines has gone away, as `head` does when it has
         // seen enough. That is an ordinary way for this mode to end.
@@ -100,30 +99,17 @@ fn wall_clock_at(moment: Instant) -> Option<Duration> {
     }
 }
 
-/// Receives events until every probing thread has finished or the user
-/// interrupts, and writes the line of each second as it becomes complete.
-fn write_lines(run: &Run, log: &mut IntervalLog, output: &mut impl Write) -> io::Result<()> {
-    let mut running_threads = run.thread_count;
-    while running_threads > 0 {
-        // The interrupt handler keeps a sender for as long as the process
-        // lives, so the channel cannot close while this loop waits.
-        let Ok(event) = run.events.recv() else {
-            break;
-        };
-        match event {
-            Event::Sample(sample) => {
-                log.record(&sample);
-                for record in log.take_complete() {
-                    write_record(output, &record)?;
-                }
-            }
-            Event::Note { endpoint, text } => {
-                eprintln!("{}: {text}", run.endpoints[endpoint.0].label());
-            }
-            // The notes already say in words what happened to a connection.
-            Event::Link { .. } => {}
-            Event::Finished { .. } => running_threads -= 1,
-            Event::Interrupted => break,
+/// Takes in the samples of the run until it is over, and writes the line of
+/// each second as it becomes complete.
+fn write_lines(
+    started: &mut Run,
+    log: &mut IntervalLog,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    while let Some(sample) = started.next_sample() {
+        log.record(&sample);
+        for record in log.take_complete() {
+            write_record(output, &record)?;
         }
     }
     Ok(())

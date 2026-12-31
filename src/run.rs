@@ -8,6 +8,8 @@
 use std::error::Error;
 use std::fmt;
 use std::io;
+use std::panic;
+use std::process;
 use std::sync::mpsc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
@@ -23,6 +25,11 @@ use crate::portmap;
 use crate::probing;
 use crate::probing::{EndpointTimetables, ProbePlan, StartError};
 use crate::root_handle::{ExportSettings, MountPort};
+use crate::sample::Sample;
+
+/// The exit status of a Rust program that panics. The panic hook ends the
+/// process itself and keeps this status.
+const PANIC_EXIT_STATUS: i32 = 101;
 
 /// A run whose probing threads have been started.
 #[derive(Debug)]
@@ -34,12 +41,46 @@ pub struct Run {
     pub events: Receiver<Event>,
     /// The moment from which every probe's scheduled time is counted.
     pub start: Instant,
-    /// Number of probing threads. With `--count`, each of them sends one
-    /// [`Event::Finished`] when it is done.
-    pub thread_count: usize,
     /// When the probes of each endpoint are due, in the order of
     /// `endpoints`.
     pub timetables: Vec<EndpointTimetables>,
+    /// Number of probing threads that have not said that they are finished.
+    /// With `--count`, each of them sends one [`Event::Finished`] when it
+    /// is done.
+    running_threads: usize,
+}
+
+impl Run {
+    /// Waits for the next sample and returns it. Returns `None` once the run
+    /// is over: every probing thread has finished, as happens with
+    /// `--count`, or the user has interrupted the run.
+    ///
+    /// The modes without a display take the run in through this. A note
+    /// about an endpoint that arrives on the way is printed to standard
+    /// error.
+    pub fn next_sample(&mut self) -> Option<Sample> {
+        while self.running_threads > 0 {
+            // The interrupt handler keeps a sender for as long as the
+            // process lives, so the channel cannot close while this waits.
+            let Ok(event) = self.events.recv() else {
+                break;
+            };
+            match event {
+                Event::Sample(sample) => return Some(sample),
+                Event::Note { endpoint, text } => {
+                    eprintln!("{}: {text}", self.endpoints[endpoint.0].label());
+                }
+                // The notes already say in words what happened to a
+                // connection.
+                Event::Link { .. } => {}
+                Event::Finished { .. } => self.running_threads -= 1,
+                Event::Interrupted => break,
+            }
+        }
+        // The run stays over, also if this is called again.
+        self.running_threads = 0;
+        None
+    }
 }
 
 /// Resolves the targets named in `options` and starts probing them.
@@ -52,6 +93,7 @@ pub struct Run {
 pub fn start(options: &Options) -> Result<Run, RunError> {
     let endpoints = endpoint::resolve_targets(&options.targets)?;
     let plan = probe_plan(options)?;
+    end_the_process_on_panic();
     let (sender, events) = mpsc::channel::<Event>();
     let started = probing::start(&endpoints, &plan, &sender)?;
     // The handler is installed only now. Until the probes run there is
@@ -62,9 +104,26 @@ pub fn start(options: &Options) -> Result<Run, RunError> {
         endpoints,
         events,
         start: started.start,
-        thread_count: started.thread_count,
         timetables: started.timetables,
+        running_threads: started.thread_count,
     })
+}
+
+/// Makes a panic in any thread end the whole process, after its message has
+/// been printed.
+///
+/// A panic is a bug, and by default it ends only the thread it happens in.
+/// A run that has lost a probing thread would go on without ever hearing
+/// from it again: the summary would wait for ever for the thread to say
+/// that it is finished, and the live display would show an endpoint that
+/// nothing probes any more. Ending at once, with the message, is the
+/// honest outcome.
+fn end_the_process_on_panic() {
+    let print_panic_message = panic::take_hook();
+    panic::set_hook(Box::new(move |panic_info| {
+        print_panic_message(panic_info);
+        process::exit(PANIC_EXIT_STATUS);
+    }));
 }
 
 /// Turns the command-line options into the plan for the probing threads.

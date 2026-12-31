@@ -1,4 +1,8 @@
-//! The text that the mode without a terminal UI prints.
+//! The summary of a run, as text.
+//!
+//! It is printed at the end of a run that showed nothing while it lasted,
+//! and after the live display when the user leaves it. The JSON lines have
+//! a module of their own, [`json_lines`](crate::json_lines).
 //!
 //! Formatting is kept apart from the code that collects the numbers, so that
 //! a test can build statistics by hand and check the exact text.

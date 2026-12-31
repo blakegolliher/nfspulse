@@ -11,6 +11,10 @@
 //! one for the character and one behind it. [`choose_fill`] decides what to
 //! draw when more than two things meet in a cell.
 //!
+//! The file follows a column on its way to the screen. [`cell_coverage`]
+//! finds what lies in each cell, [`choose_fill`] decides what the cell
+//! shows of it, and [`render`] paints the cells.
+//!
 //! Two kinds of second must never look like a latency of zero. A second
 //! without any sample yet is left blank. A second whose probes went
 //! unanswered gets a red `×`.
@@ -26,11 +30,20 @@ use crate::ui::scale::Scale;
 use crate::ui::theme::{Theme, UNANSWERED_MARK};
 
 /// The characters that fill a cell from the bottom, by the number of eighths
-/// they fill.
+/// they fill: from `BLOCKS[0]`, which fills nothing, to `BLOCKS[8]`, which
+/// fills the cell.
 const BLOCKS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
 
-/// Number of levels the block characters give one cell.
+/// Number of levels the block characters give one cell. It is the last
+/// position in [`BLOCKS`].
 const EIGHTHS: f64 = 8.0;
+
+/// The block that fills a whole cell.
+const FULL_BLOCK: &str = BLOCKS[8];
+
+/// The lowest block there is. It marks a latency too small to have a
+/// height in the graph.
+const LOWEST_BLOCK: &str = BLOCKS[1];
 
 /// A share of a cell below this is rounding noise from the arithmetic, and
 /// not something to draw.
@@ -69,6 +82,45 @@ pub enum CellFill {
         /// How many eighths of the cell the lower part fills, from 1 to 7.
         lower_eighths: u8,
     },
+}
+
+/// Returns how much of the cell in row `row`, counted from the bottom, each
+/// part of `column` covers. The parts are in stacking order, bottom first.
+///
+/// A band that does not reach into the cell is left out. The background is
+/// always there as the last part, with a share of zero if the bands fill
+/// the cell.
+///
+/// The graph is `rows` cells high, and `scale` says where in that height a
+/// latency lies.
+pub fn cell_coverage(column: &Column, row: u16, rows: u16, scale: Scale) -> Vec<Coverage> {
+    // Everything here is counted in rows, so a cell is one unit high.
+    let cell_bottom = f64::from(row);
+    let cell_top = cell_bottom + 1.0;
+
+    let mut parts = Vec::new();
+    let mut covered = 0.0;
+    let mut segment_bottom: f64 = 0.0;
+    let mut latency_below = Duration::ZERO;
+    for segment in &column.segments {
+        let latency_at_top = latency_below + segment.thickness;
+        let segment_top = scale.position(latency_at_top) * f64::from(rows);
+        let overlap = segment_top.min(cell_top) - segment_bottom.max(cell_bottom);
+        if overlap > 0.0 {
+            covered += overlap;
+            parts.push(Coverage {
+                part: CellPart::Band(segment.band),
+                share: overlap,
+            });
+        }
+        segment_bottom = segment_top;
+        latency_below = latency_at_top;
+    }
+    parts.push(Coverage {
+        part: CellPart::Background,
+        share: (1.0 - covered).max(0.0),
+    });
+    parts
 }
 
 /// Decides what to draw in a cell that the given parts share. `parts` is
@@ -169,41 +221,6 @@ fn split_at_positions(
     }
 }
 
-/// Returns how much of the cell in row `row`, counted from the bottom, each
-/// part of `column` covers. The parts are in stacking order, bottom first.
-///
-/// The graph is `rows` cells high, and `scale` says where in that height a
-/// latency lies.
-pub fn cell_coverage(column: &Column, row: u16, rows: u16, scale: Scale) -> Vec<Coverage> {
-    // Everything here is counted in rows, so a cell is one unit high.
-    let cell_bottom = f64::from(row);
-    let cell_top = cell_bottom + 1.0;
-
-    let mut parts = Vec::new();
-    let mut covered = 0.0;
-    let mut segment_bottom: f64 = 0.0;
-    let mut latency_below = Duration::ZERO;
-    for segment in &column.segments {
-        let latency_at_top = latency_below + segment.thickness;
-        let segment_top = scale.position(latency_at_top) * f64::from(rows);
-        let overlap = segment_top.min(cell_top) - segment_bottom.max(cell_bottom);
-        if overlap > 0.0 {
-            covered += overlap;
-            parts.push(Coverage {
-                part: CellPart::Band(segment.band),
-                share: overlap,
-            });
-        }
-        segment_bottom = segment_top;
-        latency_below = latency_at_top;
-    }
-    parts.push(Coverage {
-        part: CellPart::Background,
-        share: (1.0 - covered).max(0.0),
-    });
-    parts
-}
-
 /// Draws the columns into `area`, the oldest at the left edge, one cell wide
 /// each. `scale` says which latencies the bottom and the top of the area
 /// stand for.
@@ -288,8 +305,7 @@ fn paint_whole_cell(buffer: &mut Buffer, x: u16, y: u16, band: Band, theme: &The
     if theme.is_monochrome() {
         set_cell(buffer, x, y, Theme::band_shade(band), Style::new());
     } else {
-        let full_block = BLOCKS[BLOCKS.len() - 1];
-        set_cell(buffer, x, y, full_block, theme.band_style(band));
+        set_cell(buffer, x, y, FULL_BLOCK, theme.band_style(band));
     }
 }
 
@@ -328,7 +344,7 @@ fn paint_smallest_mark(buffer: &mut Buffer, x: u16, y: u16, band: Band, theme: &
     if theme.is_monochrome() {
         set_cell(buffer, x, y, Theme::band_shade(band), Style::new());
     } else {
-        set_cell(buffer, x, y, BLOCKS[1], theme.band_style(band));
+        set_cell(buffer, x, y, LOWEST_BLOCK, theme.band_style(band));
     }
 }
 
@@ -409,6 +425,60 @@ mod tests {
 
     fn color_of(band: Band) -> Color {
         Theme::new(ColorMode::TrueColor).band_color(band)
+    }
+
+    // How much of a cell each part covers.
+
+    #[test]
+    fn coverage_follows_the_stack_through_the_rows() {
+        // Four rows and a scale of 2000: each row is 500 high. The column is
+        // network 250, RPC 500, metadata 500, and ends at 1250.
+        let column = column(&[
+            (Band::Network, 250),
+            (Band::Rpc, 500),
+            (Band::Metadata, 500),
+        ]);
+        let shares = |row: u16| -> Vec<(CellPart, f64)> {
+            cell_coverage(&column, row, 4, linear(2000))
+                .iter()
+                .map(|coverage| (coverage.part, (coverage.share * 1000.0).round() / 1000.0))
+                .collect()
+        };
+        // Row 0 is 0 to 500: all of the network band, half of the RPC band.
+        assert_eq!(shares(0), [(NETWORK, 0.5), (RPC, 0.5), (BACKGROUND, 0.0)]);
+        // Row 1 is 500 to 1000: the rest of RPC, then metadata.
+        assert_eq!(shares(1), [(RPC, 0.5), (METADATA, 0.5), (BACKGROUND, 0.0)]);
+        // Row 2 is 1000 to 1500: metadata up to 1250, then nothing.
+        assert_eq!(shares(2), [(METADATA, 0.5), (BACKGROUND, 0.5)]);
+        assert_eq!(shares(3), [(BACKGROUND, 1.0)]);
+    }
+
+    #[test]
+    fn on_a_logarithmic_scale_coverage_follows_the_ratios() {
+        // Four rows from 0.01 ms to 100 ms: each row is one power of ten.
+        // The column is network 0.1 ms, RPC up to 1 ms, metadata up to
+        // 3.162 ms, which is half a power of ten above 1 ms.
+        let column = column(&[
+            (Band::Network, 100),
+            (Band::Rpc, 900),
+            (Band::Metadata, 2_162),
+        ]);
+        let scale = Scale::Logarithmic {
+            bottom: Duration::from_micros(10),
+            top: Duration::from_millis(100),
+        };
+        let shares = |row: u16| -> Vec<(CellPart, f64)> {
+            cell_coverage(&column, row, 4, scale)
+                .iter()
+                .map(|coverage| (coverage.part, (coverage.share * 100.0).round() / 100.0))
+                .collect()
+        };
+        // The network band reaches from the bottom of the scale to 0.1 ms:
+        // the whole lowest row, although it is a thirtieth of the column.
+        assert_eq!(shares(0), [(NETWORK, 1.0), (BACKGROUND, 0.0)]);
+        assert_eq!(shares(1), [(RPC, 1.0), (BACKGROUND, 0.0)]);
+        assert_eq!(shares(2), [(METADATA, 0.5), (BACKGROUND, 0.5)]);
+        assert_eq!(shares(3), [(BACKGROUND, 1.0)]);
     }
 
     // The choice of what a cell shows.
@@ -579,39 +649,13 @@ mod tests {
         );
     }
 
-    // How much of a cell each part covers.
-
-    #[test]
-    fn coverage_follows_the_stack_through_the_rows() {
-        // Four rows and a scale of 2000: each row is 500 high. The column is
-        // network 250, RPC 500, metadata 500, and ends at 1250.
-        let column = column(&[
-            (Band::Network, 250),
-            (Band::Rpc, 500),
-            (Band::Metadata, 500),
-        ]);
-        let shares = |row: u16| -> Vec<(CellPart, f64)> {
-            cell_coverage(&column, row, 4, linear(2000))
-                .iter()
-                .map(|coverage| (coverage.part, (coverage.share * 1000.0).round() / 1000.0))
-                .collect()
-        };
-        // Row 0 is 0 to 500: all of the network band, half of the RPC band.
-        assert_eq!(shares(0), [(NETWORK, 0.5), (RPC, 0.5), (BACKGROUND, 0.0)]);
-        // Row 1 is 500 to 1000: the rest of RPC, then metadata.
-        assert_eq!(shares(1), [(RPC, 0.5), (METADATA, 0.5), (BACKGROUND, 0.0)]);
-        // Row 2 is 1000 to 1500: metadata up to 1250, then nothing.
-        assert_eq!(shares(2), [(METADATA, 0.5), (BACKGROUND, 0.5)]);
-        assert_eq!(shares(3), [(BACKGROUND, 1.0)]);
-    }
-
     // The drawn cells.
 
     #[test]
     fn a_column_is_drawn_as_colored_blocks_from_the_bottom() {
-        // The column of the test above. Each cell has two parts in equal
-        // shares, so each is a half block: the lower part is the character
-        // and the upper part is behind it.
+        // Four rows of 500 each, as in the first test of coverage. Each cell
+        // has two parts in equal shares, so each is a half block: the lower
+        // part is the character and the upper part is behind it.
         let buffer = draw(
             &[column(&[
                 (Band::Network, 250),
@@ -775,34 +819,6 @@ mod tests {
             assert_eq!(cell.fg, Color::Reset);
             assert_eq!(cell.bg, Color::Reset);
         }
-    }
-
-    #[test]
-    fn on_a_logarithmic_scale_coverage_follows_the_ratios() {
-        // Four rows from 0.01 ms to 100 ms: each row is one power of ten.
-        // The column is network 0.1 ms, RPC up to 1 ms, metadata up to
-        // 3.162 ms, which is half a power of ten above 1 ms.
-        let column = column(&[
-            (Band::Network, 100),
-            (Band::Rpc, 900),
-            (Band::Metadata, 2_162),
-        ]);
-        let scale = Scale::Logarithmic {
-            bottom: Duration::from_micros(10),
-            top: Duration::from_millis(100),
-        };
-        let shares = |row: u16| -> Vec<(CellPart, f64)> {
-            cell_coverage(&column, row, 4, scale)
-                .iter()
-                .map(|coverage| (coverage.part, (coverage.share * 100.0).round() / 100.0))
-                .collect()
-        };
-        // The network band reaches from the bottom of the scale to 0.1 ms:
-        // the whole lowest row, although it is a thirtieth of the column.
-        assert_eq!(shares(0), [(NETWORK, 1.0), (BACKGROUND, 0.0)]);
-        assert_eq!(shares(1), [(RPC, 1.0), (BACKGROUND, 0.0)]);
-        assert_eq!(shares(2), [(METADATA, 0.5), (BACKGROUND, 0.5)]);
-        assert_eq!(shares(3), [(BACKGROUND, 1.0)]);
     }
 
     #[test]

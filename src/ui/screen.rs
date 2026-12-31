@@ -28,7 +28,7 @@ use std::time::Duration;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 
 use crate::event::LinkState;
 use crate::history::{Band, Column, History, WINDOW_SECONDS};
@@ -39,11 +39,12 @@ use crate::ui::endpoint_title::{EndpointTitle, Selection};
 use crate::ui::heatmap;
 use crate::ui::heatmap::HeatColumn;
 use crate::ui::help;
+use crate::ui::legend;
 use crate::ui::order::SortOrder;
 use crate::ui::panel;
 use crate::ui::panel::{Graph, Panel};
 use crate::ui::scale::{Scale, ScaleKind};
-use crate::ui::theme::{Theme, UNANSWERED_MARK};
+use crate::ui::theme::Theme;
 
 /// Rows of the title, at the top of the display.
 const TITLE_HEIGHT: u16 = 1;
@@ -150,14 +151,6 @@ impl Screen<'_> {
         match self.graph_kind {
             GraphKind::Layers => self.focus,
             GraphKind::Heatmap => Focus::SelectedEndpoint,
-        }
-    }
-
-    /// Returns the name of the probe whose samples the heatmap shows.
-    fn deepest_probe_name(&self) -> &'static str {
-        match self.deepest_probe {
-            DeepestProbe::Null => "NULL",
-            DeepestProbe::Getattr => "GETATTR",
         }
     }
 }
@@ -338,9 +331,11 @@ fn render_endpoints(
     let status = status_text(screen, layout, area.width);
     render_title_row(title_area, buffer, &status, theme);
     match screen.graph_kind {
-        GraphKind::Layers => render_legend(legend_area, buffer, screen.deepest_probe, theme),
+        GraphKind::Layers => {
+            legend::render_for_layer_graphs(legend_area, buffer, screen.deepest_probe, theme);
+        }
         GraphKind::Heatmap => {
-            render_heatmap_legend(legend_area, buffer, screen.deepest_probe_name(), theme);
+            legend::render_for_heatmap(legend_area, buffer, screen.deepest_probe, theme);
         }
     }
     render_body(body_area, buffer, screen, layout, theme);
@@ -414,114 +409,6 @@ fn render_title_row(area: Rect, buffer: &mut Buffer, status: &str, theme: &Theme
             return;
         }
     }
-}
-
-/// One entry of the legend: what a mark in the graphs means.
-struct LegendEntry {
-    mark: Span<'static>,
-    /// The meaning in full, as the legend shows it when there is room.
-    name: &'static str,
-    /// The meaning in fewer letters. For the bands these are the names the
-    /// foot of every panel uses.
-    short_name: &'static str,
-}
-
-impl LegendEntry {
-    /// Returns the columns the entry takes with the given name: a space,
-    /// the mark, a space and the name.
-    fn width(name: &str) -> usize {
-        // Every mark is one column wide.
-        3 + name.chars().count()
-    }
-}
-
-/// Explains the marks of the graphs in the row `area`.
-///
-/// The bands come first, from the bottom of a column to its top. The mark
-/// for a second without an answer comes before the unknown band, because it
-/// is the one a reader needs more often. If the row is too short, the names
-/// are shortened, and then entries are left out from the end: an entry is
-/// shown whole or not at all.
-fn render_legend(area: Rect, buffer: &mut Buffer, deepest_probe: DeepestProbe, theme: &Theme) {
-    let entries = legend_entries(deepest_probe, theme);
-    let room = usize::from(area.width);
-
-    let mut full_width = 0;
-    for entry in &entries {
-        full_width += LegendEntry::width(entry.name) + 1;
-    }
-    let use_short_names = full_width - 1 > room;
-
-    let mut spans = Vec::new();
-    let mut used = 0;
-    for entry in entries {
-        let name = if use_short_names {
-            entry.short_name
-        } else {
-            entry.name
-        };
-        let width = LegendEntry::width(name);
-        if used + width > room {
-            break;
-        }
-        spans.push(Span::raw(" "));
-        spans.push(entry.mark);
-        spans.push(Span::raw(format!(" {name} ")));
-        used += width + 1;
-    }
-    buffer.set_line(area.x, area.y, &Line::from(spans), area.width);
-}
-
-/// Returns the entries of the legend in the order they are shown.
-fn legend_entries(deepest_probe: DeepestProbe, theme: &Theme) -> Vec<LegendEntry> {
-    let band_entry = |band: Band| LegendEntry {
-        mark: theme.band_mark(band),
-        name: band.name(),
-        short_name: band.short_name(),
-    };
-
-    let mut entries = vec![band_entry(Band::Network), band_entry(Band::Rpc)];
-    if deepest_probe == DeepestProbe::Getattr {
-        entries.push(band_entry(Band::Metadata));
-    }
-    entries.push(LegendEntry {
-        mark: Span::styled(UNANSWERED_MARK, theme.lost_style()),
-        name: "no answer",
-        short_name: "no answer",
-    });
-    entries.push(band_entry(Band::Unknown));
-    entries
-}
-
-/// Explains the heatmap in the row `area`: what the shades mean and what
-/// the row marked `×` counts. A row too short for the whole sentence gets a
-/// shorter one.
-fn render_heatmap_legend(area: Rect, buffer: &mut Buffer, probe_name: &str, theme: &Theme) {
-    let shades = heatmap::SHADES.concat();
-    let texts = [
-        format!(" few to many {probe_name} probes in a second  "),
-        " few to many probes  ".to_string(),
-        " few to many  ".to_string(),
-    ];
-    let no_answer = " no answer";
-    // A space, the shades, the text, the mark and its meaning.
-    let fixed_width = 1 + heatmap::SHADES.len() + 1 + no_answer.chars().count();
-    let room = usize::from(area.width);
-    let mut chosen = &texts[texts.len() - 1];
-    for text in &texts {
-        if fixed_width + text.chars().count() <= room {
-            chosen = text;
-            break;
-        }
-    }
-    let line = Line::from(vec![
-        Span::raw(" "),
-        Span::raw(shades),
-        Span::raw(chosen.as_str()),
-        Span::styled(UNANSWERED_MARK, theme.lost_style()),
-        Span::raw(no_answer),
-    ]);
-    buffer.set_line(area.x, area.y, &line, area.width);
 }
 
 /// A key and what it does, for the row of hints at the bottom.
@@ -1421,33 +1308,6 @@ mod tests {
     }
 
     #[test]
-    fn a_legend_too_long_for_its_row_is_shortened_by_whole_entries() {
-        let history = steady_history(0..=5, 90, 140, 310);
-        let screen = Screen {
-            endpoints: vec![view("vip", "10.0.0.1", &history)],
-            newest_second: 5,
-            deepest_probe: DeepestProbe::Getattr,
-            selected: 0,
-            focus: Focus::AllEndpoints,
-            graph_kind: GraphKind::Layers,
-            help_first_line: None,
-            scale_kind: ScaleKind::Linear,
-            sort_order: SortOrder::AsGiven,
-        };
-        let legend = |width: u16| {
-            let rows = rows_of(&draw(&screen, width, 9, ColorMode::TrueColor));
-            rows[1].trim_end().to_string()
-        };
-        assert_eq!(
-            legend(53),
-            " █ network  █ rpc  █ metadata  × no answer  █ unknown"
-        );
-        assert_eq!(legend(52), " █ net  █ rpc  █ meta  × no answer  █ unknown");
-        assert_eq!(legend(45), " █ net  █ rpc  █ meta  × no answer  █ unknown");
-        assert_eq!(legend(44), " █ net  █ rpc  █ meta  × no answer");
-    }
-
-    #[test]
     fn without_an_export_the_legend_has_no_metadata() {
         let mut history = History::new(DeepestProbe::Null);
         history.record(&sample(ProbeKind::Handshake, 0, answered(90)));
@@ -1655,22 +1515,5 @@ mod tests {
         assert_eq!(without_frame_end(&rows[6]), "│ 0.100 ┤██████");
         // With one endpoint there is nothing to select or to sort.
         assert_eq!(rows[8].trim_end(), " h back   ? help   q quit");
-    }
-
-    #[test]
-    fn a_narrow_terminal_gets_a_shorter_legend_for_the_heatmap() {
-        let history = history_with_a_tail();
-        let other = steady_history(0..=5, 90, 140, 310);
-        let screen = heatmap_screen(&history, &other);
-        let legend = |width: u16| {
-            let rows = rows_of(&draw(&screen, width, 12, ColorMode::TrueColor));
-            rows[1].trim_end().to_string()
-        };
-        assert_eq!(
-            legend(57),
-            " ░▒▓█ few to many GETATTR probes in a second  × no answer"
-        );
-        assert_eq!(legend(56), " ░▒▓█ few to many probes  × no answer");
-        assert_eq!(legend(40), " ░▒▓█ few to many probes  × no answer");
     }
 }

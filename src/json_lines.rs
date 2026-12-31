@@ -129,7 +129,46 @@ struct EndpointLog {
     history: History,
 }
 
-/// Collects the samples of a run and turns each second into an
+impl EndpointLog {
+    /// Returns what the endpoint measured in the second with the given
+    /// number.
+    fn figures_of(&self, number: u64) -> EndpointFigures {
+        // An endpoint without a sample in the second is written like one
+        // whose second is empty: with counts of zero and no latency.
+        let empty_second = Second::default();
+        let second = self.history.second(number).unwrap_or(&empty_second);
+        let layers = second.layers();
+
+        // Only a run with an export has GETATTR probes and a metadata
+        // layer. Any other run leaves both keys out of its lines.
+        let getattr = match self.history.deepest_probe() {
+            DeepestProbe::Getattr => {
+                let probe = second.probe(ProbeKind::Getattr);
+                Some(ProbeFigures::from_probe_second(probe))
+            }
+            DeepestProbe::Null => None,
+        };
+        let metadata_ns = match self.history.deepest_probe() {
+            DeepestProbe::Getattr => Some(nanoseconds(layers.metadata)),
+            DeepestProbe::Null => None,
+        };
+
+        EndpointFigures {
+            target: self.target.clone(),
+            address: self.address.clone(),
+            handshake: ProbeFigures::from_probe_second(second.probe(ProbeKind::Handshake)),
+            null: ProbeFigures::from_probe_second(second.probe(ProbeKind::Null)),
+            getattr,
+            layers: LayerFigures {
+                network_ns: nanoseconds(layers.network),
+                rpc_ns: nanoseconds(layers.rpc),
+                metadata_ns,
+            },
+        }
+    }
+}
+
+/// Collects the samples of a run and turns each second into a
 /// [`SecondLine`] once the second is complete.
 ///
 /// This is plain computation, without a clock or an output, so it can be
@@ -137,7 +176,6 @@ struct EndpointLog {
 #[derive(Debug, Clone)]
 pub struct SecondLog {
     endpoints: Vec<EndpointLog>,
-    deepest_probe: DeepestProbe,
     /// Number of the oldest second that has not been written.
     next_second: u64,
     /// The wall-clock time at the start of the run, as time since the
@@ -174,7 +212,6 @@ impl SecondLog {
         }
         Self {
             endpoints: logs,
-            deepest_probe,
             next_second: 0,
             wall_clock_start,
         }
@@ -206,17 +243,24 @@ impl SecondLog {
         lines
     }
 
-    /// Returns true if every probe that was scheduled in the given second,
-    /// on any endpoint, has reached its outcome.
-    fn is_complete(&self, second: u64) -> bool {
-        let begin = history::start_of_second(second);
-        let end = history::start_of_second(second.saturating_add(1));
+    /// Returns true if the line of the second with the given number can be
+    /// written: at least one probe was scheduled in the second, and every
+    /// probe that was scheduled in it, on any endpoint, has reached its
+    /// outcome.
+    ///
+    /// A second without a scheduled probe lies after the end of a run with
+    /// `--count`. No sample will ever come for it and there is nothing to
+    /// write about it, so it is never complete. That is what ends the loop
+    /// of [`SecondLog::take_complete`] after the last second of such a run.
+    fn is_complete(&self, number: u64) -> bool {
+        let begin = history::start_of_second(number);
+        let end = history::start_of_second(number.saturating_add(1));
         let mut scheduled_in_all = 0;
         for endpoint in &self.endpoints {
             for kind in ProbeKind::ALL {
                 let scheduled = endpoint.timetables.of(kind).slots_between(begin, end);
-                let known = match endpoint.history.second(second) {
-                    Some(samples) => samples.probe(kind).probes(),
+                let known = match endpoint.history.second(number) {
+                    Some(second) => second.probe(kind).probes(),
                     None => 0,
                 };
                 if known < scheduled {
@@ -225,44 +269,31 @@ impl SecondLog {
                 scheduled_in_all += scheduled;
             }
         }
-        // A second without a scheduled probe lies after the end of a run
-        // with `--count`. No sample will ever come for it, and there is
-        // nothing to write about it.
         scheduled_in_all > 0
     }
 
-    fn line_of(&self, second: u64) -> SecondLine {
-        let has_export = self.deepest_probe == DeepestProbe::Getattr;
-        let nothing = Second::default();
+    /// Returns the line of the second with the given number.
+    fn line_of(&self, number: u64) -> SecondLine {
         let mut endpoints = Vec::with_capacity(self.endpoints.len());
         for endpoint in &self.endpoints {
-            let samples = endpoint.history.second(second).unwrap_or(&nothing);
-            let layers = samples.layers();
-            endpoints.push(EndpointFigures {
-                target: endpoint.target.clone(),
-                address: endpoint.address.clone(),
-                handshake: ProbeFigures::from_probe_second(samples.probe(ProbeKind::Handshake)),
-                null: ProbeFigures::from_probe_second(samples.probe(ProbeKind::Null)),
-                getattr: has_export
-                    .then(|| ProbeFigures::from_probe_second(samples.probe(ProbeKind::Getattr))),
-                layers: LayerFigures {
-                    network_ns: nanoseconds(layers.network),
-                    rpc_ns: nanoseconds(layers.rpc),
-                    metadata_ns: has_export.then(|| nanoseconds(layers.metadata)),
-                },
-            });
+            endpoints.push(endpoint.figures_of(number));
         }
-        let timestamp_ms = self.wall_clock_start.map(|start| {
-            let begin = start.saturating_add(history::start_of_second(second));
-            // Milliseconds since 1970 fit in 64 bits for the next 500
-            // million years.
-            u64::try_from(begin.as_millis()).unwrap_or(u64::MAX)
-        });
         SecondLine {
-            second,
-            timestamp_ms,
+            second: number,
+            timestamp_ms: self.timestamp_ms(number),
             endpoints,
         }
+    }
+
+    /// Returns the wall-clock time at which the second with the given
+    /// number began, in milliseconds since the start of 1970 (UTC), or
+    /// `None` if the wall-clock time of the start of the run is not known.
+    fn timestamp_ms(&self, number: u64) -> Option<u64> {
+        let start = self.wall_clock_start?;
+        let begin = start.saturating_add(history::start_of_second(number));
+        // Milliseconds since 1970 fit in 64 bits for the next 500 million
+        // years.
+        Some(u64::try_from(begin.as_millis()).unwrap_or(u64::MAX))
     }
 }
 
@@ -322,6 +353,8 @@ pub struct ProbeFigures {
 }
 
 impl ProbeFigures {
+    /// Puts the outcomes of the probes of one kind in one second into the
+    /// form they have in a line.
     fn from_probe_second(probe: &ProbeSecond) -> Self {
         Self {
             answered: probe.answered(),
@@ -442,8 +475,8 @@ mod tests {
 
     /// Records every probe of one second of one endpoint as answered: the
     /// handshake in 90 µs, each NULL in 140 µs and each GETATTR in 310 µs.
-    fn record_healthy_second(log: &mut SecondLog, endpoint: usize, second: u64) {
-        let begin = second * 1000;
+    fn record_healthy_second(log: &mut SecondLog, endpoint: usize, number: u64) {
+        let begin = number * 1000;
         log.record(&sample(
             endpoint,
             ProbeKind::Handshake,

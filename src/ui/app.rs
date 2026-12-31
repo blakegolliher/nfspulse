@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::endpoint::Endpoint;
+use crate::endpoint::{Endpoint, EndpointId};
 use crate::event::{Event, LinkState};
 use crate::history;
 use crate::history::{Band, History, WINDOW_SECONDS};
@@ -58,7 +58,8 @@ enum Step {
 /// The state of the live display.
 #[derive(Debug, Clone)]
 pub struct App {
-    /// The endpoints, in the order they were given in.
+    /// The endpoints, in the order they were given in. The position of an
+    /// endpoint here is its [`EndpointId`].
     endpoints: Vec<EndpointState>,
     /// The statistics of the whole run, for the summary printed at the end.
     statistics: RunStatistics,
@@ -72,12 +73,11 @@ pub struct App {
     /// The size of the terminal at the latest [`App::tick`].
     width: u16,
     height: u16,
-    /// The position in `endpoints` of the endpoint the user selected.
-    /// `None` until the user moves the selection or opens a view of one
-    /// endpoint, which means the endpoint that is shown first. In a list
-    /// that starts with the worst endpoint, the graph below it then shows
-    /// the worst one without a key pressed.
-    chosen: Option<usize>,
+    /// The endpoint the user selected. `None` until the user moves the
+    /// selection or opens a view of one endpoint, which means the endpoint
+    /// that is shown first. In a list that starts with the worst endpoint,
+    /// the graph below it then shows the worst one without a key pressed.
+    chosen_endpoint: Option<EndpointId>,
     focus: Focus,
     graph_kind: GraphKind,
     /// The first line of the help text in sight, if the help is open.
@@ -86,8 +86,8 @@ pub struct App {
     /// which means the order that suits the layout.
     sort_choice: Option<SortOrder>,
     scale_kind: ScaleKind,
-    /// The positions in `endpoints`, worst first.
-    worst_first: Vec<usize>,
+    /// The endpoints, worst first.
+    worst_first: Vec<EndpointId>,
     /// The second in which `worst_first` and the slow layers were last
     /// worked out. Both are refreshed once a second and not for every
     /// frame, so that the list does not reshuffle ten times a second.
@@ -125,13 +125,13 @@ impl App {
             quit_requested: false,
             width: 0,
             height: 0,
-            chosen: None,
+            chosen_endpoint: None,
             focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Layers,
             help_first_line: None,
             sort_choice: None,
             scale_kind: ScaleKind::Linear,
-            worst_first: (0..endpoints.len()).collect(),
+            worst_first: (0..endpoints.len()).map(EndpointId).collect(),
             refreshed_in: None,
         }
     }
@@ -303,7 +303,7 @@ impl App {
             Step::Up => position.saturating_sub(1),
             Step::Down => (position + 1).min(order.len() - 1),
         };
-        self.chosen = Some(order[moved_to]);
+        self.chosen_endpoint = Some(order[moved_to]);
     }
 
     /// Makes the endpoint that is selected now the user's choice.
@@ -314,17 +314,17 @@ impl App {
     fn pin_selection(&mut self) {
         let order = self.display_order();
         if let Some(&selected) = order.get(self.selected_position(&order)) {
-            self.chosen = Some(selected);
+            self.chosen_endpoint = Some(selected);
         }
     }
 
     /// Returns the place in `order` of the selected endpoint: the one the
     /// user chose, or the first as long as the user has not chosen.
-    fn selected_position(&self, order: &[usize]) -> usize {
-        let Some(chosen) = self.chosen else {
+    fn selected_position(&self, order: &[EndpointId]) -> usize {
+        let Some(chosen) = self.chosen_endpoint else {
             return 0;
         };
-        order.iter().position(|&index| index == chosen).unwrap_or(0)
+        order.iter().position(|&id| id == chosen).unwrap_or(0)
     }
 
     /// Returns true once the user has asked to leave the display.
@@ -336,8 +336,8 @@ impl App {
     pub fn screen(&self, now: Instant) -> Screen<'_> {
         let order = self.display_order();
         let mut views = Vec::with_capacity(order.len());
-        for &index in &order {
-            let endpoint = &self.endpoints[index];
+        for &id in &order {
+            let endpoint = &self.endpoints[id.0];
             views.push(EndpointView {
                 label: &endpoint.label,
                 address: &endpoint.address,
@@ -419,15 +419,15 @@ impl App {
         self.worst_first = order::worst_first(&summaries);
     }
 
-    /// Returns the order the endpoints are shown in.
+    /// Returns the rule by which the endpoints are put in order.
     ///
     /// Until the user chooses, panels are in the order the endpoints were
     /// given in, which is the order the user expects to find them in. The
     /// compact list is for runs with many endpoints, where the one that
     /// needs a look would be hard to find, so it starts with the worst.
     fn sort_order(&self) -> SortOrder {
-        if let Some(chosen) = self.sort_choice {
-            return chosen;
+        if let Some(order) = self.sort_choice {
+            return order;
         }
         // The order should not change when the user zooms into an endpoint
         // and back, so the layout asked about is the one that shows all.
@@ -443,10 +443,11 @@ impl App {
         }
     }
 
-    /// Returns the positions in `endpoints` in the order they are shown in.
-    fn display_order(&self) -> Vec<usize> {
+    /// Returns the endpoints in the sequence they are shown in, which
+    /// follows the rule that [`App::sort_order`] returns.
+    fn display_order(&self) -> Vec<EndpointId> {
         match self.sort_order() {
-            SortOrder::AsGiven => (0..self.endpoints.len()).collect(),
+            SortOrder::AsGiven => (0..self.endpoints.len()).map(EndpointId).collect(),
             SortOrder::WorstFirst => self.worst_first.clone(),
         }
     }
@@ -468,7 +469,6 @@ fn note_to_show(endpoint: &EndpointState, now: Instant) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::endpoint;
-    use crate::endpoint::EndpointId;
     use crate::sample::{ProbeKind, ProbeOutcome, Sample};
 
     const TIMEOUT: Duration = Duration::from_secs(2);

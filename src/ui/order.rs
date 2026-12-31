@@ -10,6 +10,7 @@
 
 use std::cmp::Ordering;
 
+use crate::endpoint::EndpointId;
 use crate::history::WindowSummary;
 
 /// The two orders the user can choose between.
@@ -32,7 +33,8 @@ impl SortOrder {
     }
 }
 
-/// Returns the positions of the endpoints in `summaries`, worst first.
+/// Returns the endpoints, worst first. `summaries` holds the summary of
+/// each endpoint at the position that is the endpoint's id.
 ///
 /// An endpoint is worse than another if it lost a larger share of its
 /// probes. A lost probe is a latency of at least the timeout, which is
@@ -40,13 +42,13 @@ impl SortOrder {
 /// loss, the one with the higher median is worse. Endpoints that are equal
 /// in both keep the order they were given in, so the list does not shuffle
 /// without a reason.
-pub fn worst_first(summaries: &[WindowSummary]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..summaries.len()).collect();
+pub fn worst_first(summaries: &[WindowSummary]) -> Vec<EndpointId> {
+    let mut order: Vec<EndpointId> = (0..summaries.len()).map(EndpointId).collect();
     // Worst first is descending badness, which is why the comparison is
     // reversed. The sort is stable, which is what keeps equal endpoints in
     // place.
-    order.sort_by(|&first, &second| {
-        compare_badness(&summaries[first], &summaries[second]).reverse()
+    order.sort_by(|first, second| {
+        compare_badness(&summaries[first.0], &summaries[second.0]).reverse()
     });
     order
 }
@@ -92,7 +94,10 @@ mod tests {
             summary(Some(1_100), 0),
             summary(Some(310), 0),
         ];
-        assert_eq!(worst_first(&summaries), [1, 2, 0]);
+        assert_eq!(
+            worst_first(&summaries),
+            [EndpointId(1), EndpointId(2), EndpointId(0)]
+        );
     }
 
     #[test]
@@ -102,7 +107,10 @@ mod tests {
             summary(Some(300), 1),
             summary(None, 100),
         ];
-        assert_eq!(worst_first(&summaries), [2, 1, 0]);
+        assert_eq!(
+            worst_first(&summaries),
+            [EndpointId(2), EndpointId(1), EndpointId(0)]
+        );
     }
 
     #[test]
@@ -112,7 +120,10 @@ mod tests {
             summary(Some(300), 0),
             summary(Some(300), 0),
         ];
-        assert_eq!(worst_first(&summaries), [0, 1, 2]);
+        assert_eq!(
+            worst_first(&summaries),
+            [EndpointId(0), EndpointId(1), EndpointId(2)]
+        );
     }
 
     #[test]
@@ -120,7 +131,7 @@ mod tests {
         let mut nothing_yet = summary(None, 0);
         nothing_yet.probes = 0;
         let summaries = [nothing_yet, summary(Some(300), 0)];
-        assert_eq!(worst_first(&summaries), [1, 0]);
+        assert_eq!(worst_first(&summaries), [EndpointId(1), EndpointId(0)]);
     }
 
     #[test]

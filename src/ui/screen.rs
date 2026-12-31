@@ -1080,8 +1080,9 @@ mod tests {
         assert_eq!(rows[11].trim_end(), " ↑↓ scroll   ? back   q quit");
         assert!(rows.iter().all(|row| !row.starts_with('┌')));
 
-        // Scrolled down by nine lines, the text starts at its second part.
-        screen.help_first_line = Some(9);
+        // Scrolled down by eleven lines, the text starts at its second
+        // part.
+        screen.help_first_line = Some(11);
         let rows = rows_of(&draw(&screen, 80, 12, ColorMode::TrueColor));
         assert_eq!(rows[1].trim_end(), " The graph");
     }

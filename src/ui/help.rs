@@ -33,7 +33,9 @@ pub fn lines(theme: &Theme) -> Vec<Line<'static>> {
         plain("   s              sort: worst first, or as given on the command line"),
         plain("   h              heatmap of the selected endpoint, and back"),
         plain("   l              linear or logarithmic scale"),
+        plain("   esc            back: to all endpoints, out of the heatmap or this help"),
         plain("   ?              this help"),
+        plain("   page up/down   scroll this help by a page, as ↑ ↓ do by a line"),
         plain("   q  or  Ctrl-C  quit and print the summary of the run"),
         plain(""),
         heading(" The graph"),
@@ -139,7 +141,20 @@ mod tests {
     #[test]
     fn the_help_names_every_key() {
         let text = help_text(ColorMode::TrueColor).join("\n");
-        for key in ["↑ ↓", "k j", "enter", " s ", " l ", " ? ", " q ", "Ctrl-C"] {
+        let keys = [
+            "↑ ↓",
+            "k j",
+            "enter",
+            " s ",
+            " h ",
+            " l ",
+            " esc ",
+            " ? ",
+            "page up/down",
+            " q ",
+            "Ctrl-C",
+        ];
+        for key in keys {
             assert!(text.contains(key), "the help does not mention {key}");
         }
     }
@@ -153,10 +168,15 @@ mod tests {
         assert!(text.contains("needs 3 endpoints"), "{text}");
     }
 
+    /// The widest a line of the help may be. On a terminal of 80 columns
+    /// this leaves two columns free at the right, so that the text does not
+    /// run up to the edge.
+    const WIDEST_LINE: usize = 78;
+
     #[test]
     fn every_line_fits_a_terminal_of_80_columns() {
         for line in lines(&Theme::new(ColorMode::TrueColor)) {
-            assert!(line.width() <= 78, "{line}");
+            assert!(line.width() <= WIDEST_LINE, "{line}");
         }
     }
 

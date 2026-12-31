@@ -25,6 +25,12 @@ pub const BUCKET_LENGTH: Duration = Duration::from_secs(1);
 /// Number of seconds the live display covers at most.
 pub const WINDOW_SECONDS: u64 = 60;
 
+/// The percentile that is the median.
+const MEDIAN_PERCENT: usize = 50;
+
+/// The high percentile that the display shows beside the median, as `p99`.
+const PERCENTILE_99: usize = 99;
+
 /// The outcomes of the probes of one kind that were scheduled in one second.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProbeSecond {
@@ -289,12 +295,6 @@ impl WindowSummary {
     }
 }
 
-/// The percentile that is the median.
-const MEDIAN_PERCENT: u64 = 50;
-
-/// The high percentile shown on screen.
-const HIGH_PERCENT: u64 = 99;
-
 /// The samples of one endpoint for the last [`WINDOW_SECONDS`] seconds.
 #[derive(Debug, Clone)]
 pub struct History {
@@ -414,7 +414,7 @@ impl History {
         };
         WindowSummary {
             median: nearest_rank(deepest, MEDIAN_PERCENT),
-            percentile_99: nearest_rank(deepest, HIGH_PERCENT),
+            percentile_99: nearest_rank(deepest, PERCENTILE_99),
             layers: Layers::from_medians(ProbeMedians {
                 handshake: nearest_rank(&handshake, MEDIAN_PERCENT),
                 null: nearest_rank(&null, MEDIAN_PERCENT),
@@ -448,10 +448,17 @@ pub fn second_of(since_start: Duration) -> u64 {
 /// result is the smallest latency such that at least `percent` percent of
 /// the latencies are no larger. It is always a latency that was observed,
 /// never an average of two.
-fn nearest_rank(sorted: &[Duration], percent: u64) -> Option<Duration> {
-    let rank = (count(sorted.len()) * percent).div_ceil(100).max(1);
-    let index = usize::try_from(rank - 1).ok()?;
-    sorted.get(index).copied()
+fn nearest_rank(sorted: &[Duration], percent: usize) -> Option<Duration> {
+    if sorted.is_empty() {
+        return None;
+    }
+    // Ranks count the latencies from 1 at the smallest. The rank of the
+    // result is `percent` percent of their number, rounded up to a whole
+    // latency: half of ten latencies is the fifth, and 99% of ten is 9.9,
+    // which only the tenth reaches. A share of less than one latency is
+    // reached by the first.
+    let rank = (sorted.len() * percent).div_ceil(100).max(1);
+    sorted.get(rank - 1).copied()
 }
 
 /// Converts a length to the type the counters use.

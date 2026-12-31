@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Widget};
 
@@ -261,13 +262,7 @@ fn render_heatmap_axis(inside: Rect, buffer: &mut Buffer, scale: Scale, theme: &
         return;
     }
     let mark = format!("{UNANSWERED_MARK:>width$}", width = scale::LABEL_WIDTH);
-    buffer.set_string(inside.x + 1, inside.y, mark, theme.lost_style());
-    buffer.set_string(
-        inside.x + AXIS_WIDTH - 1,
-        inside.y,
-        AXIS_TICK,
-        theme.muted_style(),
-    );
+    write_axis_row(buffer, inside, inside.y, &mark, theme.lost_style(), theme);
     let scale_rows = Rect {
         y: inside.y + heatmap::UNANSWERED_ROWS,
         height: inside.height - heatmap::UNANSWERED_ROWS,
@@ -286,9 +281,25 @@ fn render_axis(inside: Rect, buffer: &mut Buffer, scale: Scale, theme: &Theme) {
         let y = inside.bottom() - 1 - row;
         let value = scale.latency_at(f64::from(row) / f64::from(rows));
         let label = scale.label(value);
-        buffer.set_string(inside.x + 1, y, label, theme.muted_style());
-        buffer.set_string(inside.x + AXIS_WIDTH - 1, y, AXIS_TICK, theme.muted_style());
+        write_axis_row(buffer, inside, y, &label, theme.muted_style(), theme);
     }
+}
+
+/// Writes one row of the axis at the left of `inside`: the label, which is
+/// [`scale::LABEL_WIDTH`] characters wide, and the tick mark that joins it
+/// to its row of the graph. [`AXIS_WIDTH`] says where the two stand.
+fn write_axis_row(
+    buffer: &mut Buffer,
+    inside: Rect,
+    y: u16,
+    label: &str,
+    label_style: Style,
+    theme: &Theme,
+) {
+    let label_x = inside.x + 1;
+    let tick_x = inside.x + AXIS_WIDTH - 1;
+    buffer.set_string(label_x, y, label, label_style);
+    buffer.set_string(tick_x, y, AXIS_TICK, theme.muted_style());
 }
 
 #[cfg(test)]

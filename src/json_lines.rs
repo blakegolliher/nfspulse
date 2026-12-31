@@ -25,7 +25,7 @@
 //! second is written when every probe scheduled in that second has reached
 //! its outcome, and not after a fixed delay. Every scheduled probe produces
 //! exactly one sample, and the timetables say how many probes a second has,
-//! so [`IntervalLog`] knows when it has heard about all of them. On a
+//! so [`SecondLog`] knows when it has heard about all of them. On a
 //! healthy run that is a moment after the second ends. A lost probe holds
 //! its line back until its timeout has passed, and the lines after it wait
 //! too, so that they stay in order.
@@ -69,7 +69,7 @@ use crate::sample::{DeepestProbe, ProbeKind, Sample};
 /// [`run::start`], or if standard output cannot be written to.
 pub fn run(options: &Options) -> Result<(), RunError> {
     let mut started = run::start(options)?;
-    let mut log = IntervalLog::new(
+    let mut log = SecondLog::new(
         &started.endpoints,
         &started.timetables,
         options.deepest_probe(),
@@ -100,26 +100,22 @@ fn wall_clock_at(moment: Instant) -> Option<Duration> {
 
 /// Takes in the samples of the run until it is over, and writes the line of
 /// each second as it becomes complete.
-fn write_lines(
-    started: &mut Run,
-    log: &mut IntervalLog,
-    output: &mut impl Write,
-) -> io::Result<()> {
+fn write_lines(started: &mut Run, log: &mut SecondLog, output: &mut impl Write) -> io::Result<()> {
     while let Some(sample) = started.next_sample() {
         log.record(&sample);
-        for record in log.take_complete() {
-            write_record(output, &record)?;
+        for line in log.take_complete() {
+            write_line(output, &line)?;
         }
     }
     Ok(())
 }
 
-/// Writes one record as one line, and hands it on at once, so that a
-/// program reading the lines sees each second when it is complete.
-fn write_record(output: &mut impl Write, record: &IntervalRecord) -> io::Result<()> {
-    let line = serde_json::to_string(record)
-        .expect("a record holds only numbers and text, which always have a JSON form");
-    writeln!(output, "{line}")?;
+/// Writes one line and hands it on at once, so that a program reading the
+/// lines sees each second when it is complete.
+fn write_line(output: &mut impl Write, line: &SecondLine) -> io::Result<()> {
+    let json = serde_json::to_string(line)
+        .expect("a line holds only numbers and text, which always have a JSON form");
+    writeln!(output, "{json}")?;
     output.flush()
 }
 
@@ -134,12 +130,12 @@ struct EndpointLog {
 }
 
 /// Collects the samples of a run and turns each second into an
-/// [`IntervalRecord`] once the second is complete.
+/// [`SecondLine`] once the second is complete.
 ///
 /// This is plain computation, without a clock or an output, so it can be
 /// tested with samples made by hand.
 #[derive(Debug, Clone)]
-pub struct IntervalLog {
+pub struct SecondLog {
     endpoints: Vec<EndpointLog>,
     deepest_probe: DeepestProbe,
     /// Number of the oldest second that has not been written.
@@ -149,7 +145,7 @@ pub struct IntervalLog {
     wall_clock_start: Option<Duration>,
 }
 
-impl IntervalLog {
+impl SecondLog {
     /// Creates the log of a run. `timetables` holds the timetables of each
     /// endpoint in the order of `endpoints`.
     ///
@@ -195,19 +191,19 @@ impl IntervalLog {
         self.endpoints[sample.endpoint.0].history.record(sample);
     }
 
-    /// Returns the records of the seconds that have become complete, oldest
+    /// Returns the lines of the seconds that have become complete, oldest
     /// first, and forgets their samples. A second is only returned after
     /// every second before it.
-    pub fn take_complete(&mut self) -> Vec<IntervalRecord> {
-        let mut records = Vec::new();
+    pub fn take_complete(&mut self) -> Vec<SecondLine> {
+        let mut lines = Vec::new();
         while self.is_complete(self.next_second) {
-            records.push(self.record_of(self.next_second));
+            lines.push(self.line_of(self.next_second));
             self.next_second += 1;
             for endpoint in &mut self.endpoints {
                 endpoint.history.discard_before(self.next_second);
             }
         }
-        records
+        lines
     }
 
     /// Returns true if every probe that was scheduled in the given second,
@@ -235,21 +231,21 @@ impl IntervalLog {
         scheduled_in_all > 0
     }
 
-    fn record_of(&self, second: u64) -> IntervalRecord {
+    fn line_of(&self, second: u64) -> SecondLine {
         let has_export = self.deepest_probe == DeepestProbe::Getattr;
         let nothing = Second::default();
         let mut endpoints = Vec::with_capacity(self.endpoints.len());
         for endpoint in &self.endpoints {
             let samples = endpoint.history.second(second).unwrap_or(&nothing);
             let layers = samples.layers();
-            endpoints.push(EndpointRecord {
+            endpoints.push(EndpointFigures {
                 target: endpoint.target.clone(),
                 address: endpoint.address.clone(),
-                handshake: ProbeRecord::from_probe_second(samples.probe(ProbeKind::Handshake)),
-                null: ProbeRecord::from_probe_second(samples.probe(ProbeKind::Null)),
+                handshake: ProbeFigures::from_probe_second(samples.probe(ProbeKind::Handshake)),
+                null: ProbeFigures::from_probe_second(samples.probe(ProbeKind::Null)),
                 getattr: has_export
-                    .then(|| ProbeRecord::from_probe_second(samples.probe(ProbeKind::Getattr))),
-                layers: LayersRecord {
+                    .then(|| ProbeFigures::from_probe_second(samples.probe(ProbeKind::Getattr))),
+                layers: LayerFigures {
                     network_ns: nanoseconds(layers.network),
                     rpc_ns: nanoseconds(layers.rpc),
                     metadata_ns: has_export.then(|| nanoseconds(layers.metadata)),
@@ -262,7 +258,7 @@ impl IntervalLog {
             // million years.
             u64::try_from(begin.as_millis()).unwrap_or(u64::MAX)
         });
-        IntervalRecord {
+        SecondLine {
             second,
             timestamp_ms,
             endpoints,
@@ -272,7 +268,7 @@ impl IntervalLog {
 
 /// One line of the output: everything measured in one second of the run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct IntervalRecord {
+pub struct SecondLine {
     /// Number of the second, counted from zero at the start of the run. It
     /// holds the probes that were scheduled in it, whenever their answers
     /// arrived.
@@ -282,31 +278,31 @@ pub struct IntervalRecord {
     /// before that.
     pub timestamp_ms: Option<u64>,
     /// One entry for each endpoint, in the order they are probed in.
-    pub endpoints: Vec<EndpointRecord>,
+    pub endpoints: Vec<EndpointFigures>,
 }
 
 /// What one endpoint measured in one second.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct EndpointRecord {
+pub struct EndpointFigures {
     /// The target as it was given on the command line.
     pub target: String,
     /// The address that was probed. A name with several addresses has one
     /// entry for each.
     pub address: String,
     /// The TCP handshakes.
-    pub handshake: ProbeRecord,
+    pub handshake: ProbeFigures,
     /// The NULL calls.
-    pub null: ProbeRecord,
+    pub null: ProbeFigures,
     /// The GETATTR calls. Left out of the line in a run without an export.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub getattr: Option<ProbeRecord>,
+    pub getattr: Option<ProbeFigures>,
     /// The layers, estimated from the medians of this second.
-    pub layers: LayersRecord,
+    pub layers: LayerFigures,
 }
 
 /// The probes of one kind that were scheduled in one second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct ProbeRecord {
+pub struct ProbeFigures {
     /// Number of probes answered within the timeout.
     pub answered: u64,
     /// Number of probes lost. They are in none of the latencies below.
@@ -325,7 +321,7 @@ pub struct ProbeRecord {
     pub max_ns: Option<u64>,
 }
 
-impl ProbeRecord {
+impl ProbeFigures {
     fn from_probe_second(probe: &ProbeSecond) -> Self {
         Self {
             answered: probe.answered(),
@@ -345,7 +341,7 @@ impl ProbeRecord {
 /// are estimates. A layer is `null` when a probe it rests on was not
 /// answered in the second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct LayersRecord {
+pub struct LayerFigures {
     /// Time in the network: the median handshake.
     pub network_ns: Option<u64>,
     /// Time in the server's RPC layer: what the median NULL adds to that.
@@ -404,7 +400,7 @@ mod tests {
         }
     }
 
-    fn log_of(endpoint_count: usize, timetables: EndpointTimetables) -> IntervalLog {
+    fn log_of(endpoint_count: usize, timetables: EndpointTimetables) -> SecondLog {
         let mut targets = Vec::new();
         for last in 1..=endpoint_count {
             targets.push(format!("127.0.0.{last}"));
@@ -415,7 +411,7 @@ mod tests {
         } else {
             DeepestProbe::Getattr
         };
-        IntervalLog::new(
+        SecondLog::new(
             &endpoints,
             &vec![timetables; endpoint_count],
             deepest_probe,
@@ -446,7 +442,7 @@ mod tests {
 
     /// Records every probe of one second of one endpoint as answered: the
     /// handshake in 90 µs, each NULL in 140 µs and each GETATTR in 310 µs.
-    fn record_healthy_second(log: &mut IntervalLog, endpoint: usize, second: u64) {
+    fn record_healthy_second(log: &mut SecondLog, endpoint: usize, second: u64) {
         let begin = second * 1000;
         log.record(&sample(
             endpoint,
@@ -481,10 +477,10 @@ mod tests {
         assert_eq!(log.take_complete(), []);
 
         log.record(&sample(0, ProbeKind::Getattr, 875, answered(330)));
-        let records = log.take_complete();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].second, 0);
-        // The record is handed out once.
+        let lines = log.take_complete();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].second, 0);
+        // The line is handed out once.
         assert_eq!(log.take_complete(), []);
     }
 
@@ -507,14 +503,14 @@ mod tests {
 
         // Two seconds after it was sent, the probe is given up as lost.
         log.record(&sample(0, ProbeKind::Null, 500, ProbeOutcome::Lost));
-        let records = log.take_complete();
+        let lines = log.take_complete();
         let mut seconds = Vec::new();
-        for record in &records {
-            seconds.push(record.second);
+        for line in &lines {
+            seconds.push(line.second);
         }
         assert_eq!(seconds, [0, 1, 2]);
-        assert_eq!(records[0].endpoints[0].null.answered, 3);
-        assert_eq!(records[0].endpoints[0].null.lost, 1);
+        assert_eq!(lines[0].endpoints[0].null.answered, 3);
+        assert_eq!(lines[0].endpoints[0].null.lost, 1);
     }
 
     #[test]
@@ -523,15 +519,15 @@ mod tests {
         record_healthy_second(&mut log, 0, 0);
         assert_eq!(log.take_complete(), []);
         record_healthy_second(&mut log, 1, 0);
-        let records = log.take_complete();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].endpoints.len(), 2);
-        assert_eq!(records[0].endpoints[0].address, "127.0.0.1");
-        assert_eq!(records[0].endpoints[1].address, "127.0.0.2");
+        let lines = log.take_complete();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].endpoints.len(), 2);
+        assert_eq!(lines[0].endpoints[0].address, "127.0.0.1");
+        assert_eq!(lines[0].endpoints[1].address, "127.0.0.2");
     }
 
     #[test]
-    fn a_record_holds_the_counts_latencies_and_layers_of_its_second() {
+    fn a_line_holds_the_counts_latencies_and_layers_of_its_second() {
         let mut log = log_of(1, timetables(None, None, true));
         log.record(&sample(0, ProbeKind::Handshake, 100, answered(90)));
         // NULL: 130, 150 and 170 µs, and one lost.
@@ -554,16 +550,16 @@ mod tests {
         });
         log.record(&sample(0, ProbeKind::Getattr, 875, answered(300)));
 
-        let records = log.take_complete();
+        let lines = log.take_complete();
         assert_eq!(
-            records,
-            [IntervalRecord {
+            lines,
+            [SecondLine {
                 second: 0,
                 timestamp_ms: Some(1_798_545_600_370),
-                endpoints: vec![EndpointRecord {
+                endpoints: vec![EndpointFigures {
                     target: "127.0.0.1".to_string(),
                     address: "127.0.0.1".to_string(),
-                    handshake: ProbeRecord {
+                    handshake: ProbeFigures {
                         answered: 1,
                         lost: 0,
                         error_replies: 0,
@@ -573,7 +569,7 @@ mod tests {
                         max_ns: Some(90_000),
                     },
                     // The median of 130, 150 and 170 is 150.
-                    null: ProbeRecord {
+                    null: ProbeFigures {
                         answered: 3,
                         lost: 1,
                         error_replies: 0,
@@ -583,7 +579,7 @@ mod tests {
                         max_ns: Some(170_000),
                     },
                     // The median of 300, 310 and 2,000 is 310.
-                    getattr: Some(ProbeRecord {
+                    getattr: Some(ProbeFigures {
                         answered: 3,
                         lost: 0,
                         error_replies: 1,
@@ -593,7 +589,7 @@ mod tests {
                         max_ns: Some(2_000_000),
                     }),
                     // 90, then 150 - 90, then 310 - 150.
-                    layers: LayersRecord {
+                    layers: LayerFigures {
                         network_ns: Some(90_000),
                         rpc_ns: Some(60_000),
                         metadata_ns: Some(Some(160_000)),
@@ -604,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn a_record_is_one_json_object_with_nanoseconds_and_nulls() {
+    fn a_line_is_one_json_object_with_nanoseconds_and_nulls() {
         let mut log = log_of(1, timetables(None, None, true));
         // The handshake of this second was lost, so the network layer is
         // not known, and neither is how much of NULL is the RPC layer.
@@ -614,10 +610,10 @@ mod tests {
             let at = quarter * 250 + 125;
             log.record(&sample(0, ProbeKind::Getattr, at, answered(310)));
         }
-        let records = log.take_complete();
-        let line = serde_json::to_string(&records[0]).unwrap();
+        let lines = log.take_complete();
+        let json = serde_json::to_string(&lines[0]).unwrap();
         assert_eq!(
-            line,
+            json,
             concat!(
                 r#"{"second":0,"timestamp_ms":1798545600370,"endpoints":["#,
                 r#"{"target":"127.0.0.1","address":"127.0.0.1","#,
@@ -633,21 +629,21 @@ mod tests {
     }
 
     #[test]
-    fn without_an_export_a_record_has_no_getattr_and_no_metadata_layer() {
+    fn without_an_export_a_line_has_no_getattr_and_no_metadata_layer() {
         let mut log = log_of(1, timetables(None, None, false));
         log.record(&sample(0, ProbeKind::Handshake, 100, answered(90)));
         for quarter in 0..4 {
             log.record(&sample(0, ProbeKind::Null, quarter * 250, answered(140)));
         }
         // No GETATTR probe is scheduled, so none is waited for.
-        let records = log.take_complete();
-        assert_eq!(records.len(), 1);
-        let line = serde_json::to_string(&records[0]).unwrap();
-        assert!(!line.contains("getattr"), "{line}");
-        assert!(!line.contains("metadata_ns"), "{line}");
+        let lines = log.take_complete();
+        assert_eq!(lines.len(), 1);
+        let json = serde_json::to_string(&lines[0]).unwrap();
+        assert!(!json.contains("getattr"), "{json}");
+        assert!(!json.contains("metadata_ns"), "{json}");
         assert!(
-            line.ends_with(r#""layers":{"network_ns":90000,"rpc_ns":50000}}]}"#),
-            "{line}"
+            json.ends_with(r#""layers":{"network_ns":90000,"rpc_ns":50000}}]}"#),
+            "{json}"
         );
     }
 
@@ -657,9 +653,9 @@ mod tests {
         for second in 0..3 {
             record_healthy_second(&mut log, 0, second);
         }
-        let records = log.take_complete();
-        assert_eq!(records[0].timestamp_ms, Some(1_798_545_600_370));
-        assert_eq!(records[2].timestamp_ms, Some(1_798_545_602_370));
+        let lines = log.take_complete();
+        assert_eq!(lines[0].timestamp_ms, Some(1_798_545_600_370));
+        assert_eq!(lines[2].timestamp_ms, Some(1_798_545_602_370));
     }
 
     #[test]
@@ -674,10 +670,10 @@ mod tests {
             log.record(&sample(0, ProbeKind::Null, null_at, answered(140)));
             log.record(&sample(0, ProbeKind::Getattr, null_at + 125, answered(310)));
         }
-        let records = log.take_complete();
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[1].second, 1);
-        assert_eq!(records[1].endpoints[0].null.answered, 2);
+        let lines = log.take_complete();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1].second, 1);
+        assert_eq!(lines[1].endpoints[0].null.answered, 2);
         // Nothing is scheduled after that, and nothing more is written.
         assert_eq!(log.take_complete(), []);
     }
@@ -694,10 +690,10 @@ mod tests {
             assert_eq!(log.take_complete(), []);
             log.record(&sample(0, ProbeKind::Null, null_at, answered(140)));
         }
-        let records = log.take_complete();
-        assert_eq!(records.len(), 2);
-        assert_eq!(records[0].second, 0);
-        assert_eq!(records[1].second, 1);
+        let lines = log.take_complete();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].second, 0);
+        assert_eq!(lines[1].second, 1);
     }
 
     #[test]
@@ -725,15 +721,15 @@ mod tests {
             }
         }
         let mut output = Vec::new();
-        for record in log.take_complete() {
-            write_record(&mut output, &record).unwrap();
+        for line in log.take_complete() {
+            write_line(&mut output, &line).unwrap();
         }
         let text = String::from_utf8(output).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2);
+        let written: Vec<&str> = text.lines().collect();
+        assert_eq!(written.len(), 2);
         assert!(text.ends_with('\n'));
-        for (number, line) in lines.iter().enumerate() {
-            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        for (number, json) in written.iter().enumerate() {
+            let value: serde_json::Value = serde_json::from_str(json).unwrap();
             assert_eq!(value["second"], number);
             assert_eq!(value["endpoints"][0]["null"]["answered"], 4);
         }

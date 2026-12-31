@@ -829,7 +829,7 @@ mod tests {
         ];
         for (accept_status, expected) in cases {
             let mut record = NULL_REPLY;
-            record[23] = accept_status;
+            record[23] = accept_status; // the low byte of accept_stat
             let reply = decode_reply(&record).unwrap();
             assert_eq!(reply.result, Err(expected), "accept_stat {accept_status}");
         }
@@ -921,7 +921,7 @@ mod tests {
     #[test]
     fn rejects_undefined_discriminants() {
         let mut record = NULL_REPLY;
-        record[11] = 2; // reply_stat
+        record[11] = 2; // the low byte of reply_stat
         assert_eq!(
             decode_reply(&record),
             Err(RpcError::UnknownDiscriminant {
@@ -931,7 +931,7 @@ mod tests {
         );
 
         let mut record = NULL_REPLY;
-        record[23] = 6; // accept_stat
+        record[23] = 6; // the low byte of accept_stat
         assert_eq!(
             decode_reply(&record),
             Err(RpcError::UnknownDiscriminant {
@@ -973,12 +973,19 @@ mod tests {
         );
     }
 
-    /// Wraps `data` in a record mark.
-    fn fragment(data: &[u8], is_last: bool) -> Vec<u8> {
-        let mut mark = data.len() as u32;
-        if is_last {
-            mark |= LAST_FRAGMENT_FLAG;
-        }
+    /// Returns `data` as the last fragment of a record: a record mark with
+    /// the flag for the last fragment, then the data.
+    fn last_fragment(data: &[u8]) -> Vec<u8> {
+        let mark = data.len() as u32 | LAST_FRAGMENT_FLAG;
+        let mut bytes = mark.to_be_bytes().to_vec();
+        bytes.extend_from_slice(data);
+        bytes
+    }
+
+    /// Returns `data` as a fragment that another fragment of the same record
+    /// follows: a record mark without the flag, then the data.
+    fn earlier_fragment(data: &[u8]) -> Vec<u8> {
+        let mark = data.len() as u32;
         let mut bytes = mark.to_be_bytes().to_vec();
         bytes.extend_from_slice(data);
         bytes
@@ -987,14 +994,14 @@ mod tests {
     #[test]
     fn assembles_a_record_delivered_in_one_piece() {
         let mut assembler = RecordAssembler::new();
-        assembler.extend(&fragment(&NULL_REPLY, true));
+        assembler.extend(&last_fragment(&NULL_REPLY));
         assert_eq!(assembler.next_record(), Ok(Some(NULL_REPLY.to_vec())));
         assert_eq!(assembler.next_record(), Ok(None));
     }
 
     #[test]
     fn assembles_a_record_delivered_one_byte_at_a_time() {
-        let stream = fragment(&NULL_REPLY, true);
+        let stream = last_fragment(&NULL_REPLY);
         let mut assembler = RecordAssembler::new();
         for (index, byte) in stream.iter().enumerate() {
             assembler.extend(&[*byte]);
@@ -1025,9 +1032,9 @@ mod tests {
 
     #[test]
     fn assembles_several_records_from_one_read() {
-        let mut stream = fragment(&[1, 1], true);
-        stream.extend(fragment(&[2, 2, 2], true));
-        stream.extend(fragment(&[], true));
+        let mut stream = last_fragment(&[1, 1]);
+        stream.extend(last_fragment(&[2, 2, 2]));
+        stream.extend(last_fragment(&[]));
         // The start of a fourth record, which is still incomplete.
         stream.extend([0x80, 0x00]);
 
@@ -1056,7 +1063,7 @@ mod tests {
     fn accepts_a_record_of_exactly_the_maximum_size() {
         let data = vec![0x5a; MAX_RECORD_SIZE];
         let mut assembler = RecordAssembler::new();
-        assembler.extend(&fragment(&data, true));
+        assembler.extend(&last_fragment(&data));
         assert_eq!(assembler.next_record(), Ok(Some(data)));
     }
 
@@ -1064,8 +1071,8 @@ mod tests {
     fn rejects_fragments_that_add_up_to_an_oversized_record() {
         let half = vec![0; MAX_RECORD_SIZE / 2];
         let mut assembler = RecordAssembler::new();
-        assembler.extend(&fragment(&half, false));
-        assembler.extend(&fragment(&half, false));
+        assembler.extend(&earlier_fragment(&half));
+        assembler.extend(&earlier_fragment(&half));
         assert_eq!(assembler.next_record(), Ok(None));
         // One more byte takes the record over the limit.
         assembler.extend(&[0x80, 0x00, 0x00, 0x01]);

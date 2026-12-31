@@ -5,6 +5,11 @@
 //!
 //! # Why a new connection leaves from a new port
 //!
+//! Every connection opened here has `TCP_USER_TIMEOUT` set, so the kernel
+//! gives the connection up by itself once the server has acknowledged
+//! nothing for the length of the probe timeout. The comment in
+//! `Connector::prepare_socket` says why.
+//!
 //! When the kernel gives a connection up, it sends the server nothing. The
 //! server may be alive all the same, with only the path between cut for a
 //! few seconds, and then it still holds its end of the connection. A new
@@ -140,7 +145,11 @@ impl Connector {
         Ok(TcpStream::from(socket))
     }
 
-    /// Creates the socket for a connection and sets its options.
+    /// Creates the socket for a connection, binds it to a reserved source
+    /// port if one was asked for, and sets its options.
+    ///
+    /// The port it binds becomes `latest_reserved_port`, so that the next
+    /// connection leaves from a different one.
     fn prepare_socket(&mut self) -> Result<Socket, ConnectFailure> {
         let socket = Socket::new(
             Domain::for_address(self.address),
@@ -175,18 +184,9 @@ impl Connector {
     }
 }
 
-/// Returns the reserved port to try after `port`: the next one down, or the
-/// highest again after the lowest.
-fn reserved_port_after(port: u16) -> u16 {
-    if port <= LOWEST_RESERVED_SOURCE_PORT || port > HIGHEST_RESERVED_PORT {
-        HIGHEST_RESERVED_PORT
-    } else {
-        port - 1
-    }
-}
-
-/// Binds `socket` to a free port below 1024, on the wildcard address of the
-/// family that `server` belongs to, and returns the port.
+/// Binds `socket` to a free port from [`LOWEST_RESERVED_SOURCE_PORT`] to
+/// [`HIGHEST_RESERVED_PORT`], on the wildcard address of the family that
+/// `server` belongs to, and returns the port.
 ///
 /// The search starts below `latest_port`, the port used last, and comes back
 /// to that port only if every other one is taken.
@@ -219,6 +219,16 @@ fn bind_reserved_port(
         port = reserved_port_after(port);
     }
     Err(ConnectFailure::NoReservedPortFree)
+}
+
+/// Returns the reserved port to try after `port`: the next one down, or the
+/// highest again after the lowest.
+fn reserved_port_after(port: u16) -> u16 {
+    if port <= LOWEST_RESERVED_SOURCE_PORT || port > HIGHEST_RESERVED_PORT {
+        HIGHEST_RESERVED_PORT
+    } else {
+        port - 1
+    }
 }
 
 /// The two steps of opening a connection.
@@ -382,12 +392,15 @@ mod tests {
             port = reserved_port_after(port);
             visited.push(port);
         }
-        assert_eq!(visited.len(), 512);
+        // The ports from 512 to 1023 are the candidates.
+        let port_count = usize::from(RESERVED_SOURCE_PORT_COUNT);
+        assert_eq!(port_count, 1023 - 512 + 1);
+        assert_eq!(visited.len(), port_count);
         assert_eq!(visited.first(), Some(&699));
         assert_eq!(visited.last(), Some(&700));
         visited.sort_unstable();
         visited.dedup();
-        assert_eq!(visited.len(), 512);
+        assert_eq!(visited.len(), port_count, "a port was visited twice");
     }
 
     #[test]

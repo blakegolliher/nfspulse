@@ -20,6 +20,7 @@ use crate::endpoint::{Endpoint, ResolveError};
 use crate::event::Event;
 use crate::identity;
 use crate::identity::IdentityError;
+use crate::mount::ExportPath;
 use crate::options::Options;
 use crate::portmap;
 use crate::probing;
@@ -134,19 +135,7 @@ fn probe_plan(options: &Options) -> Result<ProbePlan, RunError> {
         SourcePort::Ephemeral
     };
     let export = match &options.export {
-        Some(path) => Some(ExportSettings {
-            path: path.clone(),
-            mount_port: match options.mount_port {
-                Some(port) => MountPort::Fixed(port),
-                None => MountPort::AskPortMapper {
-                    port: portmap::PORT,
-                },
-            },
-            // NULL probes carry no credential, so the identity of this
-            // process is only looked up when an export is named.
-            credential: identity::current_credential()?,
-            source_port,
-        }),
+        Some(path) => Some(export_settings(path, options.mount_port, source_port)?),
         None => None,
     };
     Ok(ProbePlan {
@@ -156,6 +145,33 @@ fn probe_plan(options: &Options) -> Result<ProbePlan, RunError> {
         count: options.count,
         source_port,
         export,
+    })
+}
+
+/// Returns what the probing threads need in order to ask a server for the
+/// root handle of the export at `path`, and to send GETATTR probes for it.
+///
+/// `mount_port` is the value of `--mount-port`, or `None` if the option was
+/// not given.
+fn export_settings(
+    path: &ExportPath,
+    mount_port: Option<u16>,
+    source_port: SourcePort,
+) -> Result<ExportSettings, RunError> {
+    let mount_port = match mount_port {
+        Some(port) => MountPort::Fixed(port),
+        None => MountPort::AskPortMapper {
+            port: portmap::PORT,
+        },
+    };
+    // NULL probes carry no credential, so the identity of this process is
+    // only looked up for a run that names an export.
+    let credential = identity::current_credential()?;
+    Ok(ExportSettings {
+        path: path.clone(),
+        mount_port,
+        credential,
+        source_port,
     })
 }
 

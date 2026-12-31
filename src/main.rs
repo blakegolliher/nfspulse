@@ -2,6 +2,7 @@
 //! reports any error.
 
 use std::io;
+use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -45,8 +46,6 @@ fn main() -> ExitCode {
 /// output goes to a file, so the run is then probed until it is interrupted
 /// and summarized as well.
 fn mode_for(options: &Options) -> Mode {
-    use std::io::IsTerminal;
-
     if options.json {
         Mode::JsonLines
     } else if options.count.is_none() && io::stdout().is_terminal() {

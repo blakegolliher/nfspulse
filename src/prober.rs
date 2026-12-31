@@ -29,6 +29,7 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::io::{Read, Write};
 use std::mem;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc::Sender;
@@ -800,8 +801,6 @@ fn check_reply(kind: RpcProbeKind, result: Result<&[u8], Rejection>) -> Result<(
 
 /// Writes one request in a single call, so that it leaves in one segment.
 fn write_request(mut stream: &TcpStream, request: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-
     // The socket is in non-blocking mode. A request is about 100 bytes, so
     // the write only falls short when the send buffer is full, which means
     // the server has stopped reading. Waiting for room would stall the
@@ -818,8 +817,6 @@ fn write_request(mut stream: &TcpStream, request: &[u8]) -> io::Result<()> {
 }
 
 fn read_available(mut stream: &TcpStream, buffer: &mut [u8]) -> io::Result<usize> {
-    use std::io::Read;
-
     stream.read(buffer)
 }
 

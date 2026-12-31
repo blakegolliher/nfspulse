@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm;
+use ratatui::crossterm::ExecutableCommand;
 use ratatui::crossterm::cursor::{Hide, Show};
 use ratatui::crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 
@@ -124,8 +125,6 @@ impl Drop for TerminalSession {
 /// Switches to the alternate screen, hides the cursor, and returns the
 /// terminal to draw on.
 fn enter_alternate_screen() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
-    use ratatui::crossterm::ExecutableCommand;
-
     io::stdout().execute(EnterAlternateScreen)?;
     io::stdout().execute(Hide)?;
     Terminal::new(CrosstermBackend::new(io::stdout()))
@@ -138,8 +137,6 @@ fn enter_alternate_screen() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
 /// because of an earlier error, and there is nothing left to do about a
 /// terminal that cannot be written to.
 fn restore_terminal() {
-    use ratatui::crossterm::ExecutableCommand;
-
     let _ = io::stdout().execute(LeaveAlternateScreen);
     let _ = io::stdout().execute(Show);
     let _ = crossterm::terminal::disable_raw_mode();

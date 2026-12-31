@@ -7,7 +7,7 @@
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
 /// Identifies an endpoint for the length of a run. It is the endpoint's index
 /// in the list returned by [`resolve_targets`].
@@ -104,8 +104,6 @@ struct ResolvedTarget {
 }
 
 fn resolve_target(target: &str) -> Result<Vec<SocketAddr>, ResolveError> {
-    use std::net::ToSocketAddrs;
-
     let host = without_brackets(target);
 
     // The resolver needs some port, and zero marks it as not yet chosen.

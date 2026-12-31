@@ -13,7 +13,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 
-use crate::history::WindowSummary;
+use crate::history::{Band, WindowSummary};
 use crate::output::NOT_AVAILABLE;
 use crate::sample::DeepestProbe;
 use crate::ui::endpoint_title::{EndpointTitle, Selection};
@@ -56,9 +56,9 @@ impl Figure {
         match self {
             Self::Median => "p50",
             Self::Percentile99 => "p99",
-            Self::Network => "net",
-            Self::Rpc => "rpc",
-            Self::Metadata => "meta",
+            Self::Network => Band::Network.short_name(),
+            Self::Rpc => Band::Rpc.short_name(),
+            Self::Metadata => Band::Metadata.short_name(),
             Self::Loss => "loss",
         }
     }

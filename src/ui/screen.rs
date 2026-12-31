@@ -36,12 +36,11 @@ use crate::ui::endpoint_title::{EndpointTitle, Selection};
 use crate::ui::heatmap;
 use crate::ui::heatmap::HeatColumn;
 use crate::ui::help;
-use crate::ui::layer_graph::UNANSWERED_MARK;
 use crate::ui::order::SortOrder;
 use crate::ui::panel;
 use crate::ui::panel::{Graph, Panel};
 use crate::ui::scale::{Scale, ScaleKind};
-use crate::ui::theme::Theme;
+use crate::ui::theme::{Theme, UNANSWERED_MARK};
 
 /// Rows above the endpoints: the title and the legend.
 const HEADER_HEIGHT: u16 = 2;
@@ -56,10 +55,6 @@ const MIN_WIDTH: u16 = 40;
 /// Lowest terminal the display is drawn on: room for the header, one panel
 /// and the footer.
 const MIN_HEIGHT: u16 = HEADER_HEIGHT + panel::MIN_HEIGHT + FOOTER_HEIGHT;
-
-/// The character that stands for a band in the legend when there is color
-/// to tell the bands apart.
-const LEGEND_BLOCK: &str = "█";
 
 /// The name of the program and of the protocol it probes, for the title
 /// row, and a shorter form for a terminal without room for it.
@@ -439,44 +434,22 @@ fn render_legend(area: Rect, buffer: &mut Buffer, deepest_probe: DeepestProbe, t
 
 /// Returns the entries of the legend in the order they are shown.
 fn legend_entries(deepest_probe: DeepestProbe, theme: &Theme) -> Vec<LegendEntry> {
-    let band_mark = |band: Band| {
-        let mark = if theme.is_monochrome() {
-            Theme::band_shade(band)
-        } else {
-            LEGEND_BLOCK
-        };
-        Span::styled(mark, theme.band_style(band))
+    let band_entry = |band: Band| LegendEntry {
+        mark: theme.band_mark(band),
+        name: band.name(),
+        short_name: band.short_name(),
     };
 
-    let mut entries = vec![
-        LegendEntry {
-            mark: band_mark(Band::Network),
-            name: "network",
-            short_name: "net",
-        },
-        LegendEntry {
-            mark: band_mark(Band::Rpc),
-            name: "rpc",
-            short_name: "rpc",
-        },
-    ];
+    let mut entries = vec![band_entry(Band::Network), band_entry(Band::Rpc)];
     if deepest_probe == DeepestProbe::Getattr {
-        entries.push(LegendEntry {
-            mark: band_mark(Band::Metadata),
-            name: "metadata",
-            short_name: "meta",
-        });
+        entries.push(band_entry(Band::Metadata));
     }
     entries.push(LegendEntry {
         mark: Span::styled(UNANSWERED_MARK, theme.lost_style()),
         name: "no answer",
         short_name: "no answer",
     });
-    entries.push(LegendEntry {
-        mark: band_mark(Band::Unknown),
-        name: "unknown",
-        short_name: "unknown",
-    });
+    entries.push(band_entry(Band::Unknown));
     entries
 }
 

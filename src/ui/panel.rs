@@ -31,15 +31,13 @@ use ratatui::widgets::Block;
 use crate::history::{Band, Column, WindowSummary};
 use crate::output::NOT_AVAILABLE;
 use crate::sample::DeepestProbe;
-use crate::ui::endpoint_title;
 use crate::ui::endpoint_title::EndpointTitle;
 use crate::ui::heatmap;
 use crate::ui::heatmap::HeatColumn;
 use crate::ui::layer_graph;
-use crate::ui::layer_graph::UNANSWERED_MARK;
 use crate::ui::scale;
 use crate::ui::scale::Scale;
-use crate::ui::theme::Theme;
+use crate::ui::theme::{Theme, UNANSWERED_MARK};
 
 /// Fewest rows a panel can have and still be worth reading: the two rows of
 /// its frame and four rows of graph.
@@ -202,21 +200,15 @@ fn foot_line<'run>(panel: &Panel<'run>, theme: &Theme) -> Line<'run> {
     let layers = panel.summary.layers;
     let mut spans = vec![
         Span::raw(" "),
-        Span::styled(
-            endpoint_title::short_name(Band::Network),
-            theme.band_style(Band::Network),
-        ),
+        Span::styled(Band::Network.short_name(), theme.band_style(Band::Network)),
         Span::raw(format!(" {}  ", format_latency(layers.network))),
-        Span::styled(
-            endpoint_title::short_name(Band::Rpc),
-            theme.band_style(Band::Rpc),
-        ),
+        Span::styled(Band::Rpc.short_name(), theme.band_style(Band::Rpc)),
         Span::raw(format!(" {} ", format_latency(layers.rpc))),
     ];
     if panel.deepest_probe == DeepestProbe::Getattr {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(
-            endpoint_title::short_name(Band::Metadata),
+            Band::Metadata.short_name(),
             theme.band_style(Band::Metadata),
         ));
         spans.push(Span::raw(format!(" {} ", format_latency(layers.metadata))));

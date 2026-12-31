@@ -147,6 +147,29 @@ pub enum Band {
     Unknown,
 }
 
+impl Band {
+    /// Returns the name of the band, as the legend of the display shows it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Band::Network => "network",
+            Band::Rpc => "rpc",
+            Band::Metadata => "metadata",
+            Band::Unknown => "unknown",
+        }
+    }
+
+    /// Returns the name of the band in fewer letters, for the places of the
+    /// display that are short of room.
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Band::Network => "net",
+            Band::Rpc => "rpc",
+            Band::Metadata => "meta",
+            Band::Unknown => "unknown",
+        }
+    }
+}
+
 /// One band of a column: what it stands for and how much latency it covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Segment {

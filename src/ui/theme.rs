@@ -7,8 +7,17 @@
 use std::env;
 
 use ratatui::style::{Color, Style};
+use ratatui::text::Span;
 
 use crate::history::Band;
+
+/// The mark of a second whose probes went unanswered, and of the row of a
+/// heatmap that counts such probes.
+pub const UNANSWERED_MARK: &str = "×";
+
+/// The character that stands for a band in a legend when there is color to
+/// tell the bands apart.
+const BAND_BLOCK: &str = "█";
 
 /// How many colors the display uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +116,17 @@ impl Theme {
             Band::Metadata => "▓",
             Band::Unknown => "?",
         }
+    }
+
+    /// Returns the mark that stands for a band in a legend: a block in the
+    /// band's color, or without color the character the band is drawn with.
+    pub fn band_mark(&self, band: Band) -> Span<'static> {
+        let mark = if self.is_monochrome() {
+            Theme::band_shade(band)
+        } else {
+            BAND_BLOCK
+        };
+        Span::styled(mark, self.band_style(band))
     }
 
     /// Returns the style of text in a band's color, as in the legend.

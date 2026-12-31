@@ -11,26 +11,16 @@ use ratatui::text::{Line, Span};
 use crate::history::Band;
 use crate::slowness::{MIN_ENDPOINTS, SLOW_FACTOR, SLOW_MARGIN, SLOW_SECONDS};
 use crate::ui::heatmap;
-use crate::ui::layer_graph::UNANSWERED_MARK;
-use crate::ui::theme::{ColorMode, Theme};
-
-/// The character that stands for a band where there is color to tell the
-/// bands apart.
-const BAND_BLOCK: &str = "█";
+use crate::ui::theme::{ColorMode, Theme, UNANSWERED_MARK};
 
 /// Returns the lines of the help text.
 pub fn lines(theme: &Theme) -> Vec<Line<'static>> {
     let heading = |text: &'static str| Line::styled(text, theme.title_style());
     let plain = |text: &'static str| Line::raw(text);
     let band = |band: Band, text: &'static str| {
-        let mark = if theme.is_monochrome() {
-            Theme::band_shade(band)
-        } else {
-            BAND_BLOCK
-        };
         Line::from(vec![
             Span::raw("   "),
-            Span::styled(mark, theme.band_style(band)),
+            theme.band_mark(band),
             Span::raw(text),
         ])
     };
@@ -174,11 +164,8 @@ mod tests {
         // With color, every band has the same character and its own color.
         let colored = super::tests::text(ColorMode::TrueColor).join("\n");
         for name in ["network", "rpc", "metadata", "unknown"] {
-            assert!(
-                colored.contains(&format!("{BAND_BLOCK} {name}")),
-                "{colored}"
-            );
-            assert!(!text.contains(&format!("{BAND_BLOCK} {name}")), "{text}");
+            assert!(colored.contains(&format!("█ {name}")), "{colored}");
+            assert!(!text.contains(&format!("█ {name}")), "{text}");
         }
     }
 

@@ -23,7 +23,7 @@ use ratatui::style::Style;
 
 use crate::history::{Band, Column};
 use crate::ui::scale::Scale;
-use crate::ui::theme::Theme;
+use crate::ui::theme::{Theme, UNANSWERED_MARK};
 
 /// The characters that fill a cell from the bottom, by the number of eighths
 /// they fill.
@@ -31,9 +31,6 @@ const BLOCKS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇",
 
 /// Number of levels the block characters give one cell.
 const EIGHTHS: f64 = 8.0;
-
-/// The mark of a second whose probes went unanswered.
-pub const UNANSWERED_MARK: &str = "×";
 
 /// A share of a cell below this is rounding noise from the arithmetic, not a
 /// layer.

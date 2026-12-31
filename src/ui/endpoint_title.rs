@@ -132,19 +132,9 @@ impl<'run> EndpointTitle<'run> {
 pub fn slow_label(slow_layers: &[Band]) -> String {
     let mut names = Vec::with_capacity(slow_layers.len());
     for layer in slow_layers {
-        names.push(short_name(*layer));
+        names.push(layer.short_name());
     }
     format!("{SLOW_MARK} {} slow", names.join(", "))
-}
-
-/// Returns the short name of a band, as the foot of a panel shows it.
-pub fn short_name(band: Band) -> &'static str {
-    match band {
-        Band::Network => "net",
-        Band::Rpc => "rpc",
-        Band::Metadata => "meta",
-        Band::Unknown => "unknown",
-    }
 }
 
 #[cfg(test)]

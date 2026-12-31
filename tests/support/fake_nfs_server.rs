@@ -314,16 +314,37 @@ fn read_calls(
                 null_calls_on_this_connection += 1;
             }
 
-            let answer = answer(&call, context, null_calls_on_this_connection);
+            let delay = delay_for(&call, behavior, null_calls_on_this_connection);
             let pending = PendingReply {
-                due: departure_time(received_at + answer.delay, behavior.stall),
-                message: answer.message,
+                due: departure_time(received_at + delay, behavior.stall),
+                message: build_reply(&call, context),
                 closes_connection: behavior.close_after_calls == Some(calls_on_this_connection),
             };
             if reply_queue.send(pending).is_err() {
                 return;
             }
         }
+    }
+}
+
+/// Returns how long the server sits on the reply to `call`.
+/// `null_call_number` counts the NULL calls on this connection so far,
+/// including this one.
+fn delay_for(call: &Call, behavior: &Behavior, null_call_number: u64) -> Duration {
+    match (call.program, call.version, call.procedure) {
+        (NFS_PROGRAM, NFS_VERSION, NFS_PROCEDURE_NULL) => null_delay(behavior, null_call_number),
+        (NFS_PROGRAM, NFS_VERSION, NFS_PROCEDURE_GETATTR) => behavior.getattr_delay,
+        _ => Duration::ZERO,
+    }
+}
+
+/// Returns the delay of the NULL call with the given number: the slow delay
+/// for every second call if the test set one, and the ordinary delay
+/// otherwise.
+fn null_delay(behavior: &Behavior, null_call_number: u64) -> Duration {
+    match behavior.slow_null_delay {
+        Some(slow_delay) if null_call_number.is_multiple_of(2) => slow_delay,
+        _ => behavior.null_delay,
     }
 }
 
@@ -427,49 +448,35 @@ fn decode_user_and_group(credential_body: &[u8]) -> Result<(u32, u32), XdrError>
     Ok((uid, gid))
 }
 
-/// A reply message and how long the server sits on it.
-struct Answer {
-    delay: Duration,
-    message: Vec<u8>,
+/// Builds the reply message to `call`, without its record mark.
+fn build_reply(call: &Call, context: &ConnectionContext) -> Vec<u8> {
+    match results_for(call, context) {
+        Some(Ok(results)) => encode_accepted_reply(call.xid, ACCEPT_STATUS_SUCCESS, &results),
+        Some(Err(_)) => encode_accepted_reply(call.xid, ACCEPT_STATUS_GARBAGE_ARGUMENTS, &[]),
+        None => encode_accepted_reply(call.xid, ACCEPT_STATUS_PROCEDURE_UNAVAILABLE, &[]),
+    }
 }
 
-/// Builds the reply to `call`. `null_call_number` counts the NULL calls on
-/// this connection so far, including this one.
-fn answer(call: &Call, context: &ConnectionContext, null_call_number: u64) -> Answer {
+/// Carries out the procedure that `call` names and returns its XDR encoded
+/// results. An error means that the arguments of the call could not be
+/// decoded. `None` means that the server has no such procedure.
+fn results_for(call: &Call, context: &ConnectionContext) -> Option<Result<Vec<u8>, XdrError>> {
     let behavior = &context.behavior;
-    let no_delay = Duration::ZERO;
-    let (delay, results) = match (call.program, call.version, call.procedure) {
+    match (call.program, call.version, call.procedure) {
         (PORTMAP_PROGRAM, PORTMAP_VERSION, PORTMAP_PROCEDURE_GETPORT) => {
-            (no_delay, getport_results(call.arguments, context))
+            Some(getport_results(call.arguments, context))
         }
         (MOUNT_PROGRAM, MOUNT_VERSION, MOUNT_PROCEDURE_MNT) => {
-            (no_delay, mnt_results(call.arguments, behavior))
+            Some(mnt_results(call.arguments, behavior))
         }
-        (MOUNT_PROGRAM, MOUNT_VERSION, MOUNT_PROCEDURE_UMNT) => (no_delay, Ok(Vec::new())),
-        (NFS_PROGRAM, NFS_VERSION, NFS_PROCEDURE_NULL) => {
-            let delay = match behavior.slow_null_delay {
-                Some(slow_delay) if null_call_number.is_multiple_of(2) => slow_delay,
-                _ => behavior.null_delay,
-            };
-            (delay, Ok(Vec::new()))
+        // UMNT and NULL return nothing.
+        (MOUNT_PROGRAM, MOUNT_VERSION, MOUNT_PROCEDURE_UMNT) => Some(Ok(Vec::new())),
+        (NFS_PROGRAM, NFS_VERSION, NFS_PROCEDURE_NULL) => Some(Ok(Vec::new())),
+        (NFS_PROGRAM, NFS_VERSION, NFS_PROCEDURE_GETATTR) => {
+            Some(getattr_results(call.arguments, behavior))
         }
-        (NFS_PROGRAM, NFS_VERSION, NFS_PROCEDURE_GETATTR) => (
-            behavior.getattr_delay,
-            getattr_results(call.arguments, behavior),
-        ),
-        _ => {
-            let message = encode_accepted_reply(call.xid, ACCEPT_STATUS_PROCEDURE_UNAVAILABLE, &[]);
-            return Answer {
-                delay: no_delay,
-                message,
-            };
-        }
-    };
-    let message = match results {
-        Ok(results) => encode_accepted_reply(call.xid, ACCEPT_STATUS_SUCCESS, &results),
-        Err(_) => encode_accepted_reply(call.xid, ACCEPT_STATUS_GARBAGE_ARGUMENTS, &[]),
-    };
-    Answer { delay, message }
+        _ => None,
+    }
 }
 
 /// Answers GETPORT (RFC 1833 section 3): the port of the MOUNT service over

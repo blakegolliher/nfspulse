@@ -316,17 +316,19 @@ fn read_calls(
         };
         let received_at = Instant::now();
         assembler.extend(&buffer[..length]);
-        while let Ok(Some(record)) = assembler.next_record() {
+        loop {
+            let record = match assembler.next_record() {
+                Ok(Some(record)) => record,
+                Ok(None) => break,
+                Err(error) => {
+                    say_why_hanging_up(context, &error.to_string());
+                    return;
+                }
+            };
             let call = match decode_call(&record) {
                 Ok(call) => call,
                 Err(error) => {
-                    // This runs on a thread of the server, where a panic
-                    // would not fail the test that caused it. The test sees
-                    // its connection close, and this line says why.
-                    eprintln!(
-                        "the fake NFS server closes connection {}: {error}",
-                        context.connection_index
-                    );
+                    say_why_hanging_up(context, &error.to_string());
                     return;
                 }
             };
@@ -338,6 +340,18 @@ fn read_calls(
             }
         }
     }
+}
+
+/// Says on standard error why the server gives up a connection.
+///
+/// The reading runs on a thread of the server, where a panic would not fail
+/// the test that caused it. The test sees its connection close, and this
+/// line says why.
+fn say_why_hanging_up(context: &ConnectionContext, reason: &str) {
+    eprintln!(
+        "the fake NFS server closes connection {}: {reason}",
+        context.connection_index
+    );
 }
 
 /// Deals with one call: enters it in the log, counts it, and returns its

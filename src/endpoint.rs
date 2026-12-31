@@ -44,15 +44,37 @@ impl Endpoint {
     }
 
     /// Returns the text that identifies this endpoint to the user: the name
-    /// with its address, or the address alone if that is what the user typed.
+    /// with its address, or the address alone, as it was typed, if the user
+    /// typed an address.
     pub fn label(&self) -> String {
-        let address = self.address.ip().to_string();
-        if self.name == address {
-            address
+        if is_address(&self.name) {
+            self.name.clone()
         } else {
-            format!("{} ({address})", self.name)
+            format!("{} ({})", self.name, self.address.ip())
         }
     }
+}
+
+/// Returns true if `target` is an IP address and not a name to look up.
+///
+/// An IPv6 link-local address is typed with its scope, as in `fe80::1%eth0`.
+/// The scope is no part of the IP address, so it is set aside here.
+fn is_address(target: &str) -> bool {
+    let host = without_brackets(target);
+    let address = match host.split_once('%') {
+        Some((address, _scope)) => address,
+        None => host,
+    };
+    address.parse::<IpAddr>().is_ok()
+}
+
+/// Returns `target` without the brackets that URLs put around an IPv6
+/// address. People often paste such an address as a target.
+fn without_brackets(target: &str) -> &str {
+    target
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(target)
 }
 
 /// Resolves every target and returns one endpoint per distinct address.
@@ -84,11 +106,7 @@ struct ResolvedTarget {
 fn resolve_target(target: &str) -> Result<Vec<SocketAddr>, ResolveError> {
     use std::net::ToSocketAddrs;
 
-    // People often paste IPv6 addresses in the bracketed form used in URLs.
-    let host = target
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .unwrap_or(target);
+    let host = without_brackets(target);
 
     // The resolver needs some port, and zero marks it as not yet chosen.
     let addresses: Vec<SocketAddr> = (host, 0)
@@ -249,6 +267,22 @@ mod tests {
     fn an_address_typed_as_the_target_is_not_repeated_in_the_label() {
         let endpoints = build_endpoints(vec![resolved("10.0.0.7", &["10.0.0.7"])]);
         assert_eq!(endpoints[0].label(), "10.0.0.7");
+    }
+
+    #[test]
+    fn a_link_local_address_typed_with_its_scope_is_not_repeated_in_the_label() {
+        let link_local: SocketAddr = "[fe80::1%3]:0".parse().unwrap();
+        let endpoints = build_endpoints(vec![ResolvedTarget {
+            name: "fe80::1%3".to_string(),
+            addresses: vec![link_local],
+        }]);
+        assert_eq!(endpoints[0].label(), "fe80::1%3");
+    }
+
+    #[test]
+    fn an_address_typed_in_brackets_is_not_repeated_in_the_label() {
+        let endpoints = build_endpoints(vec![resolved("[::1]", &["::1"])]);
+        assert_eq!(endpoints[0].label(), "[::1]");
     }
 
     #[test]

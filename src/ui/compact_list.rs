@@ -284,21 +284,35 @@ pub fn render(area: Rect, buffer: &mut Buffer, list: &List<'_>, theme: &Theme) {
     }
 }
 
-/// Returns the words of the heading that stand above the names. If the
-/// list holds fewer lines than there are endpoints, the words say which
-/// ones these are.
-fn heading_text(list: &List<'_>) -> String {
+/// Returns the words of the heading that stand above the names, for a
+/// room of `room` cells. If the list holds fewer lines than there are
+/// endpoints, the words say which ones these are.
+///
+/// A number that is cut off reads as another number. So where the room is
+/// too short, the heading gives up its word first and keeps the numbers,
+/// and where it is too short for them, it says nothing about them.
+fn heading_text(list: &List<'_>, room: u16) -> String {
     // The heading starts in the column of the names, which leave room in
     // front for the mark of the selection.
     let indent = " ".repeat(usize::from(endpoint_title::SELECTED_MARK_WIDTH));
+    let plain = format!("{indent}endpoint");
     let endpoint_count = list.endpoint_count;
-    if list.rows.len() < endpoint_count {
-        let first = list.first_position + 1;
-        let last = list.first_position + list.rows.len();
-        format!("{indent}endpoints {first} to {last} of {endpoint_count}")
-    } else {
-        format!("{indent}endpoint")
+    if list.rows.len() >= endpoint_count {
+        return plain;
     }
+    let first = list.first_position + 1;
+    let last = list.first_position + list.rows.len();
+    let numbers = format!("{first} to {last} of {endpoint_count}");
+    let candidates = [
+        format!("{indent}endpoints {numbers}"),
+        format!("{indent}{numbers}"),
+    ];
+    for candidate in candidates {
+        if candidate.chars().count() <= usize::from(room) {
+            return candidate;
+        }
+    }
+    plain
 }
 
 /// Draws the heading in the top row of `area`: above the names which
@@ -314,7 +328,7 @@ fn render_heading(
     buffer.set_stringn(
         area.x,
         area.y,
-        heading_text(list),
+        heading_text(list, division.name_width),
         usize::from(division.name_width),
         theme.muted_style(),
     );
@@ -715,6 +729,39 @@ mod tests {
                 "▶ 10.0.0.9"
             ]
         );
+    }
+
+    #[test]
+    fn a_heading_too_long_for_its_room_gives_up_its_word_and_cuts_no_number() {
+        let addresses: Vec<String> = (1..=100).map(|last| format!("10.0.0.{last}")).collect();
+        let mut rows = Vec::new();
+        for address in &addresses {
+            rows.push(row(address, summary(90, 50, 170, 420)));
+        }
+        let heading_above_the_names = |selected: usize, width: u16, name_width: usize| {
+            let heading = &draw(&rows, selected, width, 11)[0];
+            let text: String = heading.chars().take(name_width).collect();
+            text.trim_end().to_string()
+        };
+        // A list of 80 cells has 27 for the names.
+        assert_eq!(
+            heading_above_the_names(0, 80, 27),
+            "  endpoints 1 to 10 of 100"
+        );
+        assert_eq!(heading_above_the_names(99, 80, 27), "  91 to 100 of 100");
+        // A list of 62 cells has 20.
+        assert_eq!(heading_above_the_names(99, 62, 20), "  91 to 100 of 100");
+
+        // Ten thousand endpoints are more than 20 cells can count.
+        let many = List {
+            rows: vec![row("10.0.0.1", summary(90, 50, 170, 420)); 10],
+            first_position: 9_990,
+            endpoint_count: 10_000,
+            scale: SCALE,
+            deepest_probe: DeepestProbe::Getattr,
+        };
+        assert_eq!(heading_text(&many, 30), "  9991 to 10000 of 10000");
+        assert_eq!(heading_text(&many, 20), "  endpoint");
     }
 
     #[test]

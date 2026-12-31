@@ -565,21 +565,29 @@ impl Prober {
             Err(error) => return self.disconnect(&format!("the connection failed: {error}")),
         };
         connection.assembler.extend(&self.read_buffer[..length]);
+        self.handle_complete_records(received_at)
+    }
 
-        loop {
-            let Link::Up(connection) = &mut self.link else {
-                return Ok(());
-            };
+    /// Handles every reply that is complete in the bytes read so far. The
+    /// read that completed them ended at `received_at`.
+    fn handle_complete_records(&mut self, received_at: Instant) -> Result<(), ReceiverGone> {
+        // The link is looked at again for every record, because handling a
+        // reply that cannot be decoded gives up the connection, and the
+        // records that were still to come go with it.
+        while let Link::Up(connection) = &mut self.link {
             match connection.assembler.next_record() {
                 Ok(Some(record)) => self.handle_reply(&record, received_at)?,
-                Ok(None) => return Ok(()),
+                Ok(None) => break,
                 // After a bad record mark the position of the next message is
                 // unknown, so the connection cannot be used any further.
                 Err(error) => return self.disconnect(&error.to_string()),
             }
         }
+        Ok(())
     }
 
+    /// Decides the outcome of the probe that one reply answers, and reports
+    /// it.
     fn handle_reply(&mut self, record: &[u8], received_at: Instant) -> Result<(), ReceiverGone> {
         let reply = match rpc::decode_reply(record) {
             Ok(reply) => reply,
@@ -595,8 +603,10 @@ impl Prober {
         self.reconnect_delay = INITIAL_RECONNECT_DELAY;
 
         let outcome = if received_at > answered.deadline {
-            // The reply arrived in time to be read before the probe expired,
-            // but after its deadline. Late is lost, however it is noticed.
+            // The reply came after the probe's deadline, and the loop read
+            // it before it got round to expiring the probe. Which of the two
+            // the loop notices first is chance, and the outcome must not
+            // depend on it: a late reply is a lost probe either way.
             ProbeOutcome::Lost
         } else {
             match check_reply(answered.kind, reply.result) {

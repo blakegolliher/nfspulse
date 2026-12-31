@@ -283,8 +283,8 @@ fn render_help(area: Rect, buffer: &mut Buffer, first_line: usize, theme: &Theme
     hints::render(hints_area, buffer, &hints, theme);
 }
 
-/// Draws the endpoints with what belongs to them: the title row, the
-/// legend, the endpoints in the given layout, and the key hints.
+/// Draws the screen that shows the endpoints: the title row, the legend,
+/// the endpoints in the given layout, and the key hints.
 fn render_endpoints(
     area: Rect,
     buffer: &mut Buffer,
@@ -517,6 +517,9 @@ fn render_selected_heatmap(
     let Some(endpoint) = screen.endpoints.get(screen.selected) else {
         return;
     };
+    // The history says which probe is its deepest. The figures of its
+    // summary are of that probe as well, so the frame and the heatmap
+    // cannot disagree.
     let deepest_probe = endpoint.history.deepest_probe();
     let mut columns = Vec::new();
     for number in seconds.clone() {

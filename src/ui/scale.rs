@@ -233,21 +233,31 @@ impl Scale {
     /// The labels of a logarithmic scale differ by factors, so each gets
     /// the decimals its own size needs.
     pub fn label(self, value: Duration) -> String {
-        let sets_the_decimals = match self {
-            Self::Linear { top } => top,
-            Self::Logarithmic { .. } => value,
-        };
-        let decimals = if sets_the_decimals >= Duration::from_millis(100) {
-            0
-        } else if sets_the_decimals >= Duration::from_millis(10) {
-            1
-        } else if sets_the_decimals >= Duration::from_millis(1) {
-            2
-        } else {
-            3
+        let decimals = match self {
+            Self::Linear { top } => decimals_for(top),
+            Self::Logarithmic { .. } => decimals_for(value),
         };
         let milliseconds = value.as_secs_f64() * 1000.0;
         format!("{milliseconds:>LABEL_WIDTH$.decimals$}")
+    }
+}
+
+/// Returns how many decimals a label in milliseconds gets when it has to
+/// show a latency as large as `magnitude`.
+///
+/// The decimals are chosen so that a label shows three digits that mean
+/// something and still fits in [`LABEL_WIDTH`] characters: `0.316`,
+/// ` 3.16`, ` 31.6`, `  316`. A latency below 1 ms gets three decimals,
+/// and each digit more in front of the point takes one of them away.
+fn decimals_for(magnitude: Duration) -> usize {
+    if magnitude >= Duration::from_millis(100) {
+        0
+    } else if magnitude >= Duration::from_millis(10) {
+        1
+    } else if magnitude >= Duration::from_millis(1) {
+        2
+    } else {
+        3
     }
 }
 

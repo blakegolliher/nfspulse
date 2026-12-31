@@ -3,7 +3,12 @@
 //! The summary at the end of a run covers the whole run. The live display
 //! shows what is happening now, so it needs the samples of the last minute,
 //! kept apart by the second they belong to. [`History`] holds them, and turns
-//! each second into the [`Column`] that the graph draws for it.
+//! each second into the [`Column`] that the graph draws for it. The JSON
+//! lines are written second by second too, and keep the samples of the
+//! seconds they have not written yet in a `History`.
+//!
+//! How far back a `History` reaches is up to its owner: it keeps every
+//! second until it is told to discard it.
 //!
 //! The seconds of a run are numbered from zero: second `n` begins `n`
 //! seconds after the start of the run. A sample belongs to the second in
@@ -21,7 +26,8 @@ use std::time::Duration;
 use crate::sample::{DeepestProbe, ProbeKind, ProbeOutcome, Sample};
 use crate::statistics::{Boundaries, Layers, ProbeMedians};
 
-/// Number of seconds the live display covers at most.
+/// Number of seconds the live display covers at most. The display holds its
+/// histories to that itself, with [`History::discard_before`].
 pub const WINDOW_SECONDS: u64 = 60;
 
 /// The percentile that is the median.
@@ -294,15 +300,22 @@ impl WindowSummary {
     }
 }
 
-/// The samples of one endpoint for the last [`WINDOW_SECONDS`] seconds.
+/// The samples of one endpoint, kept apart by the second in which their
+/// probes were scheduled.
+///
+/// A history has no limit of its own: it keeps every second until its owner
+/// calls [`History::discard_before`]. The live display discards the seconds
+/// it has no use for, which holds it to about [`WINDOW_SECONDS`] seconds.
+/// The JSON lines discard each second once it is written.
 #[derive(Debug, Clone)]
 pub struct History {
     deepest_probe: DeepestProbe,
     /// The seconds that have at least one sample, by their number: second
     /// `n` begins `n` seconds after the start of the run.
     seconds: BTreeMap<u64, Second>,
-    /// Number of the oldest second still kept. Samples for seconds before it
-    /// would never be shown, so they are not stored.
+    /// Number of the oldest second still kept. The owner has discarded the
+    /// seconds before it, so a sample that arrives for one of them is not
+    /// stored.
     oldest_kept: u64,
 }
 
@@ -319,10 +332,10 @@ impl History {
     /// Adds a sample to the second in which its probe was scheduled.
     ///
     /// A sample for a second that [`History::discard_before`] has already
-    /// dropped is ignored. That can only happen to a probe whose outcome
-    /// took longer to arrive than the window is long, and its second has
-    /// left the display by then. The statistics of the whole run still
-    /// count it.
+    /// dropped is ignored. In the live display that can only happen to a
+    /// probe whose outcome took longer to arrive than the window is long,
+    /// and its second has left the display by then. The statistics of the
+    /// whole run still count it.
     pub fn record(&mut self, sample: &Sample) {
         let number = second_of(sample.scheduled_at);
         if number < self.oldest_kept {

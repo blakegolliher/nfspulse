@@ -182,7 +182,9 @@ a row. This needs at least three endpoints.
 | `s` | Sort: worst first, or as given on the command line |
 | `h` | Heatmap of the selected endpoint, and back |
 | `l` | Linear or logarithmic scale |
-| `?` | Help |
+| `?` | Help, and back |
+| `esc` | Back: to all endpoints, out of the heatmap or the help |
+| `page up` `page down` | Scroll the help by a page, as `↑` `↓` do by a line |
 | `q` or `Ctrl-C` | Quit and print the summary of the run |
 
 **Many endpoints.** When the terminal has no room for a panel of six rows

@@ -34,7 +34,7 @@ pub fn lines(theme: &Theme) -> Vec<Line<'static>> {
         plain("   h              heatmap of the selected endpoint, and back"),
         plain("   l              linear or logarithmic scale"),
         plain("   esc            back: to all endpoints, out of the heatmap or this help"),
-        plain("   ?              this help"),
+        plain("   ?              this help, and back"),
         plain("   page up/down   scroll this help by a page, as ↑ ↓ do by a line"),
         plain("   q  or  Ctrl-C  quit and print the summary of the run"),
         plain(""),

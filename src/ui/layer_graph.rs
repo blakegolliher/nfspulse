@@ -105,22 +105,24 @@ pub enum CellFill {
 /// eighth of the cell. If that puts it at the bottom or the top of the
 /// cell, the cell shows one part only.
 pub fn choose_fill(parts: &[Coverage]) -> CellFill {
-    let mut present: Vec<(usize, Coverage)> = Vec::new();
+    // The positions in the stack of the parts that are in the cell at all.
+    let mut present: Vec<usize> = Vec::new();
     for (position, coverage) in parts.iter().enumerate() {
         if coverage.share > NEGLIGIBLE_SHARE {
-            present.push((position, *coverage));
+            present.push(position);
         }
     }
-    // The sort is stable, so of two parts with the same share the one that
-    // is lower in the stack stays in front.
-    present.sort_by(|first, second| second.1.share.total_cmp(&first.1.share));
+    // The part with the largest share comes first. The sort is stable, so
+    // of two parts with the same share the one that is lower in the stack
+    // stays in front.
+    present.sort_by(|&first, &second| parts[second].share.total_cmp(&parts[first].share));
 
     match present.as_slice() {
         [] => CellFill::Whole(CellPart::Background),
-        [only] => CellFill::Whole(only.1.part),
+        [only] => CellFill::Whole(parts[*only].part),
         [largest, second_largest, ..] => {
-            let lower_position = largest.0.min(second_largest.0);
-            let upper_position = largest.0.max(second_largest.0);
+            let lower_position = *largest.min(second_largest);
+            let upper_position = *largest.max(second_largest);
             split_at_positions(parts, lower_position, upper_position)
         }
     }

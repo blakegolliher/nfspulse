@@ -17,7 +17,7 @@ hdrhistogram = { version = "7.6", default-features = false }
 # Keyboard events come from `ratatui::crossterm`, which is the crossterm
 # version ratatui itself uses, so there is no separate entry to keep in step.
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
-# `derive` writes the code that turns the records of the JSON output into
+# `derive` writes the code that turns the lines of the JSON output into
 # JSON.
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

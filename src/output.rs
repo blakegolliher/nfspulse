@@ -70,6 +70,10 @@ impl fmt::Display for Summary<'_> {
 /// What the figures of the summary mean. The lines are broken by hand to fit
 /// a terminal of 80 columns, because a terminal breaks a line that is too
 /// long in the middle of a word.
+///
+/// The 1 ms of a late send is
+/// [`LATE_SEND_THRESHOLD`](crate::sample::LATE_SEND_THRESHOLD), and a test
+/// holds the two together.
 const EXPLANATION: [&str; 6] = [
     "Latencies are in milliseconds and cover answered probes only.",
     "'late' counts probes sent more than 1 ms behind schedule, which means the",
@@ -79,34 +83,67 @@ const EXPLANATION: [&str; 6] = [
     "that.",
 ];
 
+/// Width of the first column of the table, which holds the name of a row.
+/// The longest name, `handshake`, has nine letters.
+const LABEL_WIDTH: usize = 10;
+
+/// Width of each column that counts probes: room for seven digits and a
+/// space before them. A longer count is still printed in full, and moves
+/// the rest of its row to the right.
+const COUNT_WIDTH: usize = 8;
+
+/// Width of each column that holds a latency in milliseconds: room for
+/// 60000.000, the longest timeout there can be, and a space before it.
+const LATENCY_WIDTH: usize = 10;
+
+/// The headings of the columns that count probes, from left to right.
+const COUNT_HEADINGS: [&str; 4] = ["probes", "lost", "errors", "late"];
+
+/// The headings of the columns that hold a latency, from left to right.
+const LATENCY_HEADINGS: [&str; 6] = ["min", "p50", "p90", "p99", "p99.9", "max"];
+
+/// Writes the headings of the table of one endpoint.
 fn write_table_header(formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-    writeln!(
-        formatter,
-        "  {:<10}{:>8}{:>8}{:>8}{:>8}{:>10}{:>10}{:>10}{:>10}{:>10}{:>10}",
-        "probe", "probes", "lost", "errors", "late", "min", "p50", "p90", "p99", "p99.9", "max"
-    )
+    write_label(formatter, "probe")?;
+    for heading in COUNT_HEADINGS {
+        write!(formatter, "{heading:>COUNT_WIDTH$}")?;
+    }
+    for heading in LATENCY_HEADINGS {
+        write!(formatter, "{heading:>LATENCY_WIDTH$}")?;
+    }
+    writeln!(formatter)
 }
 
+/// Writes the row of one kind of probe: a count under each heading of
+/// [`COUNT_HEADINGS`] and a latency under each of [`LATENCY_HEADINGS`].
 fn write_probe_row(
     formatter: &mut fmt::Formatter<'_>,
     kind: ProbeKind,
     probe: &ProbeStatistics,
 ) -> fmt::Result {
-    writeln!(
-        formatter,
-        "  {:<10}{:>8}{:>8}{:>8}{:>8}{:>10}{:>10}{:>10}{:>10}{:>10}{:>10}",
-        kind.name(),
+    let counts: [u64; COUNT_HEADINGS.len()] = [
         probe.probes(),
         probe.lost(),
         probe.error_replies(),
         probe.late_sends(),
-        format_milliseconds(probe.fastest()),
-        format_milliseconds(probe.median()),
-        format_milliseconds(probe.percentile(90.0)),
-        format_milliseconds(probe.percentile(99.0)),
-        format_milliseconds(probe.percentile_999()),
-        format_milliseconds(probe.slowest()),
-    )
+    ];
+    let latencies: [Option<Duration>; LATENCY_HEADINGS.len()] = [
+        probe.fastest(),
+        probe.median(),
+        probe.percentile(90.0),
+        probe.percentile(99.0),
+        probe.percentile_999(),
+        probe.slowest(),
+    ];
+    write_label(formatter, kind.name())?;
+    for count in counts {
+        write!(formatter, "{count:>COUNT_WIDTH$}")?;
+    }
+    for latency in latencies {
+        let milliseconds = format_milliseconds(latency);
+        write!(formatter, "{milliseconds:>LATENCY_WIDTH$}")?;
+    }
+    writeln!(formatter)
 }
 
 /// Writes the layers of one endpoint. The metadata layer is listed only if
@@ -117,10 +154,10 @@ fn write_layers_row(
     deepest_probe: DeepestProbe,
 ) -> fmt::Result {
     let layers = statistics.layers();
+    write_label(formatter, "layers")?;
     write!(
         formatter,
-        "  {:<10}network {}   rpc {}",
-        "layers",
+        "network {}   rpc {}",
         format_milliseconds(layers.network),
         format_milliseconds(layers.rpc)
     )?;
@@ -132,6 +169,12 @@ fn write_layers_row(
         )?;
     }
     writeln!(formatter)
+}
+
+/// Writes the first column of a row of the table: the indentation and the
+/// name of the row.
+fn write_label(formatter: &mut fmt::Formatter<'_>, label: &str) -> fmt::Result {
+    write!(formatter, "  {label:<LABEL_WIDTH$}")
 }
 
 /// Formats a latency in milliseconds with microsecond resolution, or as
@@ -148,7 +191,7 @@ mod tests {
     use super::*;
     use crate::endpoint;
     use crate::endpoint::EndpointId;
-    use crate::sample::{ProbeOutcome, Sample};
+    use crate::sample::{LATE_SEND_THRESHOLD, ProbeOutcome, Sample};
 
     const INTERVAL: Duration = Duration::from_millis(100);
     const TIMEOUT: Duration = Duration::from_secs(2);
@@ -273,6 +316,16 @@ mod tests {
         for line in EXPLANATION {
             assert!(line.chars().count() <= 80, "{line}");
         }
+    }
+
+    #[test]
+    fn the_explanation_names_the_threshold_of_a_late_send() {
+        let threshold = format!(
+            "more than {} ms behind schedule",
+            LATE_SEND_THRESHOLD.as_millis()
+        );
+        let explanation = EXPLANATION.join(" ");
+        assert!(explanation.contains(&threshold), "{explanation}");
     }
 
     #[test]

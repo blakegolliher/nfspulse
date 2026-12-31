@@ -45,6 +45,21 @@ const STATUS_SERVER_FAULT: u32 = 10_006;
 /// `nfsstat3` value `NFS3ERR_JUKEBOX` (RFC 1813 section 2.5).
 const STATUS_TRY_LATER: u32 = 10_008;
 
+/// `ftype3` value `NF3REG` (RFC 1813 section 2.6).
+const FILE_TYPE_REGULAR: u32 = 1;
+/// `ftype3` value `NF3DIR` (RFC 1813 section 2.6).
+const FILE_TYPE_DIRECTORY: u32 = 2;
+/// `ftype3` value `NF3BLK` (RFC 1813 section 2.6).
+const FILE_TYPE_BLOCK_DEVICE: u32 = 3;
+/// `ftype3` value `NF3CHR` (RFC 1813 section 2.6).
+const FILE_TYPE_CHARACTER_DEVICE: u32 = 4;
+/// `ftype3` value `NF3LNK` (RFC 1813 section 2.6).
+const FILE_TYPE_SYMBOLIC_LINK: u32 = 5;
+/// `ftype3` value `NF3SOCK` (RFC 1813 section 2.6).
+const FILE_TYPE_SOCKET: u32 = 6;
+/// `ftype3` value `NF3FIFO` (RFC 1813 section 2.6).
+const FILE_TYPE_FIFO: u32 = 7;
+
 /// `NFSPROC3_NULL` (RFC 1813 section 3.3.0): takes nothing, returns nothing.
 pub const NULL: Procedure = Procedure {
     program: NFS_PROGRAM,
@@ -204,13 +219,13 @@ fn decode_file_attributes(reader: &mut XdrReader<'_>) -> Result<FileAttributes, 
 // RFC 1813 section 2.6: `ftype3` is an enumeration with the values 1 to 7.
 fn decode_file_type(value: u32) -> Result<FileType, Nfs3Error> {
     match value {
-        1 => Ok(FileType::Regular),
-        2 => Ok(FileType::Directory),
-        3 => Ok(FileType::BlockDevice),
-        4 => Ok(FileType::CharacterDevice),
-        5 => Ok(FileType::SymbolicLink),
-        6 => Ok(FileType::Socket),
-        7 => Ok(FileType::Fifo),
+        FILE_TYPE_REGULAR => Ok(FileType::Regular),
+        FILE_TYPE_DIRECTORY => Ok(FileType::Directory),
+        FILE_TYPE_BLOCK_DEVICE => Ok(FileType::BlockDevice),
+        FILE_TYPE_CHARACTER_DEVICE => Ok(FileType::CharacterDevice),
+        FILE_TYPE_SYMBOLIC_LINK => Ok(FileType::SymbolicLink),
+        FILE_TYPE_SOCKET => Ok(FileType::Socket),
+        FILE_TYPE_FIFO => Ok(FileType::Fifo),
         _ => Err(Nfs3Error::UnknownFileType { value }),
     }
 }
@@ -498,7 +513,15 @@ mod tests {
             0x00, 0x00, 0x00, 0x46, // status: NFS3ERR_STALE (70)
         ];
         assert_eq!(decode_getattr_result(&stale), Ok(Err(NfsStatus(70))));
+    }
+
+    #[test]
+    fn a_status_from_the_rfc_is_shown_with_its_name() {
         assert!(NfsStatus(70).to_string().contains("NFS3ERR_STALE"));
+    }
+
+    #[test]
+    fn an_unknown_status_is_shown_as_its_number() {
         assert!(NfsStatus(12345).to_string().contains("12345"));
     }
 
@@ -540,10 +563,27 @@ mod tests {
     }
 
     #[test]
+    fn decodes_each_file_type_of_the_rfc() {
+        // The numbers are those of `ftype3` in RFC 1813 section 2.6.
+        let cases = [
+            (1, FileType::Regular),
+            (2, FileType::Directory),
+            (3, FileType::BlockDevice),
+            (4, FileType::CharacterDevice),
+            (5, FileType::SymbolicLink),
+            (6, FileType::Socket),
+            (7, FileType::Fifo),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(decode_file_type(value), Ok(expected), "ftype3 {value}");
+        }
+    }
+
+    #[test]
     fn rejects_a_file_type_outside_the_enumeration() {
         for bad_type in [0u8, 8] {
             let mut corrupt = GETATTR_RESULT_BYTES;
-            corrupt[7] = bad_type;
+            corrupt[7] = bad_type; // the low byte of type
             assert_eq!(
                 decode_getattr_result(&corrupt),
                 Err(Nfs3Error::UnknownFileType {

@@ -1,0 +1,25 @@
+/// Experiment: draw a latency graph into a `terminal.Grid`, one cell at a time, and read it back.
+namespace exp.term
+
+/// The eight block glyphs a sparkline is drawn with, lowest first.
+priv const BLOCKS: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+
+test "a sparkline is drawn cell by cell in colour and read back from the grid" {
+    let g = terminal.new_grid(20, 3)
+    terminal.put_str(mut g, 0, 0, "null", terminal.default_style())
+    let heights: [u64; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+    for i in 0..8u64 {
+        terminal.put_str(mut g, 6 + i, 0, BLOCKS[heights[i]], terminal.style_fg(terminal.rgb(80, 200, 120)))
+    }
+    assert terminal.cell_text(g, 0, 0) == "n"
+    assert terminal.cell_text(g, 6, 0) == "▁"
+    assert terminal.cell_text(g, 13, 0) == "█"
+    // Every glyph the reference's display uses takes one cell, the pointer of the selected row
+    // included.
+    terminal.put_str(mut g, 0, 1, "▶·│─", terminal.default_style())
+    for column in 0..4u64 {
+        assert terminal.cell_width(g, column, 1) == 1
+    }
+    assert terminal.cell_text(g, 0, 1) == "▶"
+    assert terminal.verify_invariants(g)
+}

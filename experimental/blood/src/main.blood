@@ -1,0 +1,22 @@
+/// nfspulse probes NFS servers with harmless requests and reports the latency of each.
+///
+/// This is the experimental implementation in Blood. The reference is the Rust program in the
+/// root of the repository; see `README.md` beside `package.blood`.
+namespace nfspulse
+
+/// The program: reads the command line, carries out the run, and returns the exit status. The
+/// status is 0 for a run that printed its summary and for `--help` and `--version`, 2 for a
+/// command line that was refused, and 1 for any other failure, which is told on standard error
+/// after the program's name.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns } {
+    let options = nfspulse.options.parse(std.os.args()) catch { usage => return cli.report(move usage) }
+    try {
+        nfspulse.headless.run(options)?
+        0
+    } catch {
+        failure => {
+            std.sys.Stdio.eprintln("nfspulse: ${failure.message()}")
+            1
+        },
+    }
+}

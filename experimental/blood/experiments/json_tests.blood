@@ -1,0 +1,80 @@
+/// Experiment: can `@derive(std.Json)` write the reference's JSON Lines schema?
+///
+/// The expected texts are lines the Rust reference printed (`nfspulse --json`), with the numbers
+/// kept and the address replaced by a documentation address.
+namespace exp.json
+
+@derive(std.Json, Eq, Show)
+priv struct ProbeFigures {
+    answered: u64
+    lost: u64
+    error_replies: u64
+    late_sends: u64
+    min_ns: Option<u64>
+    median_ns: Option<u64>
+    max_ns: Option<u64>
+}
+
+/// `metadata_ns` is left out without an export, and is `null` with an export that has no figure
+/// yet. An absent key and a null are two cases, so the field is an option of an option.
+@derive(std.Json, Eq, Show)
+priv struct Layers {
+    network_ns: Option<u64>
+    rpc_ns: Option<u64>
+    @std.Json(omit_empty)
+    metadata_ns: Option<Option<u64>>
+}
+
+@derive(std.Json, Eq, Show)
+priv struct EndpointLine {
+    target: str
+    address: str
+    handshake: ProbeFigures
+    null: ProbeFigures
+    @std.Json(omit_empty)
+    getattr: Option<ProbeFigures>
+    layers: Layers
+}
+
+@derive(std.Json, Eq, Show)
+priv struct SecondLine {
+    second: u64
+    timestamp_ms: u64
+    endpoints: Vec<EndpointLine>
+}
+
+priv fn figures(answered: u64, lost: u64, min_ns: Option<u64>, median_ns: Option<u64>, max_ns: Option<u64>) -> ProbeFigures {
+    ProbeFigures { answered, lost, error_replies: 0, late_sends: 0, min_ns, median_ns, max_ns }
+}
+
+test "a line without an export has the reference's keys, in its order, without getattr and metadata_ns" {
+    let line = SecondLine {
+        second: 0,
+        timestamp_ms: 1798761600123,
+        endpoints: [EndpointLine {
+            target: "192.0.2.7",
+            address: "192.0.2.7",
+            handshake: figures(1, 0, .Some(301775), .Some(301775), .Some(301775)),
+            null: figures(10, 0, .Some(120413), .Some(169214), .Some(301775)),
+            getattr: .None,
+            layers: Layers { network_ns: .Some(301775), rpc_ns: .Some(0), metadata_ns: .None },
+        }],
+    }
+    assert std.json.encode(line) == "{\"second\":0,\"timestamp_ms\":1798761600123,\"endpoints\":[{\"target\":\"192.0.2.7\",\"address\":\"192.0.2.7\",\"handshake\":{\"answered\":1,\"lost\":0,\"error_replies\":0,\"late_sends\":0,\"min_ns\":301775,\"median_ns\":301775,\"max_ns\":301775},\"null\":{\"answered\":10,\"lost\":0,\"error_replies\":0,\"late_sends\":0,\"min_ns\":120413,\"median_ns\":169214,\"max_ns\":301775},\"layers\":{\"network_ns\":301775,\"rpc_ns\":0}}]}"
+}
+
+test "figures without an answer are null, not zero" {
+    assert std.json.encode(figures(0, 3, .None, .None, .None)) == "{\"answered\":0,\"lost\":3,\"error_replies\":0,\"late_sends\":0,\"min_ns\":null,\"median_ns\":null,\"max_ns\":null}"
+}
+
+test "with an export the metadata layer is there, as a number or as null" {
+    assert std.json.encode(Layers { network_ns: .Some(5), rpc_ns: .None, metadata_ns: .Some(.Some(7)) }) == "{\"network_ns\":5,\"rpc_ns\":null,\"metadata_ns\":7}"
+    assert std.json.encode(Layers { network_ns: .Some(5), rpc_ns: .None, metadata_ns: .Some(.None) }) == "{\"network_ns\":5,\"rpc_ns\":null,\"metadata_ns\":null}"
+    assert std.json.encode(Layers { network_ns: .None, rpc_ns: .None, metadata_ns: .None }) == "{\"network_ns\":null,\"rpc_ns\":null}"
+}
+
+test "the largest numbers are written in full, and text is escaped" {
+    let line = SecondLine { second: 18446744073709551615, timestamp_ms: 18446744073709551615, endpoints: [] }
+    assert std.json.encode(line) == "{\"second\":18446744073709551615,\"timestamp_ms\":18446744073709551615,\"endpoints\":[]}"
+    assert std.json.encode("a\"b\\c\n") == "\"a\\\"b\\\\c\\n\""
+}

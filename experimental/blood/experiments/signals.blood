@@ -1,0 +1,51 @@
+/// Experiment: can application code see Ctrl-C and SIGTERM, inside the same wait as the sockets?
+///
+/// The reference prints the summary of what it has recorded when it is interrupted. That needs
+/// the signal to reach the program as an event instead of ending it. `std.sys.Signals` gives a
+/// watcher with a descriptor for the poller, so the wait that ends for a reply or a deadline
+/// can end for a signal too.
+///
+///   blood run exp.signals.main     # then, from another shell: kill -TERM <pid>, or Ctrl-C
+namespace exp.signals
+
+priv const SIGNALS: std.sys.Token = std.sys.Token { raw: 7 }
+
+pub fn main() -> u8 needs { std.sys.Signals, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    match try watch() {
+        .Ok(code) => code,
+        .Err(cause) => {
+            std.sys.Stdio.eprintln("signals: ${cause.kind.message()}")
+            1
+        },
+    }
+}
+
+priv fn watch() -> u8 needs { std.sys.Signals, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer { let _ = try std.sys.Signals.close(move watcher) }
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let .Some(fd) = std.sys.Signals.poll_fd(watcher) else {
+        std.sys.Stdio.eprintln("the watcher has no descriptor to wait on")
+        return 3
+    }
+    std.sys.Poll.register_fd(mut poller, fd, SIGNALS, std.sys.Interest.of(.Readable))?
+
+    std.sys.Stdio.eprintln("pid ${std.sys.Process.pid()} waits for SIGINT or SIGTERM, 10 s at most")
+    let started = std.sys.Clock.now()
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let elapsed = std.sys.Clock.now() - started
+        if elapsed >= 10_000_000_000 {
+            std.sys.Stdio.eprintln("no signal within 10 s")
+            return 2
+        }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(10_000_000_000 - elapsed))?
+        if std.sys.Signals.try_recv(watcher)? is .Some(signal) {
+            let waited_ms = (std.sys.Clock.now() - started) / 1_000_000
+            std.sys.Stdio.eprintln("got signal ${signal.number()} after $waited_ms ms; this is where the summary would be printed")
+            return 0
+        }
+        continue
+    }
+}

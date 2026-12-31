@@ -1,0 +1,159 @@
+/// Tests of `nfspulse.xdr` against RFC 4506. Every expected byte below is written out from the
+/// RFC's description of the item, not produced by the code under test.
+namespace nfspulse.xdr
+
+/// The bytes `encode` appends to an empty buffer.
+priv fn encoded(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_opaque(mut out, data)
+    out.into_vec()
+}
+
+test "padded_len rounds up to a multiple of four" {
+    assert padded_len(0) == 0
+    assert padded_len(1) == 4
+    assert padded_len(3) == 4
+    assert padded_len(4) == 4
+    assert padded_len(5) == 8
+    assert padded_len(1024) == 1024
+}
+
+test "opaque data is its length, its bytes, and zeros up to a multiple of four" {
+    // RFC 4506 section 4.10.
+    assert encoded(b"") == [0, 0, 0, 0]
+    assert encoded(b"a") == [0, 0, 0, 1, 'a', 0, 0, 0]
+    assert encoded(b"ab") == [0, 0, 0, 2, 'a', 'b', 0, 0]
+    assert encoded(b"abc") == [0, 0, 0, 3, 'a', 'b', 'c', 0]
+    assert encoded(b"abcd") == [0, 0, 0, 4, 'a', 'b', 'c', 'd']
+    assert encoded(b"abcde") == [0, 0, 0, 5, 'a', 'b', 'c', 'd', 'e', 0, 0, 0]
+}
+
+test "opaque data is appended after what the buffer already holds" {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(7)
+    put_opaque(mut out, b"xy")
+    assert out.into_vec() == [0, 0, 0, 7, 0, 0, 0, 2, 'x', 'y', 0, 0]
+}
+
+test "an unsigned integer is four bytes, most significant first" {
+    // RFC 4506 section 4.2.
+    let r = std.bytes.Reader.new(b"\x12\x34\x56\x78\xff\xff\xff\xff\x00\x00\x00\x00")
+    assert u32(mut r)? == 0x1234_5678
+    assert u32(mut r)? == 0xffff_ffff
+    assert u32(mut r)? == 0
+    finish(r)?
+}
+
+test "an unsigned hyper is eight bytes, most significant first" {
+    // RFC 4506 section 4.5.
+    let r = std.bytes.Reader.new(b"\x01\x02\x03\x04\x05\x06\x07\x08")
+    assert u64(mut r)? == 0x0102_0304_0506_0708
+    finish(r)?
+}
+
+test "an integer cut short says how much it needed and how much was there" {
+    for have in 0..4 {
+        let bytes: Vec<u8> = Vec.filled(have, 0xaa)
+        let r = std.bytes.Reader.new(bytes)
+        assert (try u32(mut r)) == .Err(Error.Truncated { needed: 4, available: have })
+    }
+    for have in 0..8 {
+        let bytes: Vec<u8> = Vec.filled(have, 0xaa)
+        let r = std.bytes.Reader.new(bytes)
+        assert (try u64(mut r)) == .Err(Error.Truncated { needed: 8, available: have })
+    }
+}
+
+test "opaque data is read without its padding" {
+    let r = std.bytes.Reader.new(b"\x00\x00\x00\x05hello\x00\x00\x00\x00\x00\x00\x2a")
+    let data = opaque(mut r, 16)?
+    assert data == b"hello"
+    assert u32(mut r)? == 42
+    finish(r)?
+}
+
+test "empty opaque data is read as no bytes" {
+    let r = std.bytes.Reader.new(b"\x00\x00\x00\x00")
+    assert opaque(mut r, 0)?.len() == 0
+    finish(r)?
+}
+
+test "padding bytes need not be zero" {
+    // RFC 4506 asks the sender for zeros. A receiver that refused anything else would gain nothing.
+    let r = std.bytes.Reader.new(b"\x00\x00\x00\x01Z\xff\xff\xff")
+    assert opaque(mut r, 8)? == b"Z"
+    finish(r)?
+}
+
+test "opaque data longer than the caller allows is refused before it is looked at" {
+    // The length says 5 and the limit is 4. The data is not even there.
+    let r = std.bytes.Reader.new(b"\x00\x00\x00\x05")
+    assert (try opaque(mut r, 4)) == .Err(Error.TooLong { length: 5, maximum: 4 })
+    // The largest length a field can claim is refused the same way, with no arithmetic on it.
+    let huge = std.bytes.Reader.new(b"\xff\xff\xff\xff")
+    assert (try opaque(mut huge, 400)) == .Err(Error.TooLong { length: 4_294_967_295, maximum: 400 })
+}
+
+test "opaque data exactly as long as the caller allows is accepted" {
+    let r = std.bytes.Reader.new(b"\x00\x00\x00\x04abcd")
+    assert opaque(mut r, 4)? == b"abcd"
+}
+
+test "opaque data whose bytes or padding are cut short is truncated" {
+    // Five bytes need eight with their padding. Every shorter input is refused.
+    let whole: Vec<u8> = b"\x00\x00\x00\x05hello\x00\x00\x00"
+    for have in 0..8 {
+        let r = std.bytes.Reader.new(whole[0..4 + have])
+        assert (try opaque(mut r, 16)) == .Err(Error.Truncated { needed: 8, available: have })
+    }
+    let r = std.bytes.Reader.new(whole)
+    assert opaque(mut r, 16)? == b"hello"
+}
+
+test "a limit near the top of the range does not overflow when the padding is added" {
+    // 0xffff_fffe rounds up to 2^32. The arithmetic is done in 64 bits, so it does not wrap.
+    let r = std.bytes.Reader.new(b"\xff\xff\xff\xfe\x00\x00")
+    assert (try opaque(mut r, 4_294_967_295)) == .Err(Error.Truncated { needed: 4_294_967_296, available: 2 })
+}
+
+test "finish refuses bytes after the last item and says how many" {
+    let r = std.bytes.Reader.new(b"\x00\x00\x00\x01\xde\xad\xbe")
+    assert u32(mut r)? == 1
+    assert (try finish(r)) == .Err(Error.TrailingBytes { count: 3 })
+}
+
+test "the errors say what went wrong in words" {
+    assert Error.Truncated { needed: 4, available: 1 }.message() == "the message ends early: an item needs 4 bytes but only 1 remain"
+    assert Error.TooLong { length: 500, maximum: 400 }.message() == "a field claims 500 bytes but the protocol allows at most 400"
+    assert Error.TrailingBytes { count: 3 }.message() == "the message has 3 unexpected bytes after its last field"
+}
+
+test "what put_opaque writes, opaque reads back" (seed: u64, mut random: std.Tape) {
+    let length = random.pick(70)
+    let data: Vec<u8> = Vec.with_capacity(length)
+    for _ in 0..length { data.push(random.pick(256).to_u8()) }
+    let out = std.bytes.Bytes.new()
+    put_opaque(mut out, data)
+    assert out.len() == 4 + padded_len(length)
+    assert out.len() % 4 == 0
+    let r = std.bytes.Reader.new(out.view_of())
+    assert opaque(mut r, length)? == data.view_of()
+    finish(r)?
+}
+
+test "no input makes the reader do anything but answer or refuse" (seed: u64, mut random: std.Tape) {
+    // Arbitrary bytes, read as an integer, opaque data, and a hyper. Each read either succeeds
+    // within the input or fails with an error; a trap would end the test run.
+    let length = random.pick(24)
+    let bytes: Vec<u8> = Vec.with_capacity(length)
+    for _ in 0..length { bytes.push(random.pick(256).to_u8()) }
+    let r = std.bytes.Reader.new(bytes)
+    let limit = random.pick(32)
+    let _ = try u32(mut r)
+    match try opaque(mut r, limit) {
+        .Ok(data) => assert data.len() <= limit && data.len() <= length,
+        .Err(_) => (),
+    }
+    let _ = try u64(mut r)
+    assert r.pos() <= length
+}

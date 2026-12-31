@@ -1,0 +1,128 @@
+/// Experiment: monotonic nanosecond timing and deadline-based waiting.
+///
+/// nfspulse sends each probe at a moment fixed in advance, so what matters is how late a thread
+/// wakes when it waits for an absolute moment. This program walks an absolute timetable and waits
+/// for each slot in three ways, then prints how late each wake-up was:
+///
+///   poll    `std.sys.Poll.wait` with a nanosecond timeout (epoll_pwait2 on Linux >= 5.11)
+///   sleep   `std.sys.Clock.sleep` (usleep, microsecond resolution)
+///   spin    reading the clock in a loop (the floor the machine allows)
+///
+///   blood run exp.timing.main
+namespace exp.timing
+
+/// Slots in each timetable.
+priv const SLOTS: u64 = 500
+/// Time between two slots: 2 ms, so one run takes a second.
+priv const INTERVAL_NS: u64 = 2_000_000
+
+/// How late the wake-ups of one way of waiting were, in nanoseconds.
+pub struct Lateness {
+    samples: Vec<u64>,
+}
+
+/// The value below which `permille` thousandths of the sorted samples lie.
+pub fn Lateness.at(l: Lateness, permille: u64) -> u64 {
+    let last = l.samples.len() - 1
+    l.samples[last * permille / 1000]
+}
+
+/// One line: the name, then minimum, median, 99th percentile and maximum in microseconds.
+pub fn Lateness.line(mut l: Lateness, name: str) -> str {
+    l.samples.sort()
+    let min = l.samples[0] / 1000
+    let p50 = l.at(500) / 1000
+    let p99 = l.at(990) / 1000
+    let max = l.at(1000) / 1000
+    "$name  min ${min} us  median ${p50} us  p99 ${p99} us  max ${max} us\n"
+}
+
+/// Waits for every slot with a poller that watches nothing, so only the timeout can end a wait.
+pub fn by_poll() -> Lateness needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let events: Vec<std.sys.PollEvent> = []
+    let late = Lateness { samples: Vec.with_capacity(SLOTS) }
+    let start = std.sys.Clock.now() + INTERVAL_NS
+    for slot in 0..SLOTS {
+        let due = start + slot * INTERVAL_NS
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= due {
+                late.samples.push(now - due)
+                break
+            }
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(due - now))?
+            continue
+        }
+    }
+    late
+}
+
+/// Waits for every slot with `Clock.sleep`.
+pub fn by_sleep() -> Lateness needs { std.sys.Clock } {
+    let late = Lateness { samples: Vec.with_capacity(SLOTS) }
+    let start = std.sys.Clock.now() + INTERVAL_NS
+    for slot in 0..SLOTS {
+        let due = start + slot * INTERVAL_NS
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= due {
+                late.samples.push(now - due)
+                break
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: (due - now).to_i64() })
+            continue
+        }
+    }
+    late
+}
+
+/// Reads the clock until every slot has come.
+pub fn by_spin() -> Lateness needs { std.sys.Clock } {
+    let late = Lateness { samples: Vec.with_capacity(SLOTS) }
+    let start = std.sys.Clock.now() + INTERVAL_NS
+    for slot in 0..SLOTS {
+        let due = start + slot * INTERVAL_NS
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= due {
+                late.samples.push(now - due)
+                break
+            }
+            continue
+        }
+    }
+    late
+}
+
+/// The smallest step the monotonic clock shows between two readings that differ.
+pub fn clock_step() -> u64 needs { std.sys.Clock } {
+    let best = 1_000_000_000u64
+    for _ in 0..1000 {
+        let a = std.sys.Clock.now()
+        let b = loop {
+            let t = std.sys.Clock.now()
+            if t != a { break t }
+            continue
+        }
+        if b - a < best { best = b - a }
+    }
+    best
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Clock } {
+    try {
+        let step = clock_step()
+        std.sys.Stdio.write_out("clock  smallest step ${step} ns\n")?
+        let poll = by_poll()?
+        std.sys.Stdio.write_out(poll.line("poll "))?
+        let sleep = by_sleep()
+        std.sys.Stdio.write_out(sleep.line("sleep"))?
+        let spin = by_spin()
+        std.sys.Stdio.write_out(spin.line("spin "))?
+        0
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => 1,
+    }
+}

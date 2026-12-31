@@ -1,0 +1,122 @@
+/// Tests of `nfspulse.schedule`. The expected times are worked out by hand from the rule
+/// `start + first_offset + n * interval`.
+namespace nfspulse.schedule
+
+priv const MS: u64 = 1_000_000
+
+priv fn every_100_ms(limit: Option<u64>) -> Timetable {
+    Timetable { first_offset_ns: 0, interval_ns: 100 * MS, limit }
+}
+
+test "slots are evenly spaced from the start" {
+    let start = 5_000 * MS
+    let s = Schedule.new(every_100_ms(.None), start)
+    // Far in the future, so that every slot asked for is due.
+    let later = start + 3_600_000 * MS
+    assert s.take_due(later) == .Some(Slot { number: 0, offset_ns: 0, due_ns: 5_000 * MS })
+    assert s.take_due(later) == .Some(Slot { number: 1, offset_ns: 100 * MS, due_ns: 5_100 * MS })
+    assert s.take_due(later) == .Some(Slot { number: 2, offset_ns: 200 * MS, due_ns: 5_200 * MS })
+}
+
+test "the first offset shifts every slot" {
+    let s = Schedule.new(Timetable { first_offset_ns: 25 * MS, interval_ns: 100 * MS, limit: .None }, 1_000 * MS)
+    let later = 10_000 * MS
+    assert s.take_due(later) == .Some(Slot { number: 0, offset_ns: 25 * MS, due_ns: 1_025 * MS })
+    assert s.take_due(later) == .Some(Slot { number: 1, offset_ns: 125 * MS, due_ns: 1_125 * MS })
+}
+
+test "a slot is due exactly at its time and not before" {
+    let start = 1_000 * MS
+    let s = Schedule.new(every_100_ms(.None), start)
+    assert s.take_due(start - 1) == .None
+    assert s.take_due(start).is_some()
+    // The second slot is 100 ms after the first.
+    assert s.take_due(start + 100 * MS - 1) == .None
+    assert s.take_due(start + 100 * MS).is_some()
+}
+
+test "slot times do not depend on when the slots are taken" {
+    // One schedule is served on time. The other is served once, seven intervals and a bit after
+    // its start. Both hand out the same slots.
+    let start = 77 * MS
+    let on_time = Schedule.new(every_100_ms(.None), start)
+    let behind = Schedule.new(every_100_ms(.None), start)
+    let late = start + 733 * MS
+    for number in 0..8 {
+        let due = start + number * 100 * MS
+        let expected = Slot { number, offset_ns: number * 100 * MS, due_ns: due }
+        assert on_time.take_due(due) == .Some(expected)
+        assert behind.take_due(late) == .Some(expected)
+    }
+    // The ninth slot is due at 800 ms, after `late`.
+    assert behind.take_due(late) == .None
+}
+
+test "looking at the next slot leaves it in the schedule" {
+    let s = Schedule.new(every_100_ms(.Some(1)), 0)
+    assert s.next_slot() == .Some(Slot { number: 0, offset_ns: 0, due_ns: 0 })
+    assert s.next_slot() == .Some(Slot { number: 0, offset_ns: 0, due_ns: 0 })
+    assert !s.is_finished()
+    assert s.take_due(0).is_some()
+    assert s.next_slot() == .None
+}
+
+test "a limit ends the timetable" {
+    let s = Schedule.new(every_100_ms(.Some(3)), 0)
+    let later = 3_600_000 * MS
+    assert !s.is_finished()
+    assert s.take_due(later).is_some()
+    assert s.take_due(later).is_some()
+    assert !s.is_finished()
+    assert s.take_due(later).is_some()
+    assert s.is_finished()
+    assert s.take_due(later) == .None
+    assert s.next_slot() == .None
+}
+
+test "a timetable without slots is finished from the start" {
+    let s = Schedule.new(every_100_ms(.Some(0)), 0)
+    assert s.is_finished()
+    assert s.take_due(1_000 * MS) == .None
+}
+
+test "a timetable without a limit never finishes" {
+    let s = Schedule.new(Timetable { first_offset_ns: 0, interval_ns: 1, limit: .None }, 0)
+    for number in 0..1000 {
+        assert s.take_due(number).is_some()
+        assert !s.is_finished()
+    }
+}
+
+test "every slot is at first_offset + n * interval, whatever the numbers" (seed: u64, mut random: std.Tape) {
+    let first_offset = random.pick(1_000_000_000)
+    let interval = 1 + random.pick(1_000_000_000)
+    let start = random.pick(1_000_000_000_000)
+    let limit = 1 + random.pick(50)
+    let s = Schedule.new(Timetable { first_offset_ns: first_offset, interval_ns: interval, limit: .Some(limit) }, start)
+    // Time moves forward in steps of random size, and then once past the end of the timetable.
+    // At each step the schedule must hand out exactly the slots that have come due since the
+    // step before, in order.
+    //
+    // Every loop here has a fixed bound. A schedule that is wrong (one that never finishes, or
+    // hands out slots without end) must fail this test, not keep it running.
+    let end = start + first_offset + limit * interval
+    let now = start
+    let handed_out = 0u64
+    for step in 0..65u64 {
+        now = if step < 64 { now + random.pick(3 * interval) } else { end }
+        for _ in 0..(limit + 1) {
+            let .Some(slot) = s.take_due(now) else { break }
+            assert slot.number == handed_out
+            assert slot.offset_ns == first_offset + handed_out * interval
+            assert slot.due_ns == start + first_offset + handed_out * interval
+            assert slot.due_ns <= now
+            handed_out += 1
+        }
+        // Nothing that is due is left, and what is left is in the future.
+        assert s.take_due(now).is_none()
+        if s.next_slot() is .Some(next) { assert next.due_ns > now }
+    }
+    assert s.is_finished()
+    assert handed_out == limit
+}

@@ -1,0 +1,11 @@
+/// Disposable feasibility experiments for the Blood implementation of nfspulse (milestone M0).
+/// Each `main` is one program: `blood run exp.<name>.main`. Nothing here is part of the product.
+Package {
+    name: "nfspulse-experiments"
+    version: "0.0.0"
+    src: "."
+    entry: "exp.timing.main"
+    toolchain: "0.0.28"
+    // `std.os.Libc`, for the one socket option `std.sys.Net` has no op for (tcp.blood).
+    ffi: Ffi {}
+}

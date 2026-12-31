@@ -1,0 +1,91 @@
+/// Experiment: swapping the clock, the network and the poller for simulated ones.
+///
+/// The code under test here is `exp.tcp`'s reading and waiting, unchanged: it asks for
+/// `std.sys.Net`, `std.sys.Poll` and `std.sys.Clock`, and the tests provide `std.sim.NetEnv`
+/// instead of the machine's. No socket is opened and nothing sleeps, so a latency comes out as
+/// an exact number of nanoseconds and a timeout takes no real time.
+///
+///   blood test
+namespace exp.sim
+
+priv const SOCKET: u64 = 1
+
+/// A successful reply with no results (RFC 5531 section 9), as one record.
+priv fn null_reply(xid: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(28)
+    b.push_u32_be(0x8000_0018) // record mark: last fragment, 24 bytes
+    b.push_u32_be(xid)
+    b.push_u32_be(1) // msg_type = REPLY
+    b.push_u32_be(0) // reply_stat = MSG_ACCEPTED
+    b.push_u32_be(0) // verf.flavor = AUTH_NONE
+    b.push_u32_be(0) // verf.body length
+    b.push_u32_be(0) // accept_stat = SUCCESS
+    b
+}
+
+test "a reply delayed by the simulated network is measured to the nanosecond" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(client, true)?
+        std.sys.Net.set_nonblocking(server, true)?
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register_fd(mut poller, client.borrow(), std.sys.Token { raw: SOCKET }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+
+        // The run starts at a moment that is not zero, so a difference cannot pass for a reading.
+        std.sim.Env.advance_ns(1_000_000_000)
+
+        // The call crosses at once; the reply takes 3 ms.
+        let call = exp.tcp.null_call(0x1234_5678)
+        let sent_at = std.sys.Clock.now()
+        assert std.sys.Net.send_from(client, call, 0)? == 44
+        let seen = std.bytes.Bytes.with_capacity(64)
+        assert std.sys.Net.recv_upto(server, mut seen, 64)? == 44
+        assert seen.view_of() == call.view_of()
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 3_000_000 })
+        assert std.sys.Net.send_from(server, null_reply(0x1234_5678), 0)? == 28
+
+        // Waiting up to 50 ms ends when the reply arrives, 3 ms of simulated time later.
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000))? == 1
+        let inbox = std.bytes.Bytes.with_capacity(64)
+        assert std.sys.Net.recv_upto(client, mut inbox, 64)? == 28
+        let arrived = std.sys.Clock.now()
+        assert arrived - sent_at == 3_000_000
+    }
+}
+
+test "a wait with nothing to read ends at its deadline and no earlier" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(client, true)?
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        std.sys.Poll.register_fd(mut poller, client.borrow(), std.sys.Token { raw: SOCKET }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        let before = std.sys.Clock.now()
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(2_000_000_000))? == 0
+        assert std.sys.Clock.now() - before == 2_000_000_000
+        // A read on the empty socket says so instead of waiting.
+        let inbox = std.bytes.Bytes.with_capacity(64)
+        let empty = try { let _ = std.sys.Net.recv_upto(client, mut inbox, 64)?; false } catch { err => err.kind is .WouldBlock }
+        assert empty
+    }
+}
+
+test "a peer that closes is seen as a read of nothing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move client)
+        // The compiler refused this test while a failing call stood between `pair` and the close:
+        // an `Fd` is linear, so every way out of the block has to close it.
+        std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(client, true)?
+        let inbox = std.bytes.Bytes.with_capacity(64)
+        assert std.sys.Net.recv_upto(client, mut inbox, 64)? == 0
+    }
+}

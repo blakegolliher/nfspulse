@@ -1,0 +1,5 @@
+# Build output of this directory. Nothing here is shared with the Rust project's `target`.
+/build/
+/harness/target/
+/experiments/build/
+.blood/

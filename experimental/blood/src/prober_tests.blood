@@ -1,0 +1,713 @@
+/// Tests of `nfspulse.prober` on a simulated clock and network.
+///
+/// The loop under test is the program's, unchanged. It asks for `std.sys.Clock`, `std.sys.Net`
+/// and `std.sys.Poll`, and these tests provide `std.sim.NetEnv` in place of the machine's. Time
+/// is virtual: it moves only while the prober waits, and a wait ends exactly at its deadline or
+/// at the next delivery. A reply that the test delivers 7 ms after a call must therefore be
+/// measured as exactly 7,000,000 ns, and a timeout of two seconds takes no real time.
+///
+/// The server is a script. Before the prober starts, a test writes every reply into the
+/// server's end of the connection and gives each the moment at which it reaches the client.
+/// The prober cannot tell this from a server that answers as the calls come in, because its
+/// calls are known in advance: XIDs count up from `FIRST_XID` and probe `n` leaves at
+/// `start + n * interval`. After the run the test reads what the server's end received and
+/// compares it with the calls of RFC 5531, written out by hand.
+namespace nfspulse.prober
+
+priv const MS: u64 = 1_000_000
+priv const FIRST_XID: u32 = 0x4e46_5300
+
+/// The moment every run of these tests starts. `begin` moves the clock to 50 ms before it, so
+/// that a time since the start cannot pass for a reading of the clock.
+priv const START: u64 = 1_050 * MS
+
+/// A simulated clock, network and poller in place of the machine's.
+priv layer World = { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv }
+
+/// A poller whose wait comes back late once: a wait that is under way at `from_ns` returns at
+/// `until_ns`. A client does this when it is stopped and continued, or gets no CPU.
+priv layer Stall(from_ns: u64, until_ns: u64): std.sys.Poll needs { std.sys.Poll, std.sim.ClockCtrl, std.sim.NetCtrl } {
+    fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
+        let ready = std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+        let now_ns = std.sim.Env.now_ns()
+        if now_ns < from_ns || now_ns >= until_ns { return ready }
+        std.sim.Env.advance_ns(until_ns - now_ns)
+        // What arrived meanwhile is ready when the wait returns, as it is after a real stall.
+        std.sys.Poll.wait(mut p, mut out, .Some(0))?
+    }
+    ..
+}
+
+/// One record of one fragment that holds these XDR words (RFC 5531 section 11).
+priv fn record(words: [u32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(4 + 4 * words.len())
+    b.push_u32_be(0x8000_0000 | (4 * words.len()).to_u32())
+    for word in words { b.push_u32_be(word) }
+    b
+}
+
+/// A successful NULL reply (RFC 5531 section 9): xid, REPLY, MSG_ACCEPTED, an empty AUTH_NONE
+/// verifier, SUCCESS.
+priv fn null_reply(xid: u32) -> std.bytes.Bytes {
+    record([xid, 1, 0, 0, 0, 0])
+}
+
+/// A NULL call (RFC 5531 section 9, RFC 1813 section 3.3.0): xid, CALL, RPC version 2, program
+/// 100003, version 3, procedure 0, an empty AUTH_NONE credential and verifier.
+priv fn null_call(xid: u32) -> std.bytes.Bytes {
+    record([xid, 0, 2, 100003, 3, 0, 0, 0, 0, 0])
+}
+
+/// The calls for probes `0..count`, one after the other, as the server must receive them.
+priv fn calls(count: u64) -> Vec<u8> {
+    let all = std.bytes.Bytes.new()
+    for n in 0..count { all.push_bytes(null_call(FIRST_XID.wrapping_add(n.to_u32()))) }
+    all.into_vec()
+}
+
+/// Sets up the server's end and moves the clock to 50 ms before `START`.
+priv fn begin(server: std.os.Fd) needs { std.sys.Net, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, std.test.Asserts } {
+    std.sys.Net.set_nonblocking(server, true) ?? ()
+    std.sim.Env.advance_ns(1_000 * MS)
+    assert std.sys.Clock.now() + 50 * MS == START
+}
+
+/// Writes `bytes` into the server's end so that they reach the client at `arrive_ns`. Calls
+/// must come in the order of their arrival times, as the bytes of a stream do.
+priv fn deliver_at(server: std.os.Fd, bytes: [u8], arrive_ns: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl, std.test.Asserts }
+{
+    let copy = std.bytes.Bytes.with_capacity(bytes.len())
+    copy.push_bytes(bytes)
+    std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: arrive_ns - std.sys.Clock.now() })
+    let written = std.sys.Net.send_from(server, copy, 0) ?? 0
+    assert written == bytes.len()
+    std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+}
+
+/// Closes the server's sending side so that the client sees the end of the stream at
+/// `arrive_ns`. The server's end can still receive.
+priv fn hang_up_at(server: std.os.Fd, arrive_ns: u64) needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl } {
+    std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: arrive_ns - std.sys.Clock.now() })
+    std.sys.Net.shutdown_write(server) ?? ()
+    std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+}
+
+/// Everything the server's end has received.
+priv fn received_by(server: std.os.Fd) -> Vec<u8> needs { std.sys.Net } {
+    let seen = std.bytes.Bytes.new()
+    loop {
+        let count = std.sys.Net.recv_upto(server, mut seen, 65536) ?? 0
+        if count == 0 { break }
+        continue
+    }
+    seen.into_vec()
+}
+
+priv fn plan(interval_ms: u64, timeout_ms: u64, count: u64) -> Plan {
+    Plan { start_ns: START, interval_ns: interval_ms * MS, timeout_ns: timeout_ms * MS, count }
+}
+
+priv fn answered(slot: u64, scheduled_ns: u64, latency_ns: u64) -> Sample {
+    Sample { slot, scheduled_ns, sent_late: false, outcome: .Answered { latency_ns } }
+}
+
+priv fn lost_on_time(slot: u64, scheduled_ns: u64) -> Sample {
+    Sample { slot, scheduled_ns, sent_late: false, outcome: .Lost }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Latency
+// ---------------------------------------------------------------------------------------------
+
+test "a latency is the time from the write of the call to the read of its reply" {
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        deliver_at(server, null_reply(FIRST_XID), START + 250_000)
+        deliver_at(server, null_reply(FIRST_XID + 1), START + 100 * MS + 7 * MS)
+        deliver_at(server, null_reply(FIRST_XID + 2), START + 200 * MS + 1)
+
+        let samples: Vec<Sample> = []
+        let loss = probe(move client, plan(100, 2_000, 3), FIRST_XID, mut samples)
+
+        assert loss == .None
+        assert samples == [
+            answered(0, 0, 250_000),
+            answered(1, 100 * MS, 7 * MS),
+            answered(2, 200 * MS, 1),
+        ]
+        // The run is over when the last reply is read, and not a moment later.
+        assert std.sys.Clock.now() == START + 200 * MS + 1
+        // Each latency above is exact only if each call left at its scheduled time. What left
+        // is three NULL calls, byte for byte.
+        assert received_by(server) == calls(3)
+    }
+}
+
+test "a slow server does not hold back the next probes" {
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        // Every reply takes 35 ms and a probe leaves every 10 ms, so four calls are in flight
+        // at once. A prober that waited for a reply before sending the next call would send
+        // the second probe 25 ms late, and its reply would seem to take 10 ms.
+        for n in 0..6 {
+            deliver_at(server, null_reply(FIRST_XID + n.to_u32()), START + n * 10 * MS + 35 * MS)
+        }
+
+        let samples: Vec<Sample> = []
+        let loss = probe(move client, plan(10, 2_000, 6), FIRST_XID, mut samples)
+
+        assert loss == .None
+        assert samples == [
+            answered(0, 0, 35 * MS),
+            answered(1, 10 * MS, 35 * MS),
+            answered(2, 20 * MS, 35 * MS),
+            answered(3, 30 * MS, 35 * MS),
+            answered(4, 40 * MS, 35 * MS),
+            answered(5, 50 * MS, 35 * MS),
+        ]
+        assert std.sys.Clock.now() == START + 85 * MS
+        assert received_by(server) == calls(6)
+    }
+}
+
+test "replies are matched by XID, not by order" {
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        // The second call is answered after 2 ms, the third after 1 ms, and the first after
+        // 40 ms, so the replies arrive in the order second, third, first.
+        deliver_at(server, null_reply(FIRST_XID + 1), START + 10 * MS + 2 * MS)
+        deliver_at(server, null_reply(FIRST_XID + 2), START + 20 * MS + 1 * MS)
+        deliver_at(server, null_reply(FIRST_XID), START + 40 * MS)
+
+        let samples: Vec<Sample> = []
+        let loss = probe(move client, plan(10, 2_000, 3), FIRST_XID, mut samples)
+
+        assert loss == .None
+        assert samples == [
+            answered(1, 10 * MS, 2 * MS),
+            answered(2, 20 * MS, 1 * MS),
+            answered(0, 0, 40 * MS),
+        ]
+    }
+}
+
+test "a loss is reported at its deadline, before an answer that arrives after it" {
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        // Probes leave every 2 ms with 5 ms to be answered. The first is never answered, so it
+        // is lost at 5 ms. The third (sent at 4 ms) is answered at 5.5 ms, while the fourth is
+        // not yet due. The outcomes become known in that order, and the samples must say so: a
+        // loop that only wakes for the next send would report the answer first.
+        deliver_at(server, null_reply(FIRST_XID + 2), START + 5 * MS + MS / 2)
+
+        let samples: Vec<Sample> = []
+        let loss = probe(move client, plan(2, 5, 4), FIRST_XID, mut samples)
+
+        assert loss == .None
+        assert samples == [
+            lost_on_time(0, 0),
+            answered(2, 4 * MS, MS + MS / 2),
+            lost_on_time(1, 2 * MS),
+            lost_on_time(3, 6 * MS),
+        ]
+        assert std.sys.Clock.now() == START + 6 * MS + 5 * MS
+    }
+}
+
+test "two replies that one read returns each end at that read" {
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        let both = null_reply(FIRST_XID)
+        both.push_bytes(null_reply(FIRST_XID + 1))
+        deliver_at(server, both, START + 15 * MS)
+
+        let samples: Vec<Sample> = []
+        let loss = probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)
+
+        assert loss == .None
+        assert samples == [answered(0, 0, 15 * MS), answered(1, 10 * MS, 5 * MS)]
+    }
+}
+
+test "a reply that arrives in pieces ends at the read that completes it" {
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        // The reply as two fragments (RFC 5531 section 11): 10 bytes that are not the last
+        // fragment, then the other 14. The second mark is itself cut in two by the reads.
+        let reply = null_reply(FIRST_XID)
+        let pieces = std.bytes.Bytes.new()
+        pieces.push_u32_be(10)
+        pieces.push_bytes(reply.view_range(4, 14))
+        pieces.push_u32_be(0x8000_0000 | 14)
+        pieces.push_bytes(reply.view_range(14, 28))
+        deliver_at(server, pieces.view_range(0, 3), START + 1 * MS)
+        deliver_at(server, pieces.view_range(3, 16), START + 2 * MS)
+        deliver_at(server, pieces.view_range(16, 31), START + 3 * MS)
+        deliver_at(server, pieces.view_range(31, 32), START + 4 * MS)
+
+        let samples: Vec<Sample> = []
+        let loss = probe(move client, plan(100, 2_000, 1), FIRST_XID, mut samples)
+
+        assert loss == .None
+        assert samples == [answered(0, 0, 4 * MS)]
+    }
+}
+
+test "identifiers wrap past the highest without losing a reply" {
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        deliver_at(server, null_reply(0xffff_fffe), START + 3 * MS)
+        deliver_at(server, null_reply(0xffff_ffff), START + 13 * MS)
+        deliver_at(server, null_reply(0), START + 23 * MS)
+        deliver_at(server, null_reply(1), START + 33 * MS)
+
+        let samples: Vec<Sample> = []
+        let loss = probe(move client, plan(10, 2_000, 4), 0xffff_fffe, mut samples)
+
+        assert loss == .None
+        assert samples == [
+            answered(0, 0, 3 * MS),
+            answered(1, 10 * MS, 3 * MS),
+            answered(2, 20 * MS, 3 * MS),
+            answered(3, 30 * MS, 3 * MS),
+        ]
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loss
+// ---------------------------------------------------------------------------------------------
+
+test "a probe without a reply is lost at its deadline, and the others are not disturbed" {
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        // The second of three probes gets no reply.
+        deliver_at(server, null_reply(FIRST_XID), START + 2 * MS)
+        deliver_at(server, null_reply(FIRST_XID + 2), START + 20 * MS + 2 * MS)
+
+        let samples: Vec<Sample> = []
+        let loss = probe(move client, plan(10, 500, 3), FIRST_XID, mut samples)
+
+        assert loss == .None
+        assert samples == [
+            answered(0, 0, 2 * MS),
+            answered(2, 20 * MS, 2 * MS),
+            lost_on_time(1, 10 * MS),
+        ]
+        // The run waits for the lost probe's deadline and no longer: it was sent at 10 ms.
+        assert std.sys.Clock.now() == START + 10 * MS + 500 * MS
+    }
+}
+
+test "a reply one nanosecond after the deadline does not change the loss" {
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        // The first probe's deadline is 20 ms after the start. Its reply comes 1 ns later,
+        // while the run is still going on.
+        deliver_at(server, null_reply(FIRST_XID), START + 20 * MS + 1)
+        deliver_at(server, null_reply(FIRST_XID + 1), START + 30 * MS + 5 * MS)
+
+        let samples: Vec<Sample> = []
+        let loss = probe(move client, plan(30, 20, 2), FIRST_XID, mut samples)
+
+        assert loss == .None
+        assert samples == [lost_on_time(0, 0), answered(1, 30 * MS, 5 * MS)]
+    }
+}
+
+test "a reply that is read at the deadline exactly still counts" {
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        deliver_at(server, null_reply(FIRST_XID), START + 20 * MS)
+
+        let samples: Vec<Sample> = []
+        let loss = probe(move client, plan(30, 20, 1), FIRST_XID, mut samples)
+
+        assert loss == .None
+        assert samples == [answered(0, 0, 20 * MS)]
+    }
+}
+
+test "a reply that the prober reads late, after the deadline, is a loss" {
+    // The reply arrives 5 ms after the call, well within the timeout of 20 ms. But the prober
+    // is stalled from 2 ms to 30 ms after the start, and reads it only then. It cannot know
+    // when the reply arrived, so it cannot count it.
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        deliver_at(server, null_reply(FIRST_XID), START + 5 * MS)
+
+        let samples: Vec<Sample> = []
+        let loss = provide { Stall(START + 2 * MS, START + 30 * MS) } {
+            probe(move client, plan(100, 20, 1), FIRST_XID, mut samples)
+        }
+
+        assert loss == .None
+        assert samples == [lost_on_time(0, 0)]
+    }
+}
+
+test "replies that no call in flight is waiting for are ignored" {
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        // A reply for a call that was never made, the real reply, and the real reply again.
+        deliver_at(server, null_reply(0x0bad_cafe), START + 1 * MS)
+        deliver_at(server, null_reply(FIRST_XID), START + 2 * MS)
+        deliver_at(server, null_reply(FIRST_XID), START + 3 * MS)
+        deliver_at(server, null_reply(FIRST_XID + 1), START + 10 * MS + 4 * MS)
+
+        let samples: Vec<Sample> = []
+        let loss = probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)
+
+        assert loss == .None
+        assert samples == [answered(0, 0, 2 * MS), answered(1, 10 * MS, 4 * MS)]
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replies that are not answers
+// ---------------------------------------------------------------------------------------------
+
+test "a refusal is an error reply without a latency, and probing goes on" {
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        // RFC 5531 section 9. MSG_ACCEPTED with PROG_UNAVAIL:
+        deliver_at(server, record([FIRST_XID, 1, 0, 0, 0, 1]), START + 1 * MS)
+        // MSG_DENIED with AUTH_ERROR and AUTH_TOOWEAK:
+        deliver_at(server, record([FIRST_XID + 1, 1, 1, 1, 5]), START + 10 * MS + 1 * MS)
+        // MSG_ACCEPTED with PROG_MISMATCH, versions 4 to 4:
+        deliver_at(server, record([FIRST_XID + 2, 1, 0, 0, 0, 2, 4, 4]), START + 20 * MS + 1 * MS)
+        deliver_at(server, null_reply(FIRST_XID + 3), START + 30 * MS + 1 * MS)
+
+        let samples: Vec<Sample> = []
+        let loss = probe(move client, plan(10, 2_000, 4), FIRST_XID, mut samples)
+
+        assert loss == .None
+        assert samples == [
+            Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome: .ErrorReply { why: .Rejected { why: .ProgramUnavailable } } },
+            Sample { slot: 1, scheduled_ns: 10 * MS, sent_late: false, outcome: .ErrorReply { why: .Rejected { why: .AuthenticationError { status: 5 } } } },
+            Sample { slot: 2, scheduled_ns: 20 * MS, sent_late: false, outcome: .ErrorReply { why: .Rejected { why: .ProgramMismatch { lowest: 4, highest: 4 } } } },
+            answered(3, 30 * MS, 1 * MS),
+        ]
+    }
+}
+
+test "a NULL reply with results is an error reply" {
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        // A successful reply that carries one word of results. NULL has none.
+        deliver_at(server, record([FIRST_XID, 1, 0, 0, 0, 0, 7]), START + 1 * MS)
+
+        let samples: Vec<Sample> = []
+        let loss = probe(move client, plan(10, 2_000, 1), FIRST_XID, mut samples)
+
+        assert loss == .None
+        let why = Refusal.BadResults { why: nfspulse.nfs3.Malformed { cause: .TrailingBytes { count: 4 } } }
+        assert samples == [Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome: .ErrorReply { why } }]
+        assert why.message() == "malformed NFS reply: the message has 4 unexpected bytes after its last field"
+    }
+}
+
+test "a refusal says which probe was refused and why" {
+    let why = Refusal.Rejected { why: .ProcedureUnavailable }
+    assert why.message() == "NULL refused: the server does not implement this procedure (PROC_UNAVAIL)"
+}
+
+// ---------------------------------------------------------------------------------------------
+// A connection that is lost
+// ---------------------------------------------------------------------------------------------
+
+test "when the server hangs up, the calls in flight are lost at once and the rest when due" {
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        // The first probe is answered. The server hangs up 25 ms after the start, when the
+        // second and third probes are in flight. Two more probes are due after that.
+        deliver_at(server, null_reply(FIRST_XID), START + 3 * MS)
+        hang_up_at(server, START + 25 * MS)
+
+        let samples: Vec<Sample> = []
+        let loss = probe(move client, plan(10, 2_000, 5), FIRST_XID, mut samples)
+
+        assert loss == .Some(LinkLoss.ServerClosed)
+        assert samples == [
+            answered(0, 0, 3 * MS),
+            lost_on_time(1, 10 * MS),
+            lost_on_time(2, 20 * MS),
+            lost_on_time(3, 30 * MS),
+            lost_on_time(4, 40 * MS),
+        ]
+        // The run ends when the last probe was due: it does not wait out a timeout for probes
+        // that were never sent.
+        assert std.sys.Clock.now() == START + 40 * MS
+        // Only the three probes that had a connection were sent.
+        assert received_by(server) == calls(3)
+    }
+}
+
+test "a record that is no RPC reply ends the connection" {
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        // A complete record whose message type is CALL (RFC 5531 section 9).
+        deliver_at(server, record([FIRST_XID, 0, 2, 100003, 3, 0, 0, 0, 0, 0]), START + 1 * MS)
+
+        let samples: Vec<Sample> = []
+        let loss = probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)
+
+        assert loss == .Some(LinkLoss.MalformedReply { cause: .NotAReply { message_type: 0 } })
+        assert samples == [lost_on_time(0, 0), lost_on_time(1, 10 * MS)]
+        assert received_by(server) == calls(1)
+    }
+}
+
+test "bytes that are not RPC at all end the connection without being buffered" {
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        deliver_at(server, b"HTTP/1.1 400 Bad Request\r\n", START + 1 * MS)
+
+        let samples: Vec<Sample> = []
+        let loss = probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)
+
+        // "HTTP" read as a record mark: not the last fragment, 0x48545450 & 0x7fffffff bytes.
+        assert loss == .Some(LinkLoss.OversizedRecord { cause: nfspulse.rpc.RecordTooLarge { size: 0x4854_5450 } })
+        assert samples == [lost_on_time(0, 0), lost_on_time(1, 10 * MS)]
+    }
+}
+
+test "without a connection every probe is lost when it comes due" {
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let samples: Vec<Sample> = []
+        probe_without_link(plan(10, 2_000, 3), mut samples)
+        assert samples == [lost_on_time(0, 0), lost_on_time(1, 10 * MS), lost_on_time(2, 20 * MS)]
+        assert std.sys.Clock.now() == START + 20 * MS
+    }
+}
+
+test "each loss of the connection has its sentence" {
+    assert LinkLoss.ServerClosed.message() == "the server closed the connection"
+    assert LinkLoss.SendBufferFull.message() == "cannot send a request: the send buffer is full"
+    assert LinkLoss.MalformedReply { cause: .NotAReply { message_type: 0 } }.message() == "malformed RPC reply: message type 0 is not a reply"
+    assert LinkLoss.OversizedRecord { cause: nfspulse.rpc.RecordTooLarge { size: 70000 } }.message() == "the server sent a record of at least 70000 bytes, above the limit of 65536; check that the port belongs to an NFS server"
+}
+
+// ---------------------------------------------------------------------------------------------
+// A client that falls behind
+// ---------------------------------------------------------------------------------------------
+
+test "a send is late only beyond one millisecond" {
+    let due = 5_000 * MS
+    assert !is_late_send(due, due)
+    assert !is_late_send(due, due + 999_000)
+    assert !is_late_send(due, due + 1_000_000)
+    assert is_late_send(due, due + 1_000_001)
+    assert is_late_send(due, due + 1_000 * MS)
+    // A clock reading before the due time is not late.
+    assert !is_late_send(due, due - 1)
+}
+
+test "a probe is too late to send only beyond the timeout" {
+    let due = 5_000 * MS
+    let timeout = 2_000 * MS
+    assert !is_too_late_to_send(due, due, timeout)
+    assert !is_too_late_to_send(due, due + timeout, timeout)
+    assert is_too_late_to_send(due, due + timeout + 1, timeout)
+    assert !is_too_late_to_send(due, due - 1, timeout)
+}
+
+test "a stalled client sends its overdue probes at once, late, and measures from the write" {
+    // The prober is stalled from 5 ms to 27 ms after the start. The probes due at 10 ms and
+    // 20 ms leave at 27 ms. The timetable does not bend: the fourth probe is due at 30 ms.
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        deliver_at(server, null_reply(FIRST_XID), START + 1 * MS)
+        deliver_at(server, null_reply(FIRST_XID + 1), START + 27 * MS + 2 * MS)
+        deliver_at(server, null_reply(FIRST_XID + 2), START + 27 * MS + 2 * MS)
+        deliver_at(server, null_reply(FIRST_XID + 3), START + 30 * MS + 2 * MS)
+
+        let samples: Vec<Sample> = []
+        let loss = provide { Stall(START + 5 * MS, START + 27 * MS) } {
+            probe(move client, plan(10, 2_000, 4), FIRST_XID, mut samples)
+        }
+
+        assert loss == .None
+        assert samples == [
+            answered(0, 0, 1 * MS),
+            Sample { slot: 1, scheduled_ns: 10 * MS, sent_late: true, outcome: .Answered { latency_ns: 2 * MS } },
+            Sample { slot: 2, scheduled_ns: 20 * MS, sent_late: true, outcome: .Answered { latency_ns: 2 * MS } },
+            answered(3, 30 * MS, 2 * MS),
+        ]
+        assert received_by(server) == calls(4)
+    }
+}
+
+test "a probe further behind than the timeout is not sent: it is lost and late" {
+    // The timeout is 20 ms and the prober is stalled from 5 ms to 47 ms after the start. At
+    // 47 ms the probes due at 10 ms and 20 ms are more than 20 ms behind, so they are not sent.
+    // The probes due at 30 ms and 40 ms are sent, late.
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        deliver_at(server, null_reply(FIRST_XID), START + 1 * MS)
+        // The two probes that are sent take the next two identifiers.
+        deliver_at(server, null_reply(FIRST_XID + 1), START + 47 * MS + 3 * MS)
+        deliver_at(server, null_reply(FIRST_XID + 2), START + 47 * MS + 3 * MS)
+
+        let samples: Vec<Sample> = []
+        let loss = provide { Stall(START + 5 * MS, START + 47 * MS) } {
+            probe(move client, plan(10, 20, 5), FIRST_XID, mut samples)
+        }
+
+        assert loss == .None
+        assert samples == [
+            answered(0, 0, 1 * MS),
+            Sample { slot: 1, scheduled_ns: 10 * MS, sent_late: true, outcome: .Lost },
+            Sample { slot: 2, scheduled_ns: 20 * MS, sent_late: true, outcome: .Lost },
+            Sample { slot: 3, scheduled_ns: 30 * MS, sent_late: true, outcome: .Answered { latency_ns: 3 * MS } },
+            Sample { slot: 4, scheduled_ns: 40 * MS, sent_late: true, outcome: .Answered { latency_ns: 3 * MS } },
+        ]
+        // Three calls left, not five.
+        assert received_by(server) == calls(3)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Many scripts
+// ---------------------------------------------------------------------------------------------
+
+/// A small generator of repeatable numbers (xorshift64), so that a failing script can be run
+/// again from its seed, which the failure names. The simulated network keeps the tape of
+/// `blood test` for itself.
+priv struct Dice {
+    state: u64
+}
+
+priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    d.state % sides
+}
+
+/// One reply of a script: which probe it answers and when it reaches the client.
+@derive(Copy)
+priv struct Arrival {
+    slot: u64
+    at_ns: u64
+}
+
+/// Runs one script made from `seed` and checks every sample against what the script says.
+///
+/// The script gives each probe a fate: answered after some latency within the timeout, never
+/// answered, or answered too late. The expected samples follow from the script alone: probe `n`
+/// leaves at `n * interval`, so its reply either arrives by `n * interval + timeout` or the
+/// probe is lost.
+priv fn check_script(seed: u64) needs { std.test.Asserts } fails { std.sys.IoError } {
+    let dice = Dice { state: seed * 2 + 1 }
+    let interval_ns = (1 + dice.roll(20)) * 500_000
+    let timeout_ns = (1 + dice.roll(60)) * 500_000
+    let count = 1 + dice.roll(40)
+
+    // The fate of each probe, as the latency of its reply. `None` is no reply at all.
+    let latencies: Vec<Option<u64>> = []
+    let arrivals: Vec<Arrival> = []
+    for slot in 0..count {
+        let latency: Option<u64> = match dice.roll(10) {
+            0 => .None,
+            // Too late by at least a nanosecond and at most three intervals.
+            1 => .Some(timeout_ns + 1 + dice.roll(3 * interval_ns)),
+            // In time. A reply at the deadline exactly is left out: whether it counts depends
+            // on what else is due at that instant.
+            _ => .Some(dice.roll(timeout_ns)),
+        }
+        latencies.push(latency)
+        if latency is .Some(l) { arrivals.push(Arrival { slot, at_ns: START + slot * interval_ns + l }) }
+    }
+    // A stream delivers in the order of sending, so the replies are written in the order of
+    // their arrival.
+    arrivals.sort_by(|a, b| a.at_ns.cmp(b.at_ns))
+
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        for arrival in arrivals {
+            deliver_at(server, null_reply(FIRST_XID + arrival.slot.to_u32()), arrival.at_ns)
+        }
+
+        let samples: Vec<Sample> = []
+        let loss = probe(move client, Plan { start_ns: START, interval_ns, timeout_ns, count }, FIRST_XID, mut samples)
+
+        assert loss == .None
+        // Every probe has exactly one sample.
+        assert samples.len() == count
+        let seen: Vec<bool> = Vec.filled(count, false)
+        let end_ns = START
+        for sample in samples {
+            assert !seen[sample.slot]
+            seen[sample.slot] = true
+            let due_ns = START + sample.slot * interval_ns
+            assert sample.scheduled_ns == sample.slot * interval_ns
+            assert !sample.sent_late
+            let expected: Outcome = match latencies[sample.slot] {
+                .Some(l) => if l <= timeout_ns { .Answered { latency_ns: l } } else { .Lost },
+                .None => .Lost,
+            }
+            if sample.outcome != expected {
+                std.test.fail_msg("script $seed, slot ${sample.slot}: expected $expected, got ${sample.outcome}")
+            }
+            let known_ns = match expected {
+                .Answered { latency_ns } => due_ns + latency_ns,
+                _ => due_ns + timeout_ns,
+            }
+            if known_ns > end_ns { end_ns = known_ns }
+        }
+        // The run ends when the last outcome is known.
+        if std.sys.Clock.now() != end_ns {
+            std.test.fail_msg("script $seed: the run ended at ${std.sys.Clock.now()} ns, expected $end_ns ns")
+        }
+        if received_by(server) != calls(count) {
+            std.test.fail_msg("script $seed: the server did not receive the $count calls it should have")
+        }
+    }
+}
+
+test "every probe of 300 random scripts ends as the script says, with its exact latency" {
+    for seed in 0..300 { check_script(seed)? }
+}

@@ -1,0 +1,23 @@
+# The oracle side of the differential tests: small programs that run parts of
+# the Rust reference so the Blood implementation can be compared with them.
+#
+# This crate is not part of the Rust project. It depends on the reference by
+# path and builds into its own `target` directory, so nothing here changes the
+# reference's sources, tests, dependencies, lock file or build output.
+[package]
+name = "nfspulse-blood-harness"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "MIT"
+
+# An empty table makes this directory its own workspace, whatever the
+# manifest above it says.
+[workspace]
+
+[dependencies]
+nfspulse = { path = "../../.." }
+
+[lints.rust]
+unsafe_code = "forbid"

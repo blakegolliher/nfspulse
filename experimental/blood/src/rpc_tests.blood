@@ -1,0 +1,618 @@
+/// Tests of `nfspulse.rpc` against RFC 5531. The fixtures are written out byte by byte from
+/// sections 9 (messages) and 11 (record marking) of the RFC, with each field named beside its
+/// bytes, so they do not depend on the code under test.
+namespace nfspulse.rpc
+
+/// A NULL call to NFS version 3 with an AUTH_NONE credential, as one record.
+priv const NULL_CALL_RECORD: [u8; 44] = [
+    0x80, 0x00, 0x00, 0x28, // record mark: last fragment, 40 bytes
+    0x12, 0x34, 0x56, 0x78, // xid
+    0x00, 0x00, 0x00, 0x00, // msg_type = CALL
+    0x00, 0x00, 0x00, 0x02, // rpcvers = 2
+    0x00, 0x01, 0x86, 0xa3, // prog = 100003
+    0x00, 0x00, 0x00, 0x03, // vers = 3
+    0x00, 0x00, 0x00, 0x00, // proc = 0
+    0x00, 0x00, 0x00, 0x00, // cred.flavor = AUTH_NONE
+    0x00, 0x00, 0x00, 0x00, // cred.body length = 0
+    0x00, 0x00, 0x00, 0x00, // verf.flavor = AUTH_NONE
+    0x00, 0x00, 0x00, 0x00, // verf.body length = 0
+]
+
+/// A successful reply with no results, as a server answers a NULL call.
+priv const NULL_REPLY: [u8; 24] = [
+    0x12, 0x34, 0x56, 0x78, // xid
+    0x00, 0x00, 0x00, 0x01, // msg_type = REPLY
+    0x00, 0x00, 0x00, 0x00, // reply_stat = MSG_ACCEPTED
+    0x00, 0x00, 0x00, 0x00, // verf.flavor = AUTH_NONE
+    0x00, 0x00, 0x00, 0x00, // verf.body length = 0
+    0x00, 0x00, 0x00, 0x00, // accept_stat = SUCCESS
+]
+
+priv const NFS_NULL: Procedure = Procedure { program: 100003, version: 3, number: 0 }
+
+/// `NULL_REPLY` with one byte replaced.
+priv fn null_reply_with(at: u64, byte: u8) -> Vec<u8> {
+    let record: Vec<u8> = NULL_REPLY.to_vec()
+    record[at] = byte
+    record
+}
+
+/// The reason a reply gives for a refusal. A reply that was executed fails the test.
+priv fn refusal(record: [u8]) -> Rejection needs { std.test.Asserts } fails { Malformed } {
+    match decode_reply(record)?.verdict {
+        .Refused { why } => why,
+        .Executed { .. } => {
+            std.test.fail_msg("the reply says the call was executed")
+            Rejection.SystemError
+        },
+    }
+}
+
+/// `data` as the last fragment of a record: a mark with the flag for the last fragment, then
+/// the data.
+priv fn last_fragment(data: [u8]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_u32_be(0x8000_0000 | data.len().to_u32())
+    bytes.push_bytes(data)
+    bytes
+}
+
+/// `data` as a fragment that another fragment of the same record follows: a mark without the
+/// flag, then the data.
+priv fn earlier_fragment(data: [u8]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_u32_be(data.len().to_u32())
+    bytes.push_bytes(data)
+    bytes
+}
+
+/// The next record as bytes of its own, so a test can hold it while it asks for the one after.
+priv fn next_owned(mut a: Assembler) -> Option<Vec<u8>> fails { RecordTooLarge } {
+    match a.next()? {
+        .Some(record) => .Some(record.to_vec()),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Calls
+// ---------------------------------------------------------------------------------------------
+
+test "a NULL call with AUTH_NONE is the 44 bytes of the RFC" {
+    let out = std.bytes.Bytes.new()
+    encode_call(mut out, Xid { raw: 0x1234_5678 }, NFS_NULL, .None, b"")
+    assert out.into_vec() == NULL_CALL_RECORD
+}
+
+test "a call with AUTH_SYS and arguments" {
+    let auth = AuthSys.new(0x2a, "node1", 1000, 100)?
+    let mnt = Procedure { program: 100005, version: 3, number: 1 }
+    let out = std.bytes.Bytes.new()
+    encode_call(mut out, Xid { raw: 1 }, mnt, .Sys { auth }, b"\xde\xad\xbe\xef")
+    let expected: [u8; 76] = [
+        0x80, 0x00, 0x00, 0x48, // record mark: last fragment, 72 bytes
+        0x00, 0x00, 0x00, 0x01, // xid
+        0x00, 0x00, 0x00, 0x00, // msg_type = CALL
+        0x00, 0x00, 0x00, 0x02, // rpcvers = 2
+        0x00, 0x01, 0x86, 0xa5, // prog = 100005
+        0x00, 0x00, 0x00, 0x03, // vers = 3
+        0x00, 0x00, 0x00, 0x01, // proc = 1
+        0x00, 0x00, 0x00, 0x01, // cred.flavor = AUTH_SYS
+        0x00, 0x00, 0x00, 0x1c, // cred.body length = 28
+        0x00, 0x00, 0x00, 0x2a, //   stamp = 42
+        0x00, 0x00, 0x00, 0x05, //   machinename length = 5
+        'n', 'o', 'd', 'e', //   "node"
+        '1', 0x00, 0x00, 0x00, //   "1", then 3 bytes of padding
+        0x00, 0x00, 0x03, 0xe8, //   uid = 1000
+        0x00, 0x00, 0x00, 0x64, //   gid = 100
+        0x00, 0x00, 0x00, 0x00, //   gids count = 0
+        0x00, 0x00, 0x00, 0x00, // verf.flavor = AUTH_NONE
+        0x00, 0x00, 0x00, 0x00, // verf.body length = 0
+        0xde, 0xad, 0xbe, 0xef, // arguments
+    ]
+    assert out.into_vec() == expected
+}
+
+test "a call is appended to what the buffer holds, and its record mark counts only the call" {
+    let out = std.bytes.Bytes.new()
+    encode_call(mut out, Xid { raw: 0x1234_5678 }, NFS_NULL, .None, b"")
+    encode_call(mut out, Xid { raw: 0x1234_5678 }, NFS_NULL, .None, b"")
+    assert out.len() == 88
+    assert out.view_range(0, 44) == NULL_CALL_RECORD
+    assert out.view_range(44, 88) == NULL_CALL_RECORD
+}
+
+test "the longest machine name gives the longest credential, which is within the limit of the RFC" {
+    let name = "x".repeat(255)
+    let auth = AuthSys.new(0, name, 0, 0)?
+    let out = std.bytes.Bytes.new()
+    encode_call(mut out, Xid { raw: 0 }, NFS_NULL, .Sys { auth }, b"")
+    let r = std.bytes.Reader.new(out.view_range(4 + 24, out.len()))
+    assert nfspulse.xdr.u32(mut r)? == 1
+    // stamp, length, 255 bytes and one of padding, uid, gid, count.
+    let body = nfspulse.xdr.opaque(mut r, MAX_AUTH_BODY_LENGTH)?
+    assert body.len() == 4 + 4 + 256 + 4 + 4 + 4
+    assert body.len() <= MAX_AUTH_BODY_LENGTH
+}
+
+test "a machine name longer than the protocol allows is refused" {
+    assert (try AuthSys.new(0, "x".repeat(256), 0, 0)) == .Err(MachineNameTooLong { length: 256 })
+    let _ = AuthSys.new(0, "x".repeat(255), 0, 0)?
+}
+
+test "what encode_call writes is one record that holds every field given" (seed: u64, mut random: std.Tape) {
+    let xid = Xid { raw: random.pick(0x1_0000_0000).to_u32() }
+    let procedure = Procedure {
+        program: random.pick(0x1_0000_0000).to_u32(),
+        version: random.pick(8).to_u32(),
+        number: random.pick(32).to_u32(),
+    }
+    let name_length = random.pick(256)
+    let with_sys = random.pick(2) == 1
+    let credential = if with_sys {
+        Credential.Sys { auth: AuthSys.new(random.pick(1000).to_u32(), "h".repeat(name_length), random.pick(70000).to_u32(), random.pick(70000).to_u32())? }
+    } else {
+        Credential.None
+    }
+    // Arguments are XDR already, so their length is a multiple of four.
+    let arguments: Vec<u8> = Vec.filled(random.pick(64) * 4, 0x5a)
+    let prefix = random.pick(3) * 7
+    let out = std.bytes.Bytes.zeroed(prefix)
+    encode_call(mut out, xid, procedure, credential, arguments)
+
+    // The record mark says: last fragment, and exactly the bytes that follow it.
+    let r = std.bytes.Reader.new(out.view_range(prefix, out.len()))
+    let mark = nfspulse.xdr.u32(mut r)?
+    assert (mark & 0x8000_0000) != 0
+    assert (mark & 0x7fff_ffff).to_u64() == out.len() - prefix - 4
+    assert (out.len() - prefix) % 4 == 0
+    assert nfspulse.xdr.u32(mut r)? == xid.raw
+    assert nfspulse.xdr.u32(mut r)? == 0
+    assert nfspulse.xdr.u32(mut r)? == 2
+    assert nfspulse.xdr.u32(mut r)? == procedure.program
+    assert nfspulse.xdr.u32(mut r)? == procedure.version
+    assert nfspulse.xdr.u32(mut r)? == procedure.number
+    assert nfspulse.xdr.u32(mut r)? == (if with_sys { 1 } else { 0 })
+    let body = nfspulse.xdr.opaque(mut r, MAX_AUTH_BODY_LENGTH)?
+    assert body.len() == (if with_sys { 20 + nfspulse.xdr.padded_len(name_length) } else { 0 })
+    assert nfspulse.xdr.u32(mut r)? == 0
+    assert nfspulse.xdr.opaque(mut r, 0)?.len() == 0
+    assert r.remaining() == arguments.len()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transaction identifiers
+// ---------------------------------------------------------------------------------------------
+
+test "a sequence returns consecutive identifiers and wraps" {
+    let sequence = XidSequence.starting_at(0xffff_fffe)
+    assert sequence.allocate() == Xid { raw: 0xffff_fffe }
+    assert sequence.allocate() == Xid { raw: 0xffff_ffff }
+    assert sequence.allocate() == Xid { raw: 0 }
+    assert sequence.allocate() == Xid { raw: 1 }
+}
+
+test "the seed is the nanoseconds, the seconds and the rotated process identifier, combined" {
+    // 1_700_000_000 s and 123_456_789 ns since 1970, process 4242 (0x1092).
+    let wall = std.time.Timestamp { ns: 1_700_000_000_123_456_789 }
+    // 123_456_789 = 0x075b_cd15; 1_700_000_000 = 0x6553_f100; 0x1092 rotated by 16 = 0x1092_0000.
+    assert seed_from(wall, 4242) == 0x075b_cd15 ^ 0x6553_f100 ^ 0x1092_0000
+    // Each of the three alone changes the result.
+    assert seed_from(std.time.Timestamp { ns: wall.ns + 1 }, 4242) != seed_from(wall, 4242)
+    assert seed_from(std.time.Timestamp { ns: wall.ns + 1_000_000_000 }, 4242) != seed_from(wall, 4242)
+    assert seed_from(wall, 4243) != seed_from(wall, 4242)
+}
+
+test "the seconds of the seed keep their low 32 bits" {
+    // 2^32 + 5 seconds: the seconds contribute 5.
+    let wall = std.time.Timestamp { ns: 4_294_967_301_000_000_000 }
+    assert seed_from(wall, 0) == 5
+}
+
+test "a clock before 1970 counts as zero, and the process still varies the seed" {
+    let before = std.time.Timestamp { ns: -5_000_000_000 }
+    assert seed_from(before, 0) == 0
+    assert seed_from(before, 1) == 0x0001_0000
+}
+
+test "an identifier prints as eight hexadecimal digits" {
+    assert Xid { raw: 0x1234_5678 }.text() == "0x12345678"
+    assert Xid { raw: 0xab }.text() == "0x000000ab"
+    assert Xid { raw: 0 }.text() == "0x00000000"
+    assert Xid { raw: 0xffff_ffff }.text() == "0xffffffff"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replies
+// ---------------------------------------------------------------------------------------------
+
+test "a successful reply without results" {
+    let reply = decode_reply(NULL_REPLY)?
+    assert reply.xid == Xid { raw: 0x1234_5678 }
+    match reply.verdict {
+        .Executed { results } => assert results.len() == 0,
+        .Refused { .. } => std.test.fail_msg("the reply is a success"),
+    }
+}
+
+test "a successful reply with a verifier and results" {
+    let record: [u8; 32] = [
+        0x00, 0x00, 0x00, 0x09, // xid
+        0x00, 0x00, 0x00, 0x01, // msg_type = REPLY
+        0x00, 0x00, 0x00, 0x00, // reply_stat = MSG_ACCEPTED
+        0x00, 0x00, 0x00, 0x01, // verf.flavor = AUTH_SYS
+        0x00, 0x00, 0x00, 0x02, // verf.body length = 2
+        0xab, 0xcd, 0x00, 0x00, // verf.body, then 2 bytes of padding
+        0x00, 0x00, 0x00, 0x00, // accept_stat = SUCCESS
+        0x00, 0x00, 0x08, 0x01, // results
+    ]
+    let reply = decode_reply(record)?
+    assert reply.xid == Xid { raw: 9 }
+    match reply.verdict {
+        .Executed { results } => assert results == b"\x00\x00\x08\x01",
+        .Refused { .. } => std.test.fail_msg("the reply is a success"),
+    }
+}
+
+test "a program mismatch carries the versions the server offers" {
+    let record: [u8; 32] = [
+        0x00, 0x00, 0x00, 0x07, // xid
+        0x00, 0x00, 0x00, 0x01, // msg_type = REPLY
+        0x00, 0x00, 0x00, 0x00, // reply_stat = MSG_ACCEPTED
+        0x00, 0x00, 0x00, 0x00, // verf.flavor = AUTH_NONE
+        0x00, 0x00, 0x00, 0x00, // verf.body length = 0
+        0x00, 0x00, 0x00, 0x02, // accept_stat = PROG_MISMATCH
+        0x00, 0x00, 0x00, 0x04, // mismatch_info.low = 4
+        0x00, 0x00, 0x00, 0x04, // mismatch_info.high = 4
+    ]
+    assert decode_reply(record)?.xid == Xid { raw: 7 }
+    assert refusal(record)? == Rejection.ProgramMismatch { lowest: 4, highest: 4 }
+}
+
+test "a mismatch keeps the lowest and the highest version apart" {
+    // PROG_MISMATCH with versions 2 to 4, and RPC_MISMATCH with versions 3 to 5.
+    let program = null_reply_with(23, 2)
+    program.push_u32_be(2)
+    program.push_u32_be(4)
+    assert refusal(program)? == Rejection.ProgramMismatch { lowest: 2, highest: 4 }
+    let rpc: [u8; 24] = [
+        0x00, 0x00, 0x00, 0x08, // xid
+        0x00, 0x00, 0x00, 0x01, // msg_type = REPLY
+        0x00, 0x00, 0x00, 0x01, // reply_stat = MSG_DENIED
+        0x00, 0x00, 0x00, 0x00, // reject_stat = RPC_MISMATCH
+        0x00, 0x00, 0x00, 0x03, // mismatch_info.low = 3
+        0x00, 0x00, 0x00, 0x05, // mismatch_info.high = 5
+    ]
+    assert refusal(rpc)? == Rejection.RpcVersionMismatch { lowest: 3, highest: 5 }
+}
+
+test "each accept status without a body" {
+    // The low byte of accept_stat is byte 23.
+    assert refusal(null_reply_with(23, 1))? == Rejection.ProgramUnavailable
+    assert refusal(null_reply_with(23, 3))? == Rejection.ProcedureUnavailable
+    assert refusal(null_reply_with(23, 4))? == Rejection.GarbageArguments
+    assert refusal(null_reply_with(23, 5))? == Rejection.SystemError
+}
+
+test "an authentication error carries its status" {
+    let record: [u8; 20] = [
+        0x00, 0x00, 0x00, 0x08, // xid
+        0x00, 0x00, 0x00, 0x01, // msg_type = REPLY
+        0x00, 0x00, 0x00, 0x01, // reply_stat = MSG_DENIED
+        0x00, 0x00, 0x00, 0x01, // reject_stat = AUTH_ERROR
+        0x00, 0x00, 0x00, 0x05, // auth_stat = AUTH_TOOWEAK
+    ]
+    let why = refusal(record)?
+    assert why == Rejection.AuthenticationError { status: 5 }
+    assert why.may_need_reserved_port()
+    assert why.message().contains("AUTH_TOOWEAK")
+}
+
+test "an authentication error may need a reserved port whatever its status" {
+    // AUTH_BADCRED, AUTH_TOOWEAK, and a value that RFC 5531 does not define.
+    assert Rejection.AuthenticationError { status: 1 }.may_need_reserved_port()
+    assert Rejection.AuthenticationError { status: 5 }.may_need_reserved_port()
+    assert Rejection.AuthenticationError { status: 99 }.may_need_reserved_port()
+    assert !Rejection.ProgramUnavailable.may_need_reserved_port()
+    assert !Rejection.RpcVersionMismatch { lowest: 2, highest: 2 }.may_need_reserved_port()
+}
+
+test "each authentication status of the RFC has its name" {
+    assert Rejection.AuthenticationError { status: 1 }.message() == "the server refused the credential (AUTH_BADCRED, auth_stat 1)"
+    assert Rejection.AuthenticationError { status: 2 }.message() == "the server refused the credential (AUTH_REJECTEDCRED, auth_stat 2)"
+    assert Rejection.AuthenticationError { status: 3 }.message() == "the server refused the credential (AUTH_BADVERF, auth_stat 3)"
+    assert Rejection.AuthenticationError { status: 4 }.message() == "the server refused the credential (AUTH_REJECTEDVERF, auth_stat 4)"
+    assert Rejection.AuthenticationError { status: 5 }.message() == "the server refused the credential (AUTH_TOOWEAK, auth_stat 5)"
+    assert Rejection.AuthenticationError { status: 99 }.message() == "the server refused the credential (unknown reason, auth_stat 99)"
+}
+
+test "the other rejections say what the reference says" {
+    assert Rejection.ProgramUnavailable.message() == "the server does not offer this RPC program on this port (PROG_UNAVAIL); check the port number"
+    assert Rejection.ProgramMismatch { lowest: 2, highest: 4 }.message() == "the server offers this RPC program only in versions 2 to 4 (PROG_MISMATCH); nfspulse needs NFS version 3 and MOUNT version 3"
+    assert Rejection.ProcedureUnavailable.message() == "the server does not implement this procedure (PROC_UNAVAIL)"
+    assert Rejection.GarbageArguments.message() == "the server could not decode the request (GARBAGE_ARGS); this is a bug in nfspulse or in the server"
+    assert Rejection.SystemError.message() == "the server reported an internal failure (SYSTEM_ERR); check the server's log"
+    assert Rejection.RpcVersionMismatch { lowest: 3, highest: 4 }.message() == "the server speaks RPC versions 3 to 4, not version 2 (RPC_MISMATCH); it is probably not an NFS server"
+}
+
+test "an RPC version mismatch carries the versions the server speaks" {
+    let record: [u8; 24] = [
+        0x00, 0x00, 0x00, 0x08, // xid
+        0x00, 0x00, 0x00, 0x01, // msg_type = REPLY
+        0x00, 0x00, 0x00, 0x01, // reply_stat = MSG_DENIED
+        0x00, 0x00, 0x00, 0x00, // reject_stat = RPC_MISMATCH
+        0x00, 0x00, 0x00, 0x03, // mismatch_info.low = 3
+        0x00, 0x00, 0x00, 0x04, // mismatch_info.high = 4
+    ]
+    assert refusal(record)? == Rejection.RpcVersionMismatch { lowest: 3, highest: 4 }
+}
+
+test "a reply cut short at any point is truncated" {
+    for length in 0..24 {
+        let cut: Vec<u8> = NULL_REPLY.to_vec()
+        cut.truncate(length)
+        // Every field of this reply is four bytes, so the field that is cut needs four and has
+        // what is left of the last whole word.
+        let outcome = try decode_reply(cut)
+        assert outcome.is_err()
+        match outcome {
+            .Err(.Xdr { cause: .Truncated { needed, available } }) => assert needed == 4 && available == length % 4,
+            _ => std.test.fail_msg("a reply cut to $length bytes was not refused as truncated"),
+        }
+    }
+}
+
+test "a call where a reply is expected is refused" {
+    // Everything after the record mark of a call is a call message.
+    let call: Vec<u8> = NULL_CALL_RECORD.to_vec()
+    let outcome = try decode_reply(call[4..44])
+    assert outcome.is_err()
+    match outcome {
+        .Err(e) => assert e == Malformed.NotAReply { message_type: 0 },
+        .Ok(_) => (),
+    }
+}
+
+test "a discriminant the RFC does not define is refused, and the error names the field" {
+    // The low bytes of reply_stat and accept_stat are bytes 11 and 23.
+    match try decode_reply(null_reply_with(11, 2)) {
+        .Err(e) => {
+            assert e == Malformed.UnknownDiscriminant { union: .ReplyStat, value: 2 }
+            assert e.message() == "malformed RPC reply: reply_stat has the undefined value 2"
+        },
+        .Ok(_) => std.test.fail_msg("reply_stat 2 was accepted"),
+    }
+    match try decode_reply(null_reply_with(23, 6)) {
+        .Err(e) => {
+            assert e == Malformed.UnknownDiscriminant { union: .AcceptStat, value: 6 }
+            assert e.message() == "malformed RPC reply: accept_stat has the undefined value 6"
+        },
+        .Ok(_) => std.test.fail_msg("accept_stat 6 was accepted"),
+    }
+    let denied: [u8; 16] = [
+        0x00, 0x00, 0x00, 0x08, // xid
+        0x00, 0x00, 0x00, 0x01, // msg_type = REPLY
+        0x00, 0x00, 0x00, 0x01, // reply_stat = MSG_DENIED
+        0x00, 0x00, 0x00, 0x02, // reject_stat = 2, which is not defined
+    ]
+    match try decode_reply(denied) {
+        .Err(e) => {
+            assert e == Malformed.UnknownDiscriminant { union: .RejectStat, value: 2 }
+            assert e.message() == "malformed RPC reply: reject_stat has the undefined value 2"
+        },
+        .Ok(_) => std.test.fail_msg("reject_stat 2 was accepted"),
+    }
+}
+
+test "a verifier longer than opaque_auth allows is refused" {
+    // verf.body length = 401 (0x0191), one more than the RFC allows.
+    let record = null_reply_with(18, 0x01)
+    record[19] = 0x91
+    match try decode_reply(record) {
+        .Err(e) => {
+            assert e == Malformed.Xdr { cause: .TooLong { length: 401, maximum: 400 } }
+            assert e.message() == "malformed RPC reply: a field claims 401 bytes but the protocol allows at most 400"
+        },
+        .Ok(_) => std.test.fail_msg("a verifier of 401 bytes was accepted"),
+    }
+}
+
+test "bytes after a rejection are refused" {
+    let record: [u8; 24] = [
+        0x00, 0x00, 0x00, 0x08, // xid
+        0x00, 0x00, 0x00, 0x01, // msg_type = REPLY
+        0x00, 0x00, 0x00, 0x01, // reply_stat = MSG_DENIED
+        0x00, 0x00, 0x00, 0x01, // reject_stat = AUTH_ERROR
+        0x00, 0x00, 0x00, 0x05, // auth_stat = AUTH_TOOWEAK
+        0x00, 0x00, 0x00, 0x00, // not part of the message
+    ]
+    match try decode_reply(record) {
+        .Err(e) => assert e == Malformed.Xdr { cause: .TrailingBytes { count: 4 } },
+        .Ok(_) => std.test.fail_msg("trailing bytes were accepted"),
+    }
+    // The same after an accepted reply that was not executed.
+    let unavailable = null_reply_with(23, 1)
+    unavailable.push_u32_be(0)
+    match try decode_reply(unavailable) {
+        .Err(e) => assert e == Malformed.Xdr { cause: .TrailingBytes { count: 4 } },
+        .Ok(_) => std.test.fail_msg("trailing bytes were accepted"),
+    }
+}
+
+test "the message for a reply that is not one says which type it had" {
+    assert Malformed.NotAReply { message_type: 0 }.message() == "malformed RPC reply: message type 0 is not a reply"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------------------------
+
+test "a record delivered in one piece" {
+    let a = Assembler.new()
+    a.extend(last_fragment(NULL_REPLY))
+    assert next_owned(mut a)? == .Some(NULL_REPLY.to_vec())
+    assert next_owned(mut a)? == .None
+    assert a.buffered() == 0
+}
+
+test "a record delivered one byte at a time appears with its last byte" {
+    let stream = last_fragment(NULL_REPLY)
+    let a = Assembler.new()
+    for index in 0..stream.len() {
+        a.extend(stream[index..index + 1])
+        let record = next_owned(mut a)?
+        if index + 1 < stream.len() {
+            assert record == .None
+        } else {
+            assert record == .Some(NULL_REPLY.to_vec())
+        }
+    }
+}
+
+test "a record split into several fragments, one of them empty" {
+    let stream: [u8; 17] = [
+        0x00, 0x00, 0x00, 0x03, // record mark: not last, 3 bytes
+        0x01, 0x02, 0x03,
+        0x00, 0x00, 0x00, 0x00, // record mark: not last, 0 bytes
+        0x80, 0x00, 0x00, 0x02, // record mark: last fragment, 2 bytes
+        0x04, 0x05,
+    ]
+    let a = Assembler.new()
+    a.extend(stream)
+    assert next_owned(mut a)? == .Some([1, 2, 3, 4, 5])
+    assert next_owned(mut a)? == .None
+}
+
+test "several records from one read, and the start of another" {
+    let stream = last_fragment([1, 1])
+    stream.push_bytes(last_fragment([2, 2, 2]))
+    stream.push_bytes(last_fragment(b""))
+    // The start of a fourth record, which is still incomplete.
+    stream.push_bytes([0x80, 0x00])
+    let a = Assembler.new()
+    a.extend(stream)
+    assert next_owned(mut a)? == .Some([1, 1])
+    assert next_owned(mut a)? == .Some([2, 2, 2])
+    assert next_owned(mut a)? == .Some([])
+    assert next_owned(mut a)? == .None
+    assert a.buffered() == 2
+}
+
+test "a record that was lent out does not leak into the next one" {
+    let a = Assembler.new()
+    a.extend(last_fragment([9, 9, 9, 9]))
+    assert next_owned(mut a)? == .Some([9, 9, 9, 9])
+    // The next record arrives in two fragments, so it is built up in the buffer that held the
+    // first one.
+    a.extend(earlier_fragment([1]))
+    assert next_owned(mut a)? == .None
+    a.extend(last_fragment([2]))
+    assert next_owned(mut a)? == .Some([1, 2])
+}
+
+test "an oversized fragment is refused from its mark alone" {
+    let a = Assembler.new()
+    // Last fragment, 64 KiB + 1 bytes. None of the data has arrived.
+    a.extend([0x80, 0x01, 0x00, 0x01])
+    assert (try next_owned(mut a)) == .Err(RecordTooLarge { size: MAX_RECORD_SIZE + 1 })
+}
+
+test "a record of exactly the maximum size is accepted" {
+    let data: Vec<u8> = Vec.filled(MAX_RECORD_SIZE, 0x5a)
+    let a = Assembler.new()
+    a.extend(last_fragment(data))
+    assert next_owned(mut a)? == .Some(data)
+}
+
+test "fragments that add up to an oversized record are refused" {
+    let half: Vec<u8> = Vec.filled(MAX_RECORD_SIZE / 2, 0)
+    let a = Assembler.new()
+    a.extend(earlier_fragment(half))
+    a.extend(earlier_fragment(half))
+    assert next_owned(mut a)? == .None
+    // One more byte takes the record over the limit.
+    a.extend([0x80, 0x00, 0x00, 0x01])
+    assert (try next_owned(mut a)) == .Err(RecordTooLarge { size: MAX_RECORD_SIZE + 1 })
+}
+
+test "the largest length a record mark can hold is refused without arithmetic going wrong" {
+    let a = Assembler.new()
+    a.extend(earlier_fragment([7]))
+    a.extend([0x7f, 0xff, 0xff, 0xff])
+    assert (try next_owned(mut a)) == .Err(RecordTooLarge { size: 1 + 0x7fff_ffff })
+}
+
+test "text from a server that is not RPC is refused" {
+    // "HTTP" read as a record mark is a fragment of over a gigabyte.
+    let a = Assembler.new()
+    a.extend(b"HTTP/1.1 400 Bad Request\r\n")
+    match try next_owned(mut a) {
+        .Err(e) => {
+            assert e.size > MAX_RECORD_SIZE
+            assert e.message().contains("check that the port belongs to an NFS server")
+        },
+        .Ok(_) => std.test.fail_msg("text was taken for a record"),
+    }
+}
+
+test "records come out the same however the stream is cut into reads" (seed: u64, mut random: std.Tape) {
+    // Build a stream of records, each split into fragments at random, then feed it in pieces of
+    // random size. The records that come out must be the ones that went in, in order.
+    let stream: Vec<u8> = []
+    let records: Vec<Vec<u8>> = []
+    for index in 0..(1 + random.pick(5)) {
+        let record: Vec<u8> = Vec.filled(random.pick(40), (index + 1).to_u8())
+        // Up to three fragments that are not the last, of any length, the empty one included.
+        // The loop is bounded whatever the numbers are: when a test fails, the runner looks for
+        // a simpler failing case and tries tapes that are all zeros.
+        let at = 0u64
+        for _ in 0..random.pick(4) {
+            let piece = random.pick(record.len() - at + 1)
+            stream.push_bytes(earlier_fragment(record[at..at + piece]))
+            at += piece
+        }
+        stream.push_bytes(last_fragment(record[at..record.len()]))
+        records.push(record)
+    }
+    let a = Assembler.new()
+    let seen: Vec<Vec<u8>> = []
+    let fed = 0u64
+    while fed < stream.len() {
+        let piece = 1 + random.pick(stream.len() - fed)
+        a.extend(stream[fed..fed + piece])
+        fed += piece
+        loop {
+            let .Some(record) = next_owned(mut a)? else { break }
+            seen.push(record)
+            continue
+        }
+    }
+    assert seen == records
+    assert a.buffered() == 0
+}
+
+test "no bytes make the decoder or the assembler do anything but answer or refuse" (seed: u64, mut random: std.Tape) {
+    // Mostly small values, so that lengths and discriminants are often plausible and decoding
+    // gets past the first field. A trap would end the test run.
+    let length = random.pick(96)
+    let bytes: Vec<u8> = Vec.with_capacity(length)
+    for _ in 0..length {
+        let byte = if random.pick(4) == 0 { random.pick(256) } else { random.pick(3) }
+        bytes.push(byte.to_u8())
+    }
+    let _ = try decode_reply(bytes)
+    let a = Assembler.new()
+    a.extend(bytes)
+    let total = 0u64
+    loop {
+        match try next_owned(mut a) {
+            .Ok(.Some(record)) => {
+                total += record.len()
+                continue
+            },
+            _ => break,
+        }
+    }
+    // What came out is no more than what went in.
+    assert total <= length
+}

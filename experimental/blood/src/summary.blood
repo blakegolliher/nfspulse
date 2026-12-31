@@ -1,0 +1,145 @@
+/// The summary that a counted run prints.
+///
+/// This milestone has one row, for the NULL probes of one endpoint. The row has the columns of
+/// the reference's summary in the same widths, so the two can be read by the same eye and the
+/// same script. The handshake row, the layers and the reference's latency histograms come with
+/// milestones 2 and 4. Until then the percentiles here are exact: each is the value at its rank
+/// among the answered probes, where the reference reads them off a histogram.
+namespace nfspulse.summary
+
+/// Text for a figure that does not exist, such as a latency when no probe was answered.
+priv const NOT_AVAILABLE: str = "n/a"
+
+/// Width of the first column, which holds the name of the probe.
+priv const LABEL_WIDTH: u64 = 10
+
+/// Width of a column that holds a count.
+priv const COUNT_WIDTH: u64 = 8
+
+/// Width of a column that holds a latency: room for "60000.000".
+priv const LATENCY_WIDTH: u64 = 10
+
+/// Fewest answered probes for which the 99.9th percentile is shown. Below that, the slowest
+/// 0.1% is fewer than ten probes, and a figure built on so few says little.
+priv const MIN_ANSWERS_FOR_P999: u64 = 10000
+
+/// What the probes of one kind came to.
+pub struct Tally {
+    /// Number of probes that have an outcome.
+    probes: u64
+    /// Number of probes lost. They are in none of the latencies.
+    lost: u64
+    /// Number of probes the server answered with a refusal or an error.
+    error_replies: u64
+    /// Number of probes sent more than a millisecond behind their schedule, or not sent at all
+    /// because the client was too far behind.
+    late_sends: u64
+    /// The latencies of the answered probes in nanoseconds, in rising order.
+    priv latencies: Vec<u64>
+}
+
+/// Counts the outcomes in `samples`.
+pub fn Tally.of(samples: [nfspulse.prober.Sample]) -> Tally {
+    let tally = Tally { probes: 0, lost: 0, error_replies: 0, late_sends: 0, latencies: Vec.with_capacity(samples.len()) }
+    for sample in samples {
+        tally.probes += 1
+        if sample.sent_late { tally.late_sends += 1 }
+        match sample.outcome {
+            .Answered { latency_ns } => tally.latencies.push(latency_ns),
+            .Lost => tally.lost += 1,
+            .ErrorReply { .. } => tally.error_replies += 1,
+        }
+    }
+    tally.latencies.sort()
+    tally
+}
+
+/// Number of probes answered within the timeout.
+pub fn Tally.answered(t: Tally) -> u64 {
+    t.latencies.len()
+}
+
+/// The lowest latency, or `None` if no probe was answered.
+pub fn Tally.fastest(t: Tally) -> Option<u64> {
+    if t.latencies.len() == 0 { return .None }
+    .Some(t.latencies[0])
+}
+
+/// The highest latency, or `None` if no probe was answered.
+pub fn Tally.slowest(t: Tally) -> Option<u64> {
+    if t.latencies.len() == 0 { return .None }
+    .Some(t.latencies[t.latencies.len() - 1])
+}
+
+/// The latency that `per_mille` thousandths of the answered probes did not exceed, by the
+/// nearest-rank rule: the value at rank `ceil(n * per_mille / 1000)`, counted from one. With
+/// two values the median is the lower one. `None` if no probe was answered.
+pub fn Tally.percentile(t: Tally, per_mille: u64) -> Option<u64>
+    requires per_mille <= 1000
+{
+    let count = t.latencies.len()
+    if count == 0 { return .None }
+    let rank = (count * per_mille + 999) / 1000
+    .Some(t.latencies[if rank == 0 { 0 } else { rank - 1 }])
+}
+
+/// A latency in milliseconds with three decimals, rounded to the nearest microsecond with a
+/// half rounded up, or "n/a".
+pub fn milliseconds(latency_ns: Option<u64>) -> str {
+    let .Some(ns) = latency_ns else { return NOT_AVAILABLE }
+    let microseconds = (ns + 500) / 1000
+    let whole = microseconds / 1000
+    let thousandths = microseconds % 1000
+    let zeros = if thousandths < 10 { "00" } else if thousandths < 100 { "0" } else { "" }
+    "$whole.$zeros$thousandths"
+}
+
+/// `text` moved to the right edge of a column `width` cells wide. Longer text is printed in
+/// full and shifts the rest of its row.
+priv fn right(text: str, width: u64) -> str {
+    if text.len() >= width { return text.clone() }
+    "${std.text.repeat(" ", width - text.len())}$text"
+}
+
+/// `text` at the left edge of a column `width` cells wide.
+priv fn left(text: str, width: u64) -> str {
+    if text.len() >= width { return text.clone() }
+    "$text${std.text.repeat(" ", width - text.len())}"
+}
+
+/// The line above the rows, which names the columns.
+pub fn heading() -> str {
+    let line = "  ${left("probe", LABEL_WIDTH)}"
+    for name in ["probes", "lost", "errors", "late"] { line = "$line${right(name, COUNT_WIDTH)}" }
+    for name in ["min", "p50", "p90", "p99", "p99.9", "max"] { line = "$line${right(name, LATENCY_WIDTH)}" }
+    line
+}
+
+/// The row of one kind of probe.
+pub fn row(name: str, t: Tally) -> str {
+    let p999: Option<u64> = if t.answered() < MIN_ANSWERS_FOR_P999 { .None } else { t.percentile(999) }
+    let line = "  ${left(name, LABEL_WIDTH)}"
+    for count in [t.probes, t.lost, t.error_replies, t.late_sends] { line = "$line${right("$count", COUNT_WIDTH)}" }
+    for latency in [t.fastest(), t.percentile(500), t.percentile(900), t.percentile(990), p999, t.slowest()] {
+        line = "$line${right(milliseconds(latency), LATENCY_WIDTH)}"
+    }
+    line
+}
+
+/// The whole summary of a run that probed the endpoint `label`.
+pub fn render(label: str, interval_ms: u64, timeout_ms: u64, t: Tally) -> str {
+    "nfspulse summary: NFSv3 over TCP, interval $interval_ms ms, timeout $timeout_ms ms
+Experimental Blood build, milestone 1 of 7: NULL probes on one connection.
+
+$label
+${heading()}
+${row("null", t)}
+
+Latencies are in milliseconds and cover answered probes only.
+'late' counts probes sent more than 1 ms behind schedule, which means the
+client was short of CPU. A probe further behind than the timeout is not
+sent: it counts as lost and as late.
+This build has no handshake probe yet, so it shows no layers. Its
+percentiles are exact, where the reference reads them off a histogram.
+"
+}

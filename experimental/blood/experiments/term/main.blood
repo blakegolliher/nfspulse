@@ -1,0 +1,6 @@
+namespace exp.term
+
+/// Nothing to run: the experiment is the test beside this file.
+pub fn main() -> u8 {
+    0
+}

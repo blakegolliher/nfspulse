@@ -1,0 +1,69 @@
+/// Experiment: tasks, a channel between them, and how long a message takes to cross threads.
+///
+/// The Rust reference runs two threads per endpoint and sends every sample to the main thread
+/// over a channel. This program measures what that hand-over costs in Blood: a task stamps a
+/// message with the time and sends it; the main task receives it and reads the clock. It also
+/// measures how late `std.tasks.sleep` wakes a task that waits for a moment fixed in advance,
+/// which is what a prober running as a pool task would do between probes.
+///
+///   blood run exp.tasks.main
+namespace exp.tasks
+
+priv const MESSAGES: u64 = 500
+priv const INTERVAL_NS: u64 = 2_000_000
+
+/// Sends the time `MESSAGES` times, one every `INTERVAL_NS` on a timetable fixed at the start, and
+/// returns how late each wake-up was.
+pub fn ticker(ch: std.sync.Channel<u64>) -> Vec<u64> needs { std.tasks.Tasks } {
+    let late: Vec<u64> = Vec.with_capacity(MESSAGES)
+    let start = std.perf.now_ns() + INTERVAL_NS
+    for n in 0..MESSAGES {
+        let due = start + n * INTERVAL_NS
+        loop {
+            let now = std.perf.now_ns()
+            if now >= due {
+                late.push(now - due)
+                break
+            }
+            // A cancelled scope ends the wait; the loop then ends with the channel closed.
+            std.tasks.sleep(std.time.Duration { ns: (due - now).to_i64() }) catch { std.tasks.Cancelled {} => return late }
+            continue
+        }
+        if ch.send(std.perf.now_ns()) is .Err(_) { return late }
+    }
+    late
+}
+
+priv fn at(sorted: Vec<u64>, permille: u64) -> u64 {
+    if sorted.len() == 0 { return 0 }
+    sorted[(sorted.len() - 1) * permille / 1000]
+}
+
+priv fn line(name: str, mut samples: Vec<u64>) -> str {
+    samples.sort()
+    "$name  min ${at(samples, 0) / 1000} us  median ${at(samples, 500) / 1000} us  p99 ${at(samples, 990) / 1000} us  max ${at(samples, 1000) / 1000} us\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        let ch = std.sync.Channel.unbounded<u64>()
+        let hops: Vec<u64> = Vec.with_capacity(MESSAGES)
+        let late = scope {
+            let t = fork { ticker(ch) }
+            for _ in 0..MESSAGES {
+                let stamp = try { ch.recv()? } catch { std.sync.ChannelClosed {} => break }
+                hops.push(std.perf.now_ns() - stamp)
+            }
+            std.tasks.Task.join_ok(move t)
+        }
+        std.sync.Channel.release(move ch)
+        try {
+            std.sys.Stdio.write_out("width ${std.tasks.Tasks.width()}\n")?
+            std.sys.Stdio.write_out(line("task sleep wakes late       ", mut late))?
+            std.sys.Stdio.write_out(line("channel hop to another thread", mut hops))?
+            0
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => 1,
+        }
+    }
+}

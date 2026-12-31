@@ -1,0 +1,103 @@
+/// XDR, the External Data Representation of RFC 4506.
+///
+/// Every ONC RPC message is a sequence of XDR items. Each item takes a multiple of four bytes and
+/// integers are big-endian. Blood's standard library already writes and reads big-endian integers
+/// (`Bytes.push_u32_be`, `std.bytes.Reader`), so this file adds only what XDR adds to them:
+/// padding, lengths checked against a limit, and failures that say what was wrong.
+///
+/// Writing appends to a `std.bytes.Bytes` the caller owns, so a message is built in one buffer
+/// that is used again for the next message. Reading goes through a `std.bytes.Reader` over
+/// bytes the caller lends, and what is read out of it is a view of those bytes, not a copy. Such a
+/// view lives as long as the reader it came through. A function that returns part of its input
+/// therefore cuts the part from the input itself, at the reader's position (`r.pos()`).
+///
+/// The input of the reading functions is untrusted. Each length is checked against the caller's
+/// limit and against the bytes that are really there before it is used, and a bad input fails
+/// with an `Error`; it never traps.
+///
+/// Only the kinds of item that nfspulse needs are here.
+namespace nfspulse.xdr
+
+/// Size in bytes of the basic XDR block (RFC 4506 section 3). Every item is padded with zero
+/// bytes to a multiple of it.
+pub const BLOCK: u64 = 4
+
+/// Why a sequence of bytes could not be read as XDR. All counts are in bytes.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// The input ended in the middle of an item that needed `needed` bytes.
+    Truncated { needed: u64, available: u64 }
+    /// A length field was larger than the protocol allows for that item.
+    TooLong { length: u64, maximum: u64 }
+    /// Bytes were left over after the last item of the message.
+    TrailingBytes { count: u64 }
+}
+
+/// What went wrong, in the words the Rust reference uses.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Truncated { needed, available } => "the message ends early: an item needs $needed bytes but only $available remain",
+        .TooLong { length, maximum } => "a field claims $length bytes but the protocol allows at most $maximum",
+        .TrailingBytes { count } => "the message has $count unexpected bytes after its last field",
+    }
+}
+
+/// `length` rounded up to a multiple of `BLOCK`: the room an item of `length` bytes takes.
+/// A `length` that came off the wire is below 2^32, so the sum cannot overflow 64 bits.
+pub fn padded_len(length: u64) -> u64 requires length <= std.u64.MAX - BLOCK {
+    (length + (BLOCK - 1)) / BLOCK * BLOCK
+}
+
+/// Appends variable-length opaque data (RFC 4506 section 4.10): the length as an unsigned
+/// integer, the bytes, then zero bytes up to the next multiple of four. A string (section 4.11)
+/// is the same on the wire, so this writes strings as well.
+///
+/// The length field has 32 bits. Every field nfspulse sends has a protocol limit of at most a few
+/// kilobytes that is checked before encoding, which is what the contract states.
+pub fn put_opaque(mut out: std.bytes.Bytes, data: [u8]) requires data.len() <= std.u32.MAX.to_u64() {
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(data)
+    out.resize(out.len() + (padded_len(data.len()) - data.len()), 0)
+}
+
+/// Reads an unsigned 32-bit integer (RFC 4506 section 4.2).
+pub fn u32(mut r: std.bytes.Reader) -> u32 fails { Error } {
+    let .Some(value) = r.u32_be() else {
+        fail Error.Truncated { needed: 4, available: r.remaining() }
+    }
+    value
+}
+
+/// Reads an unsigned 64-bit integer, which XDR calls an unsigned hyper (RFC 4506 section 4.5).
+pub fn u64(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let .Some(value) = r.u64_be() else {
+        fail Error.Truncated { needed: 8, available: r.remaining() }
+    }
+    value
+}
+
+/// Reads variable-length opaque data (RFC 4506 section 4.10) and returns a view of its bytes
+/// without their padding.
+///
+/// The length is checked against `maximum` before anything else, so a hostile length field
+/// cannot make the caller reserve or scan a large buffer. The padding bytes must be there, but
+/// their value is not looked at: a pad byte that is not zero does no harm.
+pub fn opaque(mut r: std.bytes.Reader, maximum: u64) -> [u8] fails { Error } {
+    let length = u32(mut r)?.to_u64()
+    if length > maximum {
+        fail Error.TooLong { length, maximum }
+    }
+    let padded = padded_len(length)
+    let .Some(data_and_padding) = r.take(padded) else {
+        fail Error.Truncated { needed: padded, available: r.remaining() }
+    }
+    data_and_padding[0..length]
+}
+
+/// Checks that every byte has been read. Bytes left over mean that the message is not of the
+/// type the caller read it as.
+pub fn finish(r: std.bytes.Reader) fails { Error } {
+    if r.remaining() != 0 {
+        fail Error.TrailingBytes { count: r.remaining() }
+    }
+}

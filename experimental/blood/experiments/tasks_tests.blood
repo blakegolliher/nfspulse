@@ -1,0 +1,75 @@
+/// Experiment: structured concurrency and cancellation.
+namespace exp.tasks
+
+/// Counts what it receives until the channel closes or its scope is cancelled.
+priv fn count_until_stopped(ch: std.sync.Channel<u64>) -> u64 needs { std.tasks.Tasks } {
+    loop (seen: u64 = 0) {
+        let _ = try { ch.recv()? } catch { std.sync.ChannelClosed {} => break seen }
+        continue(seen + 1)
+    }
+}
+
+test "a scope joins its tasks, and each task's result comes back" {
+    provide { std.tasks.PoolTasks } {
+        let ch = std.sync.Channel.unbounded<u64>()
+        let seen = scope {
+            let t = fork { count_until_stopped(ch) }
+            for i in 0..10 { let _ = ch.send(i) }
+            ch.close()
+            std.tasks.Task.join_ok(move t)
+        }
+        assert seen == 10
+        std.sync.Channel.release(move ch)
+    }
+}
+
+test "cancelling a scope wakes a task that waits on a channel nobody writes to" {
+    provide { std.tasks.PoolTasks } {
+        let ch = std.sync.Channel.unbounded<u64>()
+        let before = std.perf.now_ns()
+        let seen = scope {
+            let t = fork { count_until_stopped(ch) }
+            let _ = ch.send(1)
+            // Give the task time to block in `recv`, then cancel instead of closing.
+            std.tasks.sleep(std.time.millis(20)) catch { std.tasks.Cancelled {} => () }
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move t)
+        }
+        let took = std.perf.now_ns() - before
+        assert seen == 1
+        // The join returned because of the cancellation, not because anything timed out.
+        assert took < 2_000_000_000
+        std.sync.Channel.release(move ch)
+    }
+}
+
+test "a deadline cancels the work under it and says so" {
+    provide { std.tasks.PoolTasks } {
+        let ch = std.sync.Channel.unbounded<u64>()
+        let before = std.perf.now_ns()
+        let outcome = try {
+            with_timeout(std.time.millis(50)) { count_until_stopped(ch) }
+        } catch {
+            std.tasks.Timeout {} => 999,
+        }
+        let took = std.perf.now_ns() - before
+        assert outcome == 999
+        assert took >= 50_000_000
+        assert took < 2_000_000_000
+        std.sync.Channel.release(move ch)
+    }
+}
+
+test "two tasks that sleep overlap instead of running one after the other" {
+    provide { std.tasks.PoolTasks } {
+        let before = std.perf.now_ns()
+        let (a, b) = all {
+            { std.tasks.sleep(std.time.millis(100)) catch { std.tasks.Cancelled {} => () }; 1u64 },
+            { std.tasks.sleep(std.time.millis(100)) catch { std.tasks.Cancelled {} => () }; 2u64 },
+        }
+        let took = std.perf.now_ns() - before
+        assert a + b == 3
+        assert took >= 100_000_000
+        assert took < 190_000_000
+    }
+}

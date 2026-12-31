@@ -1,0 +1,173 @@
+/// Tests of `nfspulse.options`.
+///
+/// The expected texts are what the reference prints (commit 49cb3c1, `nfspulse --help` and the
+/// refused command lines named in each test), copied here character for character.
+/// `scripts/compare-cli.sh` makes the same comparison against the reference program itself.
+namespace nfspulse.options
+
+/// What a command line is answered with when it is not carried out: the text and the status.
+priv fn answer(arguments: Vec<str>) -> (str, u8) {
+    try {
+        let _ = parse(arguments)?
+        ("", 255)
+    } catch {
+        usage => (usage.message.clone(), usage.code),
+    }
+}
+
+test "the defaults match the documentation" {
+    let options = parse(["vip1"])?
+    assert options == Options {
+        export: .None,
+        interval_ms: 100,
+        timeout_ms: 2000,
+        count: .None,
+        json: false,
+        port: 2049,
+        mount_port: .None,
+        reserved_port: false,
+        targets: ["vip1"],
+    }
+}
+
+test "every option and several targets are accepted" {
+    let options = parse(["--interval", "20", "--timeout", "500", "--count", "100", "--port", "12049", "--export", "/data", "--mount-port", "20048", "--reserved-port", "--json", "vip1", "vip2"])?
+    assert options == Options {
+        export: .Some("/data"),
+        interval_ms: 20,
+        timeout_ms: 500,
+        count: .Some(100),
+        json: true,
+        port: 12049,
+        mount_port: .Some(20048),
+        reserved_port: true,
+        targets: ["vip1", "vip2"],
+    }
+}
+
+test "an option takes its value after an equals sign too, and options may follow targets" {
+    let options = parse(["vip1", "--count=3", "--interval=10", "--port=1"])?
+    assert options.count == .Some(3)
+    assert options.interval_ms == 10
+    assert options.port == 1
+    assert options.targets == ["vip1"]
+}
+
+test "the bounds of the interval and the timeout are accepted, and one beyond is not" {
+    assert parse(["--interval", "1", "x"])?.interval_ms == 1
+    assert parse(["--interval", "1000", "x"])?.interval_ms == 1000
+    assert parse(["--timeout", "1", "x"])?.timeout_ms == 1
+    assert parse(["--timeout", "60000", "x"])?.timeout_ms == 60000
+    let interval = "must be a whole number of milliseconds from 1 to 1000"
+    let timeout = "must be a whole number of milliseconds from 1 to 60000"
+    for bad in ["0", "1001", "1.5", "-1", "abc", "", " 5", "5ms", "99999999999999999999"] {
+        assert answer(["--interval=$bad", "x"]) == ("error: invalid value '$bad' for '--interval <MS>': $interval\n\nFor more information, try '--help'.\n", 2)
+        if bad != "1001" {
+            assert answer(["--timeout=$bad", "x"]) == ("error: invalid value '$bad' for '--timeout <MS>': $timeout\n\nFor more information, try '--help'.\n", 2)
+        }
+    }
+    assert answer(["--timeout", "60001", "x"]).0 == "error: invalid value '60001' for '--timeout <MS>': $timeout\n\nFor more information, try '--help'.\n"
+}
+
+test "a number may carry a plus sign, as in the reference" {
+    assert parse(["--interval", "+5", "--timeout", "+7", "--count", "+3", "--port", "+9", "x"])? == Options {
+        export: .None,
+        interval_ms: 5,
+        timeout_ms: 7,
+        count: .Some(3),
+        json: false,
+        port: 9,
+        mount_port: .None,
+        reserved_port: false,
+        targets: ["x"],
+    }
+}
+
+test "a count is a whole number of at least one" {
+    assert parse(["--count", "1", "x"])?.count == .Some(1)
+    assert parse(["--count", "18446744073709551615", "x"])?.count == .Some(18446744073709551615)
+    let tail = "\n\nFor more information, try '--help'.\n"
+    assert answer(["--count", "0", "x"]) == ("error: invalid value '0' for '--count <N>': 0 is not in 1..18446744073709551615$tail", 2)
+    assert answer(["--count", "abc", "x"]) == ("error: invalid value 'abc' for '--count <N>': invalid digit found in string$tail", 2)
+    assert answer(["--count", "", "x"]) == ("error: invalid value '' for '--count <N>': cannot parse integer from empty string$tail", 2)
+    assert answer(["--count", "99999999999999999999", "x"]) == ("error: invalid value '99999999999999999999' for '--count <N>': number too large to fit in target type$tail", 2)
+    assert answer(["--count"]) == ("error: a value is required for '--count <N>' but none was supplied$tail", 2)
+}
+
+test "a port is within 16 bits, and the MOUNT port is not zero" {
+    assert parse(["--port", "0", "x"])?.port == 0
+    assert parse(["--port", "65535", "x"])?.port == 65535
+    assert parse(["--export", "/x", "--mount-port", "1", "y"])?.mount_port == .Some(1)
+    assert parse(["--export", "/x", "--mount-port", "65535", "y"])?.mount_port == .Some(65535)
+    let tail = "\n\nFor more information, try '--help'.\n"
+    assert answer(["--port", "70000", "x"]) == ("error: invalid value '70000' for '--port <PORT>': 70000 is not in 0..=65535$tail", 2)
+    assert answer(["--port=-1", "x"]) == ("error: invalid value '-1' for '--port <PORT>': -1 is not in 0..=65535$tail", 2)
+    assert answer(["--port", "abc", "x"]) == ("error: invalid value 'abc' for '--port <PORT>': invalid digit found in string$tail", 2)
+    assert answer(["--mount-port", "0", "--export", "/x", "y"]) == ("error: invalid value '0' for '--mount-port <PORT>': 0 is not in 1..=65535$tail", 2)
+    assert answer(["--mount-port", "65536", "--export", "/x", "y"]) == ("error: invalid value '65536' for '--mount-port <PORT>': 65536 is not in 1..=65535$tail", 2)
+}
+
+test "the MOUNT port needs an export" {
+    let (text, code) = answer(["--mount-port", "20048", "vip1"])
+    assert code == 2
+    assert text.contains("--mount-port <PORT>") && text.contains("--export <PATH>")
+    let _ = parse(["--mount-port", "20048", "--export", "/data", "vip1"])?
+}
+
+test "at least one target is required" {
+    assert answer([]) == ("error: the following required arguments were not provided:\n  <TARGET>...\n\nUsage: nfspulse <TARGET>...\n\nFor more information, try '--help'.\n", 2)
+    assert answer(["--count", "3"]).1 == 2
+}
+
+test "an option or a flag is given once" {
+    let usage = "\n\nUsage: nfspulse [OPTIONS] <TARGET>...\n\nFor more information, try '--help'.\n"
+    assert answer(["--count", "1", "--count", "2", "x"]) == ("error: the argument '--count <N>' cannot be used multiple times$usage", 2)
+    assert answer(["--json", "--json", "x"]) == ("error: the argument '--json' cannot be used multiple times$usage", 2)
+    assert answer(["--reserved-port", "x", "--reserved-port"]) == ("error: the argument '--reserved-port' cannot be used multiple times$usage", 2)
+}
+
+test "an option that does not exist is refused with the reference's tip" {
+    assert answer(["--bogus", "x"]) == ("error: unexpected argument '--bogus' found\n\n  tip: to pass '--bogus' as a value, use '-- --bogus'\n\nUsage: nfspulse [OPTIONS] <TARGET>...\n\nFor more information, try '--help'.\n", 2)
+}
+
+test "the version is the reference's, with status 0" {
+    assert answer(["--version"]) == ("nfspulse 0.1.1\n", 0)
+    assert answer(["-V"]) == ("nfspulse 0.1.1\n", 0)
+    assert VERSION == "0.1.1"
+}
+
+test "the help page is the reference's, with status 0" {
+    let expected = "Probes NFS servers with harmless requests and reports the latency of each
+
+Usage: nfspulse [OPTIONS] <TARGET>...
+
+Arguments:
+  <TARGET>...  Host names or IP addresses of the NFS servers to probe
+
+Options:
+      --export <PATH>      Export whose root directory the GETATTR probe reads; adds the metadata layer
+      --interval <MS>      Time between probes of each RPC type, per endpoint, in milliseconds [default: 100]
+      --timeout <MS>       A probe with no reply after this many milliseconds counts as lost [default: 2000]
+      --count <N>          Send N probes of each type, print a summary, and exit
+      --json               Write one JSON object per second to standard output instead of showing the terminal UI
+      --port <PORT>        TCP port of the NFS service [default: 2049]
+      --mount-port <PORT>  TCP port of the MOUNT service [default: ask the server's port mapper]
+      --reserved-port      Send NFS and MOUNT requests from a source port below 1024, which many exports require; needs root
+  -h, --help               Print help
+  -V, --version            Print version
+
+Each endpoint is probed in up to three ways, and the latency is divided into
+layers by comparing them:
+
+  network   a TCP handshake with the NFS port
+  rpc       what an NFS NULL call takes beyond the handshake
+  metadata  what an NFS GETATTR call takes beyond NULL (needs --export)
+
+The layers are differences between the medians of separate probes, so they
+are estimates. nfspulse reads only: it mounts nothing and writes nothing.
+"
+    assert answer(["--help"]) == (expected.clone(), 0)
+    assert answer(["-h"]) == (expected, 0)
+    // Help wins over a missing target and comes before the check of other values.
+    assert answer(["--help", "--count", "3"]).1 == 0
+}

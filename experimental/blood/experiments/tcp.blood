@@ -1,0 +1,186 @@
+/// Experiment: a TCP connection, raw bytes each way, waiting on the socket until a deadline, and
+/// several calls outstanding at once.
+///
+/// The program connects to `127.0.0.1:PORT`, sends NFSv3 NULL calls on a fixed timetable, and
+/// matches each reply to its call by transaction identifier. Nothing waits for a reply before
+/// the next call goes out, so with a server slower than the interval several calls are
+/// outstanding together. The bytes are written out by hand here: the real encoder is the
+/// product's, not this experiment's.
+///
+///   blood run exp.tcp.main -- PORT [COUNT [INTERVAL_US [TIMEOUT_US]]]
+namespace exp.tcp
+
+priv const SOCKET: u64 = 1
+priv const READ_MAX: u64 = 16384
+/// Linux's `TCP_USER_TIMEOUT` (`include/uapi/linux/tcp.h`), which `std.os` has no name for.
+priv const TCP_USER_TIMEOUT: i32 = 18
+
+/// An NFSv3 NULL call with an AUTH_NONE credential as one record (RFC 5531 sections 9 and 11).
+pub fn null_call(xid: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(44)
+    b.push_u32_be(0x8000_0028) // record mark: last fragment, 40 bytes
+    b.push_u32_be(xid)
+    b.push_u32_be(0) // msg_type = CALL
+    b.push_u32_be(2) // rpcvers
+    b.push_u32_be(100003) // prog = NFS
+    b.push_u32_be(3) // vers
+    b.push_u32_be(0) // proc = NULL
+    b.push_u32_be(0) // cred.flavor = AUTH_NONE
+    b.push_u32_be(0) // cred.body length
+    b.push_u32_be(0) // verf.flavor = AUTH_NONE
+    b.push_u32_be(0) // verf.body length
+    b
+}
+
+/// What one read did.
+priv enum Read {
+    Got { n: u64 }
+    Empty
+    Closed
+}
+
+priv fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> Read needs { std.sys.Net } fails { std.sys.IoError } {
+    try {
+        let n = std.sys.Net.recv_upto(fd, mut into, READ_MAX)?
+        if n == 0 { .Closed } else { .Got(n) }
+    } catch {
+        err => if err.kind is .WouldBlock { .Empty } else { fail err },
+    }
+}
+
+/// The transaction identifier of the next whole single-fragment record in `inbox`, which is then
+/// dropped from it; `None` when no whole record is there yet.
+priv fn next_xid(mut inbox: std.bytes.Bytes) -> Option<u32> {
+    let r = std.bytes.Reader.new(inbox.view_of())
+    let .Some(mark) = r.u32_be() else { return .None }
+    let length = (mark & 0x7fff_ffff).to_u64()
+    let .Some(xid) = r.u32_be() else { return .None }
+    if inbox.len() < 4 + length { return .None }
+    inbox.consume(4 + length)
+    .Some(xid)
+}
+
+pub struct Outcome {
+    latencies: Vec<u64>,
+    lost: u64,
+    most_outstanding: u64,
+    send_late: Vec<u64>,
+}
+
+pub fn run(port: u16, count: u64, interval: u64, timeout: u64) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno }
+{
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port)
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    // `connect` already set TCP_NODELAY. The user timeout is what the reference adds.
+    std.os.set_option(fd, std.os.IPPROTO_TCP, TCP_USER_TIMEOUT, (timeout / 1_000_000).to_i32())?
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: SOCKET }, std.sys.Interest.of(.Readable))?
+
+    let events: Vec<std.sys.PollEvent> = []
+    let inbox = std.bytes.Bytes.with_capacity(READ_MAX)
+    let sent_at: Vec<u64> = Vec.with_capacity(count)
+    let open: Vec<bool> = Vec.with_capacity(count)
+    let out = Outcome { latencies: Vec.with_capacity(count), lost: 0, most_outstanding: 0, send_late: Vec.with_capacity(count) }
+    let base_xid = 0x4e46_0000u32
+    let start = std.sys.Clock.now() + interval
+    let next = 0u64
+    let oldest = 0u64
+    let outstanding = 0u64
+    loop {
+        let now = std.sys.Clock.now()
+        while next < count && now >= start + next * interval {
+            let call = null_call(base_xid + next.to_u32())
+            let before = std.sys.Clock.now()
+            let wrote = std.sys.Net.send_from(fd, call, 0)?
+            if wrote != call.len() { fail std.sys.io(std.sys.IoKind.WouldBlock, "the send buffer is full") }
+            out.send_late.push(before - (start + next * interval))
+            sent_at.push(before)
+            open.push(true)
+            outstanding += 1
+            if outstanding > out.most_outstanding { out.most_outstanding = outstanding }
+            next += 1
+        }
+        while oldest < next && (!open[oldest] || now >= sent_at[oldest] + timeout) {
+            if open[oldest] {
+                open[oldest] = false
+                out.lost += 1
+                outstanding -= 1
+            }
+            oldest += 1
+        }
+        if next == count && outstanding == 0 { break }
+        let wake = if next < count { start + next * interval } else { now + timeout }
+        let wake = if oldest < next && sent_at[oldest] + timeout < wake { sent_at[oldest] + timeout } else { wake }
+        let wait = if wake > now { wake - now } else { 0 }
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(wait))?
+        if ready == 0 { continue }
+        loop {
+            match read_some(fd, mut inbox)? {
+                .Empty => break,
+                .Closed => fail std.sys.io(std.sys.IoKind.UnexpectedEof, "the server closed the connection"),
+                .Got(_) => {
+                    let arrived = std.sys.Clock.now()
+                    loop {
+                        let .Some(xid) = next_xid(mut inbox) else { break }
+                        let n = (xid - base_xid).to_u64()
+                        if n < next && open[n] && arrived < sent_at[n] + timeout {
+                            open[n] = false
+                            outstanding -= 1
+                            out.latencies.push(arrived - sent_at[n])
+                        }
+                        continue
+                    }
+                    continue
+                },
+            }
+        }
+        continue
+    }
+    out
+}
+
+priv fn at(sorted: Vec<u64>, permille: u64) -> u64 {
+    if sorted.len() == 0 { return 0 }
+    sorted[(sorted.len() - 1) * permille / 1000]
+}
+
+priv fn arg(args: Vec<str>, i: u64, default: u64) -> u64 {
+    if i >= args.len() { return default }
+    try { std.num.parse_u64(args[i])? } catch { _ => default }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    let args = std.os.args()
+    let port = arg(args, 0, 0)
+    let count = arg(args, 1, 100)
+    let interval = arg(args, 2, 10_000) * 1000
+    let timeout = arg(args, 3, 2_000_000) * 1000
+    if port == 0 || port > 65535 {
+        std.sys.Stdio.eprintln("usage: tcp PORT [COUNT [INTERVAL_US [TIMEOUT_US]]]")
+        return 2
+    }
+    try {
+        let out = run(port.to_u16(), count, interval, timeout)?
+        out.latencies.sort()
+        out.send_late.sort()
+        let answered = out.latencies.len()
+        std.sys.Stdio.write_out("sent $count  answered $answered  lost ${out.lost}  most outstanding ${out.most_outstanding}\n")?
+        std.sys.Stdio.write_out("latency us    min ${at(out.latencies, 0) / 1000}  median ${at(out.latencies, 500) / 1000}  p99 ${at(out.latencies, 990) / 1000}  max ${at(out.latencies, 1000) / 1000}\n")?
+        std.sys.Stdio.write_out("send late us  min ${at(out.send_late, 0) / 1000}  median ${at(out.send_late, 500) / 1000}  p99 ${at(out.send_late, 990) / 1000}  max ${at(out.send_late, 1000) / 1000}\n")?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("tcp: ${kind} ${path}")
+            1
+        },
+        std.os.Errno { code } => {
+            std.sys.Stdio.eprintln("tcp: errno ${code}")
+            1
+        },
+    }
+}

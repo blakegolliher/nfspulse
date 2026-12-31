@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Runs what the validation record of a milestone needs, in order, and keeps the whole output of
+# each step in build/validation/. Prints the last lines of each step and whether it passed.
+#
+# The mutation check is not part of this: it takes about twenty minutes. Run
+# scripts/mutation-check.py separately.
+#
+# Run this on a machine that is otherwise idle. The Rust baseline tests and the probe comparison
+# measure real time on loopback.
+set -u
+cd "$(dirname "$0")/.."
+out=build/validation
+mkdir -p "$out"
+failed=0
+
+step() {
+    local name="$1"
+    shift
+    echo "== $name: $*"
+    if "$@" > "$out/$name.log" 2>&1; then
+        echo "   passed"
+    else
+        echo "   FAILED with status $? (see $out/$name.log)"
+        failed=1
+    fi
+    tail -n 4 "$out/$name.log" | sed 's/^/   | /'
+}
+
+step build              scripts/build.sh
+step blood-tests        scripts/test.sh
+step build-reference    scripts/build-reference.sh
+# The reference's own tests, built into this directory's target so the root's is not touched.
+step rust-baseline      bash -c 'cd ../.. && cargo test --locked --offline --target-dir experimental/blood/build/reference'
+step reference-vectors  scripts/check-reference-vectors.sh
+step compare-cli        scripts/compare-cli.py
+step compare-probe      scripts/compare-probe.py --runs 3
+
+if [[ $failed -eq 0 ]]; then
+    echo "every step passed"
+else
+    echo "at least one step FAILED"
+fi
+exit $failed

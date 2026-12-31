@@ -1,0 +1,93 @@
+/// The fixed timetable on which probes are sent.
+///
+/// Every probe time is computed from the start of the run: slot `n` is due at
+/// `start + first_offset + n * interval`, whatever happened to the probes before it. A probe is
+/// never postponed because an earlier reply is slow.
+///
+/// This matters because of a measurement trap called coordinated omission. A prober that waits
+/// for each reply before sending the next probe sends almost nothing while the server is
+/// stalled, so a stall that would have delayed a hundred requests shows up as one slow sample
+/// among many fast ones. Sending on a fixed timetable makes every probe that falls into the
+/// stall see it.
+///
+/// The timetable does not bend for the client either. A client that falls behind sends its
+/// overdue probes at once and counts them as late sends. Only a probe that is further behind
+/// than the timeout is given up without being sent; see `nfspulse.prober.is_too_late_to_send`.
+///
+/// Times are whole nanoseconds on the monotonic clock (`std.sys.Clock.now`), held in a `u64`.
+/// Nothing here reads the clock: the caller says what time it is, so a test names any moment it
+/// likes.
+namespace nfspulse.schedule
+
+/// The numbers that define a timetable: where it begins, how far apart its slots are, and how
+/// many there are.
+@derive(Copy, Eq, Show)
+pub struct Timetable {
+    /// Time from the start of the run to the first slot.
+    first_offset_ns: u64
+    /// Time between two slots.
+    interval_ns: u64
+    /// Number of slots, or `None` for a timetable without end.
+    limit: Option<u64>
+}
+
+/// One slot of a timetable: a moment at which a probe is due.
+@derive(Copy, Eq, Show)
+pub struct Slot {
+    /// Position of the slot in its timetable, counted from zero.
+    number: u64
+    /// Time from the start of the run to the slot. A probe's outcome is booked under this time.
+    offset_ns: u64
+    /// The moment the slot is due, on the monotonic clock.
+    due_ns: u64
+}
+
+/// Hands out the slots of one timetable, one by one, as they come due.
+pub struct Schedule {
+    priv start_ns: u64
+    priv interval_ns: u64
+    priv next_number: u64
+    priv next_offset_ns: u64
+    priv remaining: Option<u64>
+}
+
+/// A schedule that hands out the slots of `timetable` in a run that starts at `start_ns`.
+///
+/// The interval must be positive, because every slot of a timetable without one would be due
+/// at once. The command line accepts no other.
+pub fn Schedule.new(timetable: Timetable, start_ns: u64) -> Schedule
+    requires timetable.interval_ns > 0
+{
+    Schedule {
+        start_ns,
+        interval_ns: timetable.interval_ns,
+        next_number: 0,
+        next_offset_ns: timetable.first_offset_ns,
+        remaining: timetable.limit,
+    }
+}
+
+/// The next slot, which stays in the schedule, or `None` if the timetable has ended.
+pub fn Schedule.next_slot(s: Schedule) -> Option<Slot> {
+    if s.remaining == .Some(0) { return .None }
+    .Some(Slot { number: s.next_number, offset_ns: s.next_offset_ns, due_ns: s.start_ns + s.next_offset_ns })
+}
+
+/// Takes the next slot out of the schedule if it is due at `now_ns`. `None` if it lies in the
+/// future or the timetable has ended. A slot is due at its time exactly, and not before.
+pub fn Schedule.take_due(mut s: Schedule, now_ns: u64) -> Option<Slot> {
+    let .Some(slot) = s.next_slot() else { return .None }
+    if slot.due_ns > now_ns { return .None }
+    // Adding the interval to the previous slot's time gives exactly `first_offset + n * interval`
+    // in whole nanoseconds. No rounding error builds up over a long run. The sum stays within a
+    // `u64` for 584 years of run.
+    s.next_number += 1
+    s.next_offset_ns += s.interval_ns
+    if s.remaining is .Some(left) { s.remaining = .Some(left - 1) }
+    .Some(slot)
+}
+
+/// Whether every slot has been handed out.
+pub fn Schedule.is_finished(s: Schedule) -> bool {
+    s.remaining == .Some(0)
+}

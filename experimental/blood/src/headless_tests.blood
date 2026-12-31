@@ -1,0 +1,113 @@
+/// Tests of `nfspulse.headless`.
+namespace nfspulse.headless
+
+priv fn options(arguments: Vec<str>) -> nfspulse.options.Options fails { cli.Usage } {
+    nfspulse.options.parse(arguments)?
+}
+
+test "a counted run against one target is what this build carries out" {
+    let request = request_of(options(["--count", "50", "--interval", "20", "--timeout", "500", "--port", "12049", "192.0.2.7"])?)?
+    assert request == Request { target: "192.0.2.7", port: 12049, interval_ms: 20, timeout_ms: 500, count: 50 }
+}
+
+test "the defaults are the reference's" {
+    let request = request_of(options(["--count", "1", "nfs1"])?)?
+    assert request == Request { target: "nfs1", port: 2049, interval_ms: 100, timeout_ms: 2000, count: 1 }
+}
+
+test "what this build does not do yet is refused, by name" {
+    assert (try request_of(options(["--count", "1", "--export", "/data", "nfs1"])?)) == .Err(NotYet.Export)
+    assert (try request_of(options(["--count", "1", "--export", "/data", "--mount-port", "20048", "nfs1"])?)) == .Err(NotYet.Export)
+    assert (try request_of(options(["--count", "1", "--reserved-port", "nfs1"])?)) == .Err(NotYet.ReservedPort)
+    assert (try request_of(options(["--count", "1", "--json", "nfs1"])?)) == .Err(NotYet.Json)
+    assert (try request_of(options(["nfs1"])?)) == .Err(NotYet.TerminalUi)
+    assert (try request_of(options(["--count", "1", "nfs1", "nfs2", "nfs3"])?)) == .Err(NotYet.SeveralTargets { count: 3 })
+    assert (try request_of(options(["--count", "1000001", "nfs1"])?)) == .Err(NotYet.CountAbove { count: 1000001 })
+    let _ = request_of(options(["--count", "1000000", "nfs1"])?)?
+}
+
+test "every refusal says that this is milestone 1 and when the feature comes" {
+    assert NotYet.Export.message() == "this experimental Blood build is at milestone 1 of 7: --export needs the MOUNT protocol and the GETATTR probe, which come with milestone 3"
+    assert NotYet.TerminalUi.message().contains("milestone 5") && NotYet.TerminalUi.message().contains("--count N")
+    assert NotYet.Json.message().contains("milestone 4")
+    assert NotYet.ReservedPort.message().contains("milestone 3")
+    assert NotYet.SeveralTargets { count: 2 }.message().contains("2 targets") && NotYet.SeveralTargets { count: 2 }.message().contains("milestone 2")
+    assert NotYet.SeveralAddresses { target: "nfs", count: 4 }.message().contains("'nfs' has 4 addresses")
+    assert NotYet.CountAbove { count: 2000000 }.message().contains("--count 2000000 is above 1000000")
+}
+
+test "an address is an endpoint as it stands, under the text that was typed" {
+    provide { std.sys.Dns.Memory } {
+        let v4 = resolve("192.0.2.7", 2049)?
+        assert v4.label == "192.0.2.7"
+        assert v4.address_text() == "192.0.2.7:2049"
+        let v6 = resolve("2001:db8::7", 12049)?
+        assert v6.label == "2001:db8::7"
+        assert v6.address_text() == "[2001:db8::7]:12049"
+    }
+}
+
+test "a name is looked up, and its label shows the address" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("nfs1.example", ["192.0.2.7"])
+        let endpoint = resolve("nfs1.example", 2049)?
+        assert endpoint.label == "nfs1.example (192.0.2.7)"
+        assert endpoint.address_text() == "192.0.2.7:2049"
+    }
+}
+
+test "a name with several addresses is refused until milestone 2" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("nfs.example", ["192.0.2.7", "192.0.2.8", "2001:db8::7"])
+        let outcome = try { let _ = resolve("nfs.example", 2049)?; "resolved" } catch { failure => failure.message() }
+        assert outcome == "this experimental Blood build is at milestone 1 of 7: 'nfs.example' has 3 addresses, and probing more than one endpoint comes with milestone 2; give one address"
+    }
+}
+
+test "a name that does not resolve fails with the reference's advice" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set_error("nope.example", std.sys.DnsError.NotFound { host: "nope.example" })
+        let outcome = try { let _ = resolve("nope.example", 2049)?; "resolved" } catch { failure => failure.message() }
+        // What the reference prints for a name that does not exist (observed, commit 49cb3c1).
+        assert outcome == "cannot resolve 'nope.example': failed to lookup address information: Name or service not known; check the spelling, or use an IP address"
+    }
+}
+
+/// A simulated clock, network and poller, a name table and a process of the test's own, with
+/// what the run prints kept for the test to read.
+priv layer World = { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Stdio.Capture }
+
+test "a run against a port where nothing listens loses every probe, says why, and still prints its summary" {
+    provide { World } {
+        std.sim.Env.advance_ns(1_000_000_000)
+        let before = std.sys.Clock.now()
+        run(options(["--count", "3", "--interval", "10", "--port", "2049", "192.0.2.7"])?)?
+
+        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("192.0.2.7: cannot connect to 192.0.2.7:2049: ")
+        assert std.sys.Stdio.Capture.stderr_text()?.ends_with("; this build does not try again, so every probe is lost\n")
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines = out.split("\n")
+        assert lines[0] == "nfspulse summary: NFSv3 over TCP, interval 10 ms, timeout 2000 ms"
+        assert lines[3] == "192.0.2.7"
+        assert lines[5] == "  null             3       3       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
+        // The run starts 50 ms after set-up and ends when its last probe was due, 20 ms on.
+        assert std.sys.Clock.now() - before == 70_000_000
+    }
+}
+
+test "a run against a server that never answers loses every probe at its deadline" {
+    provide { World } {
+        let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("192.0.2.7")?, 2049)
+        let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let before = std.sys.Clock.now()
+        run(options(["--count", "4", "--interval", "10", "--timeout", "25", "192.0.2.7"])?)?
+
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
+        assert lines[0] == "nfspulse summary: NFSv3 over TCP, interval 10 ms, timeout 25 ms"
+        assert lines[5] == "  null             4       4       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
+        // 50 ms to the start, 30 ms to the last probe, 25 ms to its deadline.
+        assert std.sys.Clock.now() - before == 105_000_000
+    }
+}

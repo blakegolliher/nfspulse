@@ -1,0 +1,164 @@
+/// The calls in flight on one connection: sent, and not yet answered or given up.
+///
+/// A server answers calls in whatever order it finishes them, so a reply is matched to its call
+/// by transaction identifier (XID) and never by order.
+///
+/// The calls of one connection get consecutive XIDs, so the XID of a reply says how many calls
+/// after the oldest one its call was sent. `Flights` keeps the calls in a ring in that order and
+/// finds a reply's call by position: no search, and no hashing. The reference searches a queue
+/// from the front instead, which costs as much as there are calls in flight.
+///
+/// The ring holds every call from the oldest one still open to the newest. It grows when it is
+/// full and never shrinks. It stays small because every call leaves at its deadline at the
+/// latest: with the caller taking out overdue calls on every turn, the ring holds no more than
+/// the calls sent within one timeout.
+namespace nfspulse.flights
+
+/// One call that was sent: what the prober must know to report its outcome.
+@derive(Copy, Eq, Show)
+pub struct Flight {
+    /// Position of the probe's slot in its timetable.
+    slot: u64
+    /// When the probe was scheduled, as time since the start of the run.
+    scheduled_ns: u64
+    /// The moment just before the request was written, on the monotonic clock.
+    sent_ns: u64
+    /// The moment after which a reply no longer counts.
+    deadline_ns: u64
+    /// Whether the request was written more than a millisecond behind its schedule.
+    sent_late: bool
+}
+
+priv struct Seat {
+    flight: Flight
+    /// False once the call was answered. Such a seat is given back when every seat before it
+    /// has been.
+    open: bool
+}
+
+priv const NO_FLIGHT: Flight = Flight { slot: 0, scheduled_ns: 0, sent_ns: 0, deadline_ns: 0, sent_late: false }
+
+/// Seats in a new ring. The default interval and timeout put 20 calls in flight when the server
+/// answers nothing at all.
+priv const INITIAL_SEATS: u64 = 32
+
+pub struct Flights {
+    /// The ring. Its length is a power of two, so a position wraps with a mask.
+    priv seats: Vec<Seat>
+    /// Position in `seats` of the oldest call. That call is open whenever `count` is not zero.
+    priv head: u64
+    /// Seats in use: every call from the oldest one still open to the newest.
+    priv count: u64
+    /// XID of the call at `head`, and with an empty ring the XID of the next call.
+    priv oldest_xid: u32
+    /// Calls that are open.
+    priv open_count: u64
+}
+
+/// No calls in flight. The first call gets the XID `first_xid`.
+pub fn Flights.starting_at(first_xid: u32) -> Flights {
+    Flights {
+        seats: Vec.filled(INITIAL_SEATS, Seat { flight: NO_FLIGHT, open: false }),
+        head: 0,
+        count: 0,
+        oldest_xid: first_xid,
+        open_count: 0,
+    }
+}
+
+/// The XID that the next call must carry. `launch` gives the call this XID.
+pub fn Flights.next_xid(f: Flights) -> nfspulse.rpc.Xid {
+    // `count` is far below 2^32: a ring of that many seats does not fit in memory.
+    nfspulse.rpc.Xid { raw: f.oldest_xid.wrapping_add(f.count.to_u32()) }
+}
+
+/// Records a call that was just written with the XID `next_xid()`.
+///
+/// Calls must be launched in the order of their deadlines, which holds when each deadline is
+/// the time of sending plus one fixed timeout: `take_overdue` looks at the oldest call only.
+pub fn Flights.launch(mut f: Flights, flight: Flight) {
+    if f.count == f.seats.len() { f.grow() }
+    let at = (f.head + f.count) & (f.seats.len() - 1)
+    f.seats[at] = Seat { flight, open: true }
+    f.count += 1
+    f.open_count += 1
+}
+
+/// Takes out the call that a reply with this XID answers. `None` if there is none: the call was
+/// given up or answered before, or no call of this connection had that XID.
+pub fn Flights.land(mut f: Flights, xid: nfspulse.rpc.Xid) -> Option<Flight> {
+    // How many calls after the oldest this one was sent. An XID from before the oldest call
+    // wraps to a huge number, which the comparison refuses like any other stranger.
+    let age = xid.raw.wrapping_sub(f.oldest_xid).to_u64()
+    if age >= f.count { return .None }
+    let at = (f.head + age) & (f.seats.len() - 1)
+    if !f.seats[at].open { return .None }
+    let flight = f.seats[at].flight
+    f.seats[at].open = false
+    f.open_count -= 1
+    f.give_back_seats()
+    .Some(flight)
+}
+
+/// The oldest open call, which stays in flight.
+pub fn Flights.oldest(f: Flights) -> Option<Flight> {
+    if f.count == 0 { return .None }
+    .Some(f.seats[f.head].flight)
+}
+
+/// Takes out the oldest open call, whatever its deadline. A caller that loses its connection
+/// empties the ring with this.
+pub fn Flights.take_oldest(mut f: Flights) -> Option<Flight> {
+    let .Some(flight) = f.oldest() else { return .None }
+    f.seats[f.head].open = false
+    f.open_count -= 1
+    f.give_back_seats()
+    .Some(flight)
+}
+
+/// Takes out the oldest open call if its deadline has come: at `now_ns` or before.
+pub fn Flights.take_overdue(mut f: Flights, now_ns: u64) -> Option<Flight> {
+    let .Some(flight) = f.oldest() else { return .None }
+    if now_ns < flight.deadline_ns { return .None }
+    f.take_oldest()
+}
+
+/// The earliest deadline among the open calls.
+pub fn Flights.next_deadline(f: Flights) -> Option<u64> {
+    match f.oldest() {
+        .Some(flight) => .Some(flight.deadline_ns),
+        .None => .None,
+    }
+}
+
+/// Number of open calls.
+pub fn Flights.open(f: Flights) -> u64 {
+    f.open_count
+}
+
+/// Number of seats the ring has, in use or not.
+pub fn Flights.seats(f: Flights) -> u64 {
+    f.seats.len()
+}
+
+/// Gives back the seats at the head whose calls are no longer open, so that the head is at an
+/// open call again or the ring is empty.
+priv fn Flights.give_back_seats(mut f: Flights) {
+    while f.count > 0 && !f.seats[f.head].open {
+        f.head = (f.head + 1) & (f.seats.len() - 1)
+        f.count -= 1
+        f.oldest_xid = f.oldest_xid.wrapping_add(1)
+    }
+}
+
+/// Doubles the ring. The calls keep their order and the oldest moves to position zero.
+priv fn Flights.grow(mut f: Flights) {
+    let old_length = f.seats.len()
+    let bigger: Vec<Seat> = Vec.filled(old_length * 2, Seat { flight: NO_FLIGHT, open: false })
+    for index in 0..f.count {
+        let from = (f.head + index) & (old_length - 1)
+        bigger[index] = Seat { flight: f.seats[from].flight, open: f.seats[from].open }
+    }
+    f.seats = bigger
+    f.head = 0
+}

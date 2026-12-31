@@ -1,0 +1,15 @@
+/// Experiment: is the native terminal package there in the pinned toolchain, and can a chart be
+/// drawn cell by cell and read back without a terminal? (Milestone M0; the UI is milestone 5.)
+Package {
+    name: "nfspulse-experiment-term"
+    version: "0.0.0"
+    src: "."
+    entry: "exp.term.main"
+    toolchain: "0.0.28"
+    deps: [
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+    // No C symbol of its own. The block is needed because the terminal package talks to the
+    // terminal through C calls.
+    ffi: Ffi {}
+}

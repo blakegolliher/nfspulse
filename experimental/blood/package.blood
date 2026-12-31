@@ -1,0 +1,9 @@
+/// nfspulse in Blood: an experimental implementation of the NFS latency monitor whose reference
+/// is the Rust program in the root of this repository. See README.md.
+Package {
+    name: "nfspulse"
+    version: "0.1.1"
+    src: "src"
+    entry: "nfspulse.main"
+    toolchain: "0.0.28"
+}

@@ -1,0 +1,40 @@
+/// The NFS version 3 procedures that nfspulse calls, from RFC 1813.
+///
+/// This milestone has NULL only (RFC 1813 section 3.3.0). NULL does no work at all on the
+/// server: its latency is the network plus the server's RPC layer. GETATTR, the file handle and
+/// the attributes come with milestone 3.
+namespace nfspulse.nfs3
+
+/// TCP port that NFS servers listen on (RFC 1813 section 2.1 and IANA).
+pub const DEFAULT_PORT: u16 = 2049
+
+/// RPC program number of NFS (RFC 1813 section 2.1, `NFS_PROGRAM`).
+priv const PROGRAM: u32 = 100003
+
+/// Version of the NFS program that this file implements (`NFS_V3`).
+priv const VERSION: u32 = 3
+
+/// Procedure number of `NFSPROC3_NULL` (RFC 1813 section 3.3.0).
+priv const PROCEDURE_NULL: u32 = 0
+
+/// `NFSPROC3_NULL` (RFC 1813 section 3.3.0): takes nothing, returns nothing.
+pub const NULL: nfspulse.rpc.Procedure = nfspulse.rpc.Procedure { program: PROGRAM, version: VERSION, number: PROCEDURE_NULL }
+
+/// The results of an NFS call were not encoded as RFC 1813 describes.
+@derive(Copy, Eq, Show)
+pub struct Malformed {
+    cause: nfspulse.xdr.Error
+}
+
+pub fn Malformed.message(e: Malformed) -> str {
+    "malformed NFS reply: ${e.cause.message()}"
+}
+
+/// Checks the results of a NULL call, which must be empty.
+///
+/// A server that sends result bytes for NULL is not answering the NULL of NFS version 3, so the
+/// reply does not count as an answer.
+// RFC 1813 section 3.3.0: `void NFSPROC3_NULL(void) = 0;`
+pub fn check_null_result(results: [u8]) fails { Malformed } {
+    nfspulse.xdr.finish(std.bytes.Reader.new(results)) catch { cause => fail Malformed { cause } }
+}

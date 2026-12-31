@@ -1,0 +1,532 @@
+/// ONC RPC version 2 messages and TCP record marking, from RFC 5531.
+///
+/// A client sends a call message and the server answers with a reply message that carries the
+/// same transaction identifier (XID). Both are sequences of XDR items; see `nfspulse.xdr`.
+///
+/// Over TCP, RPC messages travel as records (RFC 5531 section 11). A record is one or more
+/// fragments. Each fragment starts with a four-byte record mark: the top bit says whether the
+/// fragment is the last of its record, and the other 31 bits are the length of the fragment's
+/// data. `encode_call` writes a call as a record of one fragment, and `Assembler` puts the
+/// records of a byte stream back together.
+///
+/// Nothing here allocates per message once its buffers have grown to their working size: a call
+/// is encoded into a buffer the caller keeps, and a received record is lent as a view of the
+/// assembler's own buffer, which the next record overwrites.
+namespace nfspulse.rpc
+
+/// The version of the RPC protocol itself (RFC 5531 section 9, `rpcvers`).
+priv const RPC_VERSION: u32 = 2
+
+/// `msg_type` (RFC 5531 section 9).
+priv const MESSAGE_TYPE_CALL: u32 = 0
+priv const MESSAGE_TYPE_REPLY: u32 = 1
+
+/// `reply_stat` (RFC 5531 section 9).
+priv const REPLY_STATUS_ACCEPTED: u32 = 0
+priv const REPLY_STATUS_DENIED: u32 = 1
+
+/// `accept_stat` (RFC 5531 section 9).
+priv const ACCEPT_STATUS_SUCCESS: u32 = 0
+priv const ACCEPT_STATUS_PROGRAM_UNAVAILABLE: u32 = 1
+priv const ACCEPT_STATUS_PROGRAM_MISMATCH: u32 = 2
+priv const ACCEPT_STATUS_PROCEDURE_UNAVAILABLE: u32 = 3
+priv const ACCEPT_STATUS_GARBAGE_ARGUMENTS: u32 = 4
+priv const ACCEPT_STATUS_SYSTEM_ERROR: u32 = 5
+
+/// `reject_stat` (RFC 5531 section 9).
+priv const REJECT_STATUS_RPC_MISMATCH: u32 = 0
+priv const REJECT_STATUS_AUTHENTICATION_ERROR: u32 = 1
+
+/// `auth_flavor` (RFC 5531 section 8.2).
+priv const AUTH_FLAVOR_NONE: u32 = 0
+priv const AUTH_FLAVOR_SYS: u32 = 1
+
+/// Longest body of an `opaque_auth`, in bytes (RFC 5531 section 8.2).
+pub const MAX_AUTH_BODY_LENGTH: u64 = 400
+
+/// Longest machine name in an AUTH_SYS credential, in bytes (RFC 5531 appendix A,
+/// `machinename<255>`).
+pub const MAX_MACHINE_NAME_LENGTH: u64 = 255
+
+/// Size of a record mark in bytes (RFC 5531 section 11).
+pub const RECORD_MARK_SIZE: u64 = 4
+
+/// The bit of a record mark that marks the last fragment of a record.
+priv const LAST_FRAGMENT_FLAG: u32 = 0x8000_0000
+
+/// The bits of a record mark that hold the length of the fragment's data, which is therefore
+/// below 2 GiB.
+priv const FRAGMENT_LENGTH_MASK: u32 = 0x7fff_ffff
+
+/// Largest record that `Assembler` accepts, in bytes.
+///
+/// Replies to the calls nfspulse makes are under 200 bytes. The limit is far above that, yet
+/// small enough that a hostile or broken server cannot make nfspulse buffer much.
+pub const MAX_RECORD_SIZE: u64 = 65536
+
+/// Longest arguments `encode_call` takes, in bytes. The largest call nfspulse sends carries a
+/// path of at most 1024 bytes; this leaves room to spare and keeps the record far below the
+/// 2 GiB a fragment can hold.
+pub const MAX_ARGUMENTS_LENGTH: u64 = 65536
+
+/// The transaction identifier of a call (RFC 5531 section 9). The server copies it into the
+/// reply, which is how a reply is matched to its call.
+@derive(Copy, Eq, Hash, Show)
+pub struct Xid {
+    raw: u32
+}
+
+/// The identifier as the Rust reference prints it: `0x` and eight hexadecimal digits.
+pub fn Xid.text(x: Xid) -> str {
+    let digits = std.bytes.Bytes.with_capacity(10)
+    digits.push_str("0x")
+    digits.push_hex(x.raw.to_u64(), 8, std.enc.Case.Lower)
+    // Hexadecimal digits are ASCII, so this cannot fail.
+    digits.into_str() ?? "0x????????"
+}
+
+/// Hands out the transaction identifiers for the calls of one client.
+pub struct XidSequence {
+    priv next: u32
+}
+
+/// A sequence whose first identifier is `first`.
+pub fn XidSequence.starting_at(first: u32) -> XidSequence {
+    XidSequence { next: first }
+}
+
+/// A number that is unlikely to repeat from one run of nfspulse to the next, for a sequence to
+/// start at.
+///
+/// Servers keep a cache of recent replies, keyed by XID and client address, to answer
+/// retransmitted calls. Starting every run at the same XID could match an entry left by an
+/// earlier run that used the same source port, which `--reserved-port` makes likely.
+///
+/// The number only has to differ. Nobody has to be kept from guessing it, so it is three numbers
+/// that are at hand, combined with XOR:
+///
+/// * the nanoseconds within the second, which differ between two runs that start in one second;
+/// * the low 32 bits of the seconds, which differ between two runs that are far apart, whose
+///   nanoseconds could happen to be the same (the bits above them change once in 136 years);
+/// * the process identifier, which differs between two runs that start at the same moment, for
+///   example from a script that starts one for each server. Process identifiers are small
+///   numbers and the nanoseconds stay below 2^30, so the identifier is rotated by half a word to
+///   make the upper bits of the result vary as well.
+///
+/// The wall clock is read only for a number that differs between runs. It is never part of a
+/// latency. A clock set to before 1970 counts as zero, and the process identifier still varies
+/// the result.
+///
+/// Both readings are arguments, not things this function looks up: the program's entry point
+/// reads the clock and the process once and hands them down, so everything below it, this file
+/// included, gives the same identifiers for the same arguments.
+pub fn seed_from(wall: std.time.Timestamp, process_id: u32) -> u32 {
+    let since_epoch: u64 = if wall.ns < 0 { 0 } else { wall.ns.to_u64() }
+    // Both conversions keep the low 32 bits on purpose; the nanoseconds are below 2^30 anyway.
+    let nanoseconds = (since_epoch % 1_000_000_000).to_u32()
+    let seconds = (since_epoch / 1_000_000_000).to_u32()
+    nanoseconds ^ seconds ^ std.u32.rotate_left(process_id, 16)
+}
+
+/// An identifier that this sequence has not returned before, short of four billion calls.
+pub fn XidSequence.allocate(mut s: XidSequence) -> Xid {
+    let xid = Xid { raw: s.next }
+    s.next = s.next.wrapping_add(1)
+    xid
+}
+
+/// The address of one remote procedure: a program, a version of that program, and a procedure
+/// within it (RFC 5531 section 9, `prog`, `vers`, `proc`).
+@derive(Copy, Eq, Show)
+pub struct Procedure {
+    /// The RPC program number, such as 100003 for NFS.
+    program: u32
+    /// The version of the program.
+    version: u32
+    /// The procedure number within that version.
+    number: u32
+}
+
+/// The AUTH_SYS credential body (RFC 5531 appendix A, `authsys_parms`), which tells the server
+/// which Unix user is calling.
+///
+/// nfspulse never sends supplementary groups: the export's root directory is readable without
+/// them on any server worth probing, and leaving them out keeps every request the same size.
+@derive(Eq, Show)
+pub struct AuthSys {
+    priv stamp: u32
+    priv machine_name: str
+    priv uid: u32
+    priv gid: u32
+}
+
+/// A machine name longer than the 255 bytes the protocol allows.
+@derive(Copy, Eq, Show)
+pub struct MachineNameTooLong {
+    /// Length of the refused name in bytes.
+    length: u64
+}
+
+/// The refusal in the words of the reference.
+pub fn MachineNameTooLong.message(e: MachineNameTooLong) -> str {
+    "the host name is ${e.length} bytes long, but an RPC credential can carry at most $MAX_MACHINE_NAME_LENGTH; shorten the host name"
+}
+
+/// A credential for the given user. `stamp` is an arbitrary number chosen by the client.
+/// `machine_name` is the client's host name; servers only log it.
+pub fn AuthSys.new(stamp: u32, machine_name: str, uid: u32, gid: u32) -> AuthSys fails { MachineNameTooLong } {
+    if machine_name.len() > MAX_MACHINE_NAME_LENGTH {
+        fail MachineNameTooLong { length: machine_name.len() }
+    }
+    AuthSys { stamp, machine_name: machine_name.clone(), uid, gid }
+}
+
+/// The credential sent with a call (RFC 5531 section 8.2).
+@derive(Eq, Show)
+pub enum Credential {
+    /// AUTH_NONE: the caller does not identify itself.
+    None
+    /// AUTH_SYS: the caller states a Unix user and group.
+    Sys { auth: AuthSys }
+}
+
+/// Appends a call message to `out` as one complete TCP record, ready to be written to a socket.
+/// `arguments` are the procedure's arguments, already XDR encoded.
+///
+/// The two lengths that are known only once what they count has been written, the record mark
+/// and the length of the credential's body, are written as zero first and filled in afterwards.
+/// The message is therefore built in place, with no second buffer.
+// RFC 5531 section 9: `rpc_msg` is `xid`, `msg_type`, then for a call the `call_body`:
+// `rpcvers`, `prog`, `vers`, `proc`, `cred`, `verf`, and finally the procedure's arguments.
+pub fn encode_call(mut out: std.bytes.Bytes, xid: Xid, procedure: Procedure, credential: Credential, arguments: [u8])
+    requires arguments.len() <= MAX_ARGUMENTS_LENGTH
+{
+    let mark_at = out.len()
+    out.push_u32_be(0)
+    out.push_u32_be(xid.raw)
+    out.push_u32_be(MESSAGE_TYPE_CALL)
+    out.push_u32_be(RPC_VERSION)
+    out.push_u32_be(procedure.program)
+    out.push_u32_be(procedure.version)
+    out.push_u32_be(procedure.number)
+    put_credential(mut out, credential)
+    // The verifier proves the credential is genuine. Neither AUTH_NONE nor AUTH_SYS has anything
+    // to prove, so both use an empty AUTH_NONE verifier.
+    out.push_u32_be(AUTH_FLAVOR_NONE)
+    nfspulse.xdr.put_opaque(mut out, b"")
+    out.push_bytes(arguments)
+    // The fixed fields, a credential of at most 400 bytes and the bounded arguments add up to
+    // far less than the 2 GiB a fragment holds, so the length fits its 31 bits.
+    let length = out.len() - mark_at - RECORD_MARK_SIZE
+    out.put_u32_be(mark_at, LAST_FRAGMENT_FLAG | length.to_u32())
+}
+
+// RFC 5531 section 8.2: `opaque_auth` is a flavor followed by an opaque body of at most 400
+// bytes. RFC 5531 appendix A: for AUTH_SYS the body is `authsys_parms`: `stamp`,
+// `machinename<255>`, `uid`, `gid`, `gids<16>`.
+priv fn put_credential(mut out: std.bytes.Bytes, credential: Credential) {
+    match credential {
+        .None => {
+            out.push_u32_be(AUTH_FLAVOR_NONE)
+            nfspulse.xdr.put_opaque(mut out, b"")
+        },
+        .Sys { auth } => {
+            out.push_u32_be(AUTH_FLAVOR_SYS)
+            let length_at = out.len()
+            out.push_u32_be(0)
+            out.push_u32_be(auth.stamp)
+            nfspulse.xdr.put_opaque(mut out, auth.machine_name)
+            out.push_u32_be(auth.uid)
+            out.push_u32_be(auth.gid)
+            // `gids` is a variable-length array, which starts with its element count (RFC 4506
+            // section 4.13). The count is zero.
+            out.push_u32_be(0)
+            // At most 4 + (4 + 256) + 4 + 4 + 4 = 276 bytes, and always a multiple of four, so
+            // the body needs no padding and is within the 400 bytes of `opaque_auth`.
+            let length = out.len() - length_at - 4
+            out.put_u32_be(length_at, length.to_u32())
+        },
+    }
+}
+
+/// A decoded reply message. It borrows the record it was decoded from.
+pub struct Reply {
+    /// The transaction identifier, copied by the server from the call.
+    xid: Xid
+    /// What the server did with the call.
+    verdict: Verdict
+}
+
+/// What a server did with a call.
+pub enum Verdict {
+    /// It executed the call. `results` are the procedure's results, XDR encoded, which only the
+    /// caller knows how to decode.
+    Executed { results: [u8] }
+    /// It refused to execute the call.
+    Refused { why: Rejection }
+}
+
+/// The reason a server gave for not executing a call (RFC 5531 section 9).
+@derive(Copy, Eq, Show)
+pub enum Rejection {
+    /// `PROG_UNAVAIL`: the program is not offered on this port.
+    ProgramUnavailable
+    /// `PROG_MISMATCH`: the program is offered, but not in the requested version.
+    ProgramMismatch { lowest: u32, highest: u32 }
+    /// `PROC_UNAVAIL`: the program has no such procedure.
+    ProcedureUnavailable
+    /// `GARBAGE_ARGS`: the server could not decode the arguments.
+    GarbageArguments
+    /// `SYSTEM_ERR`: the server failed for a reason of its own, such as lack of memory.
+    SystemError
+    /// `RPC_MISMATCH`: the server does not speak RPC version 2.
+    RpcVersionMismatch { lowest: u32, highest: u32 }
+    /// `AUTH_ERROR`: the server refused the credential. `status` is the `auth_stat`.
+    AuthenticationError { status: u32 }
+}
+
+/// Whether a reserved source port might cure this rejection.
+///
+/// Many servers refuse requests from ports of 1024 and above, because on Unix only root can use
+/// the ports below. Some of them say so with an authentication error instead of a status of the
+/// protocol in use.
+///
+/// Every authentication error counts, whatever its `auth_stat`. Servers differ in which value
+/// they send to a client on an unprivileged port, so testing for `AUTH_TOOWEAK` alone would miss
+/// some of them. The price is small: the advice built on this only says that the port may be the
+/// cause.
+pub fn Rejection.may_need_reserved_port(r: Rejection) -> bool {
+    r is .AuthenticationError { .. }
+}
+
+/// The reason in the words the Rust reference uses.
+pub fn Rejection.message(r: Rejection) -> str {
+    match r {
+        .ProgramUnavailable => "the server does not offer this RPC program on this port (PROG_UNAVAIL); check the port number",
+        .ProgramMismatch { lowest, highest } => "the server offers this RPC program only in versions $lowest to $highest (PROG_MISMATCH); nfspulse needs NFS version 3 and MOUNT version 3",
+        .ProcedureUnavailable => "the server does not implement this procedure (PROC_UNAVAIL)",
+        .GarbageArguments => "the server could not decode the request (GARBAGE_ARGS); this is a bug in nfspulse or in the server",
+        .SystemError => "the server reported an internal failure (SYSTEM_ERR); check the server's log",
+        .RpcVersionMismatch { lowest, highest } => "the server speaks RPC versions $lowest to $highest, not version 2 (RPC_MISMATCH); it is probably not an NFS server",
+        .AuthenticationError { status } => {
+            // `auth_stat` (RFC 5531 section 9).
+            let name = match status {
+                1 => "AUTH_BADCRED",
+                2 => "AUTH_REJECTEDCRED",
+                3 => "AUTH_BADVERF",
+                4 => "AUTH_REJECTEDVERF",
+                5 => "AUTH_TOOWEAK",
+                _ => "unknown reason",
+            }
+            "the server refused the credential ($name, auth_stat $status)"
+        },
+    }
+}
+
+/// A union of RFC 5531 whose discriminant can hold a value the RFC does not define.
+@derive(Copy, Eq, Show)
+pub enum Union {
+    ReplyStat
+    AcceptStat
+    RejectStat
+}
+
+/// The name of the union's discriminant in RFC 5531.
+pub fn Union.field(u: Union) -> str {
+    match u {
+        .ReplyStat => "reply_stat",
+        .AcceptStat => "accept_stat",
+        .RejectStat => "reject_stat",
+    }
+}
+
+/// Why bytes from a server could not be understood as an RPC reply.
+@derive(Copy, Eq, Show)
+pub enum Malformed {
+    /// The XDR encoding was broken.
+    Xdr { cause: nfspulse.xdr.Error }
+    /// The message was not a reply. A server should never send a call.
+    NotAReply { message_type: u32 }
+    /// A union discriminant had a value that RFC 5531 does not define.
+    UnknownDiscriminant { union: Union, value: u32 }
+}
+
+pub fn Malformed.message(e: Malformed) -> str {
+    match e {
+        .Xdr { cause } => "malformed RPC reply: ${cause.message()}",
+        .NotAReply { message_type } => "malformed RPC reply: message type $message_type is not a reply",
+        .UnknownDiscriminant { union, value } => "malformed RPC reply: ${union.field()} has the undefined value $value",
+    }
+}
+
+/// Decodes one reply message. `record` is a whole record without its record marks, as
+/// `Assembler.next` lends it.
+///
+/// A reply in which the server refuses the call is well formed: it decodes to a `Reply` whose
+/// verdict is `Refused`.
+// RFC 5531 section 9: `rpc_msg` is `xid`, `msg_type`, then for a reply the `reply_body`, a union
+// on `reply_stat` of `accepted_reply` and `rejected_reply`.
+pub fn decode_reply(record: [u8]) -> Reply fails { Malformed } {
+    let r = std.bytes.Reader.new(record)
+    let xid = Xid { raw: word(mut r)? }
+    let message_type = word(mut r)?
+    if message_type != MESSAGE_TYPE_REPLY {
+        fail Malformed.NotAReply { message_type }
+    }
+    // A reply that the server accepted can still say that the call was not executed. A denied
+    // reply always says so.
+    let verdict = match word(mut r)? {
+        REPLY_STATUS_ACCEPTED => match accepted_reply(mut r)? {
+            // Everything after the status is the procedure's results. The view is cut from
+            // `record` itself, because a view taken through the reader could not leave this
+            // function: the reader is a local.
+            .None => Verdict.Executed { results: record[r.pos()..record.len()] },
+            .Some(why) => Verdict.Refused { why },
+        },
+        REPLY_STATUS_DENIED => Verdict.Refused { why: rejected_reply(mut r)? },
+        value => fail Malformed.UnknownDiscriminant { union: .ReplyStat, value },
+    }
+    Reply { xid, verdict }
+}
+
+/// Reads an `accepted_reply` up to and including its status. `None` means the server executed
+/// the call and the reader stands at the procedure's results; otherwise the reason it did not.
+// RFC 5531 section 9: `accepted_reply` is the server's verifier followed by a union on
+// `accept_stat`. `SUCCESS` carries the procedure's results and `PROG_MISMATCH` carries the
+// lowest and highest supported versions.
+priv fn accepted_reply(mut r: std.bytes.Reader) -> Option<Rejection> fails { Malformed } {
+    let _verifier_flavor = word(mut r)?
+    let _verifier_body = nfspulse.xdr.opaque(mut r, MAX_AUTH_BODY_LENGTH) catch { cause => fail Malformed.Xdr { cause } }
+    let why = match word(mut r)? {
+        ACCEPT_STATUS_SUCCESS => return .None,
+        ACCEPT_STATUS_PROGRAM_UNAVAILABLE => Rejection.ProgramUnavailable,
+        ACCEPT_STATUS_PROGRAM_MISMATCH => {
+            let lowest = word(mut r)?
+            let highest = word(mut r)?
+            Rejection.ProgramMismatch { lowest, highest }
+        },
+        ACCEPT_STATUS_PROCEDURE_UNAVAILABLE => Rejection.ProcedureUnavailable,
+        ACCEPT_STATUS_GARBAGE_ARGUMENTS => Rejection.GarbageArguments,
+        ACCEPT_STATUS_SYSTEM_ERROR => Rejection.SystemError,
+        value => fail Malformed.UnknownDiscriminant { union: .AcceptStat, value },
+    }
+    end(r)?
+    .Some(why)
+}
+
+// RFC 5531 section 9: `rejected_reply` is a union on `reject_stat`. `RPC_MISMATCH` carries the
+// lowest and highest supported RPC versions and `AUTH_ERROR` carries an `auth_stat`.
+priv fn rejected_reply(mut r: std.bytes.Reader) -> Rejection fails { Malformed } {
+    let why = match word(mut r)? {
+        REJECT_STATUS_RPC_MISMATCH => {
+            let lowest = word(mut r)?
+            let highest = word(mut r)?
+            Rejection.RpcVersionMismatch { lowest, highest }
+        },
+        REJECT_STATUS_AUTHENTICATION_ERROR => Rejection.AuthenticationError { status: word(mut r)? },
+        value => fail Malformed.UnknownDiscriminant { union: .RejectStat, value },
+    }
+    end(r)?
+    why
+}
+
+/// Reads one unsigned integer of a reply. An XDR failure becomes this module's failure here, so
+/// the decoding above fails in one way only and reads as the RFC does.
+priv fn word(mut r: std.bytes.Reader) -> u32 fails { Malformed } {
+    nfspulse.xdr.u32(mut r) catch { cause => fail Malformed.Xdr { cause } }
+}
+
+/// Checks that a reply ends where its last field does.
+priv fn end(r: std.bytes.Reader) fails { Malformed } {
+    nfspulse.xdr.finish(r) catch { cause => fail Malformed.Xdr { cause } }
+}
+
+/// A record mark announced data that would take its record past `MAX_RECORD_SIZE`.
+@derive(Copy, Eq, Show)
+pub struct RecordTooLarge {
+    /// Size in bytes that the record would reach.
+    size: u64
+}
+
+pub fn RecordTooLarge.message(e: RecordTooLarge) -> str {
+    "the server sent a record of at least ${e.size} bytes, above the limit of $MAX_RECORD_SIZE; check that the port belongs to an NFS server"
+}
+
+/// Rebuilds RPC records from a TCP byte stream (RFC 5531 section 11).
+///
+/// TCP delivers bytes with no regard for message boundaries: one read may end in the middle of
+/// a record mark, or return several records at once. Add every read with `extend` or `receive`,
+/// then call `next` until it answers `None`.
+pub struct Assembler {
+    /// Bytes received but not yet consumed. It always starts at a record mark.
+    priv unparsed: std.bytes.Bytes
+    /// Data of the fragments already consumed for the record in progress, or the record that
+    /// the last call of `next` lent out.
+    priv record: std.bytes.Bytes
+    /// Whether `record` holds a record that was lent out, which the next call starts by
+    /// dropping.
+    priv lent: bool
+}
+
+/// An assembler with nothing buffered.
+pub fn Assembler.new() -> Assembler {
+    Assembler { unparsed: std.bytes.Bytes.new(), record: std.bytes.Bytes.new(), lent: false }
+}
+
+/// Adds bytes that were received from the connection.
+pub fn Assembler.extend(mut a: Assembler, bytes: [u8]) {
+    a.unparsed.push_bytes(bytes)
+}
+
+/// Reads once from `fd` straight into the assembler, at most `max_bytes`, and returns how many
+/// bytes arrived: zero once the peer has closed the connection. Reading into the assembler's own
+/// buffer saves the copy that `extend` makes.
+pub fn Assembler.receive(mut a: Assembler, fd: std.os.Fd, max_bytes: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.recv_upto(fd, mut a.unparsed, max_bytes)?
+}
+
+/// Bytes held that are not part of a record lent out: received but not yet consumed, plus the
+/// fragments of the record in progress.
+pub fn Assembler.buffered(a: Assembler) -> u64 {
+    a.unparsed.len() + (if a.lent { 0 } else { a.record.len() })
+}
+
+/// The next complete record without its record marks, or `None` if more bytes are needed.
+///
+/// The record is lent: it is a view of the assembler's buffer, and it is gone at the next call.
+/// The compiler holds the caller to that, because it refuses a call that changes the assembler
+/// while the view is in use.
+///
+/// Fails as soon as a record mark announces data that would take the record past
+/// `MAX_RECORD_SIZE`. The stream cannot be brought back into step after that, so the caller must
+/// close the connection.
+pub fn Assembler.next(mut a: Assembler) -> Option<[u8]> fails { RecordTooLarge } {
+    if a.lent {
+        a.record.clear()
+        a.lent = false
+    }
+    loop {
+        let mark_reader = std.bytes.Reader.new(a.unparsed.view_of())
+        let .Some(mark) = mark_reader.u32_be() else { return .None }
+        let is_last_fragment = (mark & LAST_FRAGMENT_FLAG) != 0
+        let fragment_length = (mark & FRAGMENT_LENGTH_MASK).to_u64()
+
+        // The check uses the announced length, before the data arrives, so an oversized record is
+        // refused without being buffered. The record so far is within the limit and the length
+        // is below 2^31, so the sum cannot overflow.
+        let record_size = a.record.len() + fragment_length
+        if record_size > MAX_RECORD_SIZE {
+            fail RecordTooLarge { size: record_size }
+        }
+
+        let fragment_end = RECORD_MARK_SIZE + fragment_length
+        if a.unparsed.len() < fragment_end { return .None }
+        a.record.push_bytes(a.unparsed.view_range(RECORD_MARK_SIZE, fragment_end))
+        a.unparsed.consume(fragment_end)
+        if is_last_fragment {
+            a.lent = true
+            return .Some(a.record.view_of())
+        }
+        continue
+    }
+}

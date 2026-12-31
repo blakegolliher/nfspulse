@@ -1,0 +1,208 @@
+/// Tests of `nfspulse.flights`.
+namespace nfspulse.flights
+
+priv fn xid(raw: u32) -> nfspulse.rpc.Xid {
+    nfspulse.rpc.Xid { raw }
+}
+
+/// A call for slot `slot`, sent at `sent_ns` with a timeout of 100 ns.
+priv fn call(slot: u64, sent_ns: u64) -> Flight {
+    Flight { slot, scheduled_ns: slot * 10, sent_ns, deadline_ns: sent_ns + 100, sent_late: false }
+}
+
+test "calls get consecutive identifiers from the first" {
+    let f = Flights.starting_at(7)
+    assert f.next_xid() == xid(7)
+    f.launch(call(0, 0))
+    assert f.next_xid() == xid(8)
+    f.launch(call(1, 10))
+    assert f.next_xid() == xid(9)
+    assert f.open() == 2
+}
+
+test "a reply takes out its own call, in any order" {
+    let f = Flights.starting_at(100)
+    f.launch(call(0, 0))
+    f.launch(call(1, 10))
+    f.launch(call(2, 20))
+    assert f.land(xid(101)) == .Some(call(1, 10))
+    assert f.land(xid(102)) == .Some(call(2, 20))
+    assert f.land(xid(100)) == .Some(call(0, 0))
+    assert f.open() == 0
+    assert f.oldest() == .None
+}
+
+test "a second reply with the same identifier answers nothing" {
+    let f = Flights.starting_at(100)
+    f.launch(call(0, 0))
+    f.launch(call(1, 10))
+    assert f.land(xid(101)).is_some()
+    assert f.land(xid(101)) == .None
+    assert f.land(xid(100)).is_some()
+    assert f.land(xid(100)) == .None
+    assert f.open() == 0
+}
+
+test "an identifier that no call in flight has answers nothing" {
+    let f = Flights.starting_at(100)
+    assert f.land(xid(100)) == .None
+    f.launch(call(0, 0))
+    // Not yet used, long gone, and far away.
+    assert f.land(xid(101)) == .None
+    assert f.land(xid(99)) == .None
+    assert f.land(xid(0)) == .None
+    assert f.land(xid(0xffff_ffff)) == .None
+    assert f.open() == 1
+}
+
+test "a call is overdue from its deadline on, oldest first" {
+    let f = Flights.starting_at(1)
+    f.launch(call(0, 0))
+    f.launch(call(1, 10))
+    assert f.next_deadline() == .Some(100)
+    assert f.take_overdue(99) == .None
+    assert f.take_overdue(100) == .Some(call(0, 0))
+    assert f.next_deadline() == .Some(110)
+    assert f.take_overdue(100) == .None
+    assert f.take_overdue(500) == .Some(call(1, 10))
+    assert f.take_overdue(500) == .None
+    assert f.next_deadline() == .None
+}
+
+test "a reply after its call was given up answers nothing" {
+    let f = Flights.starting_at(1)
+    f.launch(call(0, 0))
+    assert f.take_overdue(100).is_some()
+    assert f.land(xid(1)) == .None
+}
+
+test "an answered call is skipped when the oldest is asked for" {
+    let f = Flights.starting_at(1)
+    f.launch(call(0, 0))
+    f.launch(call(1, 10))
+    f.launch(call(2, 20))
+    // The middle call is answered first. The oldest is still the first.
+    assert f.land(xid(2)).is_some()
+    assert f.oldest() == .Some(call(0, 0))
+    // When the first goes, the oldest is the third: the second was answered.
+    assert f.take_overdue(100) == .Some(call(0, 0))
+    assert f.oldest() == .Some(call(2, 20))
+    assert f.next_deadline() == .Some(120)
+}
+
+test "taking the oldest empties the ring in order" {
+    let f = Flights.starting_at(1)
+    f.launch(call(0, 0))
+    f.launch(call(1, 10))
+    f.launch(call(2, 20))
+    assert f.land(xid(2)).is_some()
+    assert f.take_oldest() == .Some(call(0, 0))
+    assert f.take_oldest() == .Some(call(2, 20))
+    assert f.take_oldest() == .None
+    assert f.open() == 0
+}
+
+test "identifiers wrap from the highest to zero without losing a call" {
+    let f = Flights.starting_at(0xffff_fffe)
+    f.launch(call(0, 0))
+    f.launch(call(1, 10))
+    f.launch(call(2, 20))
+    f.launch(call(3, 30))
+    assert f.next_xid() == xid(2)
+    assert f.land(xid(0)) == .Some(call(2, 20))
+    assert f.land(xid(0xffff_ffff)) == .Some(call(1, 10))
+    assert f.land(xid(1)) == .Some(call(3, 30))
+    assert f.land(xid(0xffff_fffe)) == .Some(call(0, 0))
+    assert f.next_xid() == xid(2)
+}
+
+test "the ring grows when more calls are in flight than it has seats, and keeps them all" {
+    let f = Flights.starting_at(1000)
+    let seats = f.seats()
+    // Move the head away from position zero first, so that growing has to unwrap the ring.
+    for slot in 0..5 { f.launch(call(slot, slot)) }
+    for slot in 0..5 { assert f.land(xid(1000 + slot.to_u32())) == .Some(call(slot, slot)) }
+    for slot in 5..(5 + 3 * seats) { f.launch(call(slot, slot)) }
+    assert f.seats() == 4 * seats
+    assert f.open() == 3 * seats
+    for slot in 5..(5 + 3 * seats) {
+        assert f.land(xid(1000 + slot.to_u32())) == .Some(call(slot, slot))
+    }
+    assert f.open() == 0
+}
+
+test "a ring that is emptied as fast as it fills does not grow" {
+    let f = Flights.starting_at(0)
+    let seats = f.seats()
+    for slot in 0..(10 * seats) {
+        f.launch(call(slot, slot))
+        assert f.land(xid(slot.to_u32())) == .Some(call(slot, slot))
+    }
+    assert f.seats() == seats
+}
+
+/// What `Flights` must do, written the plain way: a list that is searched.
+priv struct Model {
+    xids: Vec<u32>
+    calls: Vec<Flight>
+    next: u32
+}
+
+priv fn Model.position(m: Model, wanted: u32) -> Option<u64> {
+    for index in 0..m.xids.len() {
+        if m.xids[index] == wanted { return .Some(index) }
+    }
+    .None
+}
+
+priv fn Model.take(mut m: Model, index: u64) -> Flight {
+    let flight = m.calls[index]
+    let _ = try m.xids.remove(index)
+    let _ = try m.calls.remove(index)
+    flight
+}
+
+test "the ring answers like a searched list, whatever is done to it" (seed: u64, mut random: std.Tape) {
+    let first = if random.pick(2) == 0 { 0xffff_fff0u32 } else { random.pick(0x1_0000_0000).to_u32() }
+    let f = Flights.starting_at(first)
+    let model = Model { xids: [], calls: [], next: first }
+    let now = 0u64
+    for step in 0..200 {
+        now += random.pick(40)
+        match random.pick(6) {
+            0 | 1 | 2 => {
+                let flight = call(step, now)
+                assert f.next_xid() == xid(model.next)
+                f.launch(flight)
+                model.xids.push(model.next)
+                model.calls.push(flight)
+                model.next = model.next.wrapping_add(1)
+            },
+            3 | 4 => {
+                // A reply: for a call in flight, for one that left, or for none at all.
+                let wanted = match random.pick(4) {
+                    0 => random.pick(0x1_0000_0000).to_u32(),
+                    1 => model.next.wrapping_sub(1 + random.pick(80).to_u32()),
+                    _ => if model.xids.len() == 0 { model.next } else { model.xids[random.pick(model.xids.len())] },
+                }
+                let expected: Option<Flight> = match model.position(wanted) {
+                    .Some(index) => .Some(model.take(index)),
+                    .None => .None,
+                }
+                assert f.land(xid(wanted)) == expected
+            },
+            _ => {
+                // The deadlines have come for every call sent 100 ns ago or longer.
+                loop {
+                    let expected: Option<Flight> = if model.calls.len() > 0 && model.calls[0].deadline_ns <= now { .Some(model.take(0)) } else { .None }
+                    assert f.take_overdue(now) == expected
+                    if expected.is_none() { break }
+                    continue
+                }
+            },
+        }
+        assert f.open() == model.calls.len()
+        let oldest: Option<Flight> = if model.calls.len() > 0 { .Some(model.calls[0]) } else { .None }
+        assert f.oldest() == oldest
+    }
+}

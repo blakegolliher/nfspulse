@@ -1,0 +1,37 @@
+/// Experiment: can a client socket be bound to a chosen source port before it connects?
+///
+/// `--reserved-port` sends NFS and MOUNT requests from a port below 1024. That is a `bind`
+/// before the `connect`. This program binds to a port given on the command line (one above
+/// 1023, so it needs no privilege), connects, and prints the port the kernel reports.
+///
+///   blood run exp.bind.main -- SERVER_PORT SOURCE_PORT
+namespace exp.bind
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: bind SERVER_PORT SOURCE_PORT")
+        return 2
+    }
+    let server_port = (std.num.parse_u64(args[0]) ?? 0).to_u16()
+    let source_port = (std.num.parse_u64(args[1]) ?? 0).to_u16()
+    match try connect_from(server_port, source_port) {
+        .Ok(port) => {
+            std.sys.Stdio.eprintln("connected from source port $port")
+            if port == source_port { 0 } else { 1 }
+        },
+        .Err(cause) => {
+            std.sys.Stdio.eprintln("bind: ${cause.kind.message()}")
+            1
+        },
+    }
+}
+
+priv fn connect_from(server_port: u16, source_port: u16) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let loopback = std.sys.Ipv4Addr.LOCALHOST
+    let fd = std.sys.Net.socket(.V4, .Stream)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.bind(fd, std.sys.SocketAddr.v4(loopback, source_port))?
+    std.sys.Net.connect_fd(fd, std.sys.SocketAddr.v4(loopback, server_port))?
+    std.sys.Net.local_port(fd)?
+}

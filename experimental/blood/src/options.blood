@@ -1,0 +1,276 @@
+/// The command-line options.
+///
+/// The options, their names, defaults, bounds and help texts are those of the reference. The
+/// parser is the standard library's (`@derive(cli.Command)`). It checks every value against the
+/// bounds named here, so the rest of the program can rely on them: an interval, for one, is
+/// never zero.
+namespace nfspulse.options
+
+/// The version this program reports: that of the reference it follows.
+pub const VERSION: str = "0.1.1"
+
+/// Shortest accepted `--interval`. One probe per millisecond is already a thousand requests a
+/// second for each RPC type and endpoint.
+priv const MIN_INTERVAL_MS: u64 = 1
+
+/// Longest accepted `--interval`. Latency is graphed in one-second columns, and a column
+/// without a single probe would be a hole in the graph.
+priv const MAX_INTERVAL_MS: u64 = 1000
+
+/// Shortest accepted `--timeout`. The option counts whole milliseconds, and with a timeout of
+/// zero every probe would be lost the moment it is sent.
+priv const MIN_TIMEOUT_MS: u64 = 1
+
+/// Longest accepted `--timeout`. A probe that has waited a minute is lost by any standard.
+priv const MAX_TIMEOUT_MS: u64 = 60000
+
+/// The usage line. The derive would write `[TARGET]...`, because a list may be empty to it.
+priv const USAGE: str = "nfspulse [OPTIONS] <TARGET>..."
+
+/// Printed below the list of options by `--help`.
+priv const HELP_FOOTER: str = "Each endpoint is probed in up to three ways, and the latency is divided into
+layers by comparing them:
+
+  network   a TCP handshake with the NFS port
+  rpc       what an NFS NULL call takes beyond the handshake
+  metadata  what an NFS GETATTR call takes beyond NULL (needs --export)
+
+The layers are differences between the medians of separate probes, so they
+are estimates. nfspulse reads only: it mounts nothing and writes nothing."
+
+/// The value of `--interval`: a whole number of milliseconds from 1 to 1000.
+@derive(Copy, Eq, Show)
+pub struct Interval {
+    ms: u64
+}
+
+/// The value of `--timeout`: a whole number of milliseconds from 1 to 60000.
+@derive(Copy, Eq, Show)
+pub struct Timeout {
+    ms: u64
+}
+
+/// The value of `--count`: a whole number of probes, at least one.
+@derive(Copy, Eq, Show)
+pub struct Count {
+    probes: u64
+}
+
+/// The value of `--port`: a TCP port.
+@derive(Copy, Eq, Show)
+pub struct Port {
+    number: u16
+}
+
+/// The value of `--mount-port`: a TCP port that is not zero.
+@derive(Copy, Eq, Show)
+pub struct MountPort {
+    number: u16
+}
+
+impl cli.Value for nfspulse.options.Interval {
+    fn kind() -> cli.Kind { cli.Kind.One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        nfspulse.options.Interval { ms: milliseconds(cli.internal.last(texts), MIN_INTERVAL_MS, MAX_INTERVAL_MS)? }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for nfspulse.options.Timeout {
+    fn kind() -> cli.Kind { cli.Kind.One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        nfspulse.options.Timeout { ms: milliseconds(cli.internal.last(texts), MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)? }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for nfspulse.options.Count {
+    fn kind() -> cli.Kind { cli.Kind.One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        let text = cli.internal.last(texts)
+        let probes = match whole_number(text) {
+            .Number(value) => value,
+            .Negative => fail cli.ValueError { text, detail: INVALID_DIGIT },
+            .Not(why) => fail cli.ValueError { text, detail: why },
+        }
+        if probes == 0 { fail cli.ValueError { text, detail: "0 is not in 1..18446744073709551615" } }
+        nfspulse.options.Count { probes }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for nfspulse.options.Port {
+    fn kind() -> cli.Kind { cli.Kind.One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        nfspulse.options.Port { number: port(cli.internal.last(texts), 0)? }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+impl cli.Value for nfspulse.options.MountPort {
+    fn kind() -> cli.Kind { cli.Kind.One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        nfspulse.options.MountPort { number: port(cli.internal.last(texts), 1)? }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
+/// What the text of a numeric option turned out to be.
+priv enum Whole {
+    /// A number that fits 64 bits.
+    Number(u64)
+    /// A minus sign and digits: a number, but below every bound an option has.
+    Negative
+    /// No number. The sentence says why.
+    Not(str)
+}
+
+priv const INVALID_DIGIT: str = "invalid digit found in string"
+
+/// Reads a number written in decimal digits, with an optional plus sign before them, as the
+/// reference does. The sentences for text that is no number are the reference's too, so that a
+/// user sees the same words from both programs.
+priv fn whole_number(text: str) -> Whole {
+    if text.len() == 0 { return .Not("cannot parse integer from empty string") }
+    let first = text.byte(0)
+    let digits_from: u64 = if first == '+' || first == '-' { 1 } else { 0 }
+    if digits_from == text.len() { return .Not(INVALID_DIGIT) }
+    for index in digits_from..text.len() {
+        let byte = text.byte(index)
+        if byte < '0' || byte > '9' { return .Not(INVALID_DIGIT) }
+    }
+    if first == '-' { return .Negative }
+    let number: Option<u64> = try std.num.parse_u64(text[digits_from..text.len()])
+    match number {
+        .Some(value) => .Number(value),
+        .None => .Not("number too large to fit in target type"),
+    }
+}
+
+/// A whole number of milliseconds that must lie between `minimum` and `maximum`.
+priv fn milliseconds(move text: str, minimum: u64, maximum: u64) -> u64 fails { cli.ValueError } {
+    if whole_number(text) is .Number(value) {
+        if value >= minimum && value <= maximum { return value }
+    }
+    fail cli.ValueError { text, detail: "must be a whole number of milliseconds from $minimum to $maximum" }
+}
+
+/// A TCP port that is at least `minimum`.
+priv fn port(move text: str, minimum: u64) -> u16 fails { cli.ValueError } {
+    match whole_number(text) {
+        .Number(value) => if value >= minimum && value <= 65535 { return value.to_u16() },
+        .Negative => (),
+        .Not(why) => fail cli.ValueError { text, detail: why },
+    }
+    fail cli.ValueError { text: text.clone(), detail: "$text is not in $minimum..=65535" }
+}
+
+/// The command line as the derive reads it. `parse` turns it into `Options`.
+@derive(cli.Command)
+@cli.Command(name: "nfspulse", about: "Probes NFS servers with harmless requests and reports the latency of each")
+priv struct Arguments {
+    @cli.Command(value_name: "PATH", help: "Export whose root directory the GETATTR probe reads; adds the metadata layer")
+    export: Option<str>,
+    @cli.Command(value_name: "MS", default: "100", help: "Time between probes of each RPC type, per endpoint, in milliseconds")
+    interval: Interval,
+    @cli.Command(value_name: "MS", default: "2000", help: "A probe with no reply after this many milliseconds counts as lost")
+    timeout: Timeout,
+    @cli.Command(value_name: "N", help: "Send N probes of each type, print a summary, and exit")
+    count: Option<Count>,
+    // The two flags are counted, because the derive takes a flag any number of times and the
+    // reference takes it once.
+    @cli.Command(count: true, help: "Write one JSON object per second to standard output instead of showing the terminal UI")
+    json: u8,
+    @cli.Command(value_name: "PORT", default: "2049", help: "TCP port of the NFS service")
+    port: Port,
+    @cli.Command(value_name: "PORT", require: "export", help: "TCP port of the MOUNT service [default: ask the server's port mapper]")
+    mount_port: Option<MountPort>,
+    @cli.Command(count: true, help: "Send NFS and MOUNT requests from a source port below 1024, which many exports require; needs root")
+    reserved_port: u8,
+    @cli.Command(positional: true, value_name: "TARGET", help: "Host names or IP addresses of the NFS servers to probe")
+    targets: Vec<str>,
+}
+
+/// What the user asked for, checked against the bounds of each option.
+@derive(Eq, Show)
+pub struct Options {
+    /// Export whose root directory the GETATTR probe reads, if one was named.
+    export: Option<str>
+    /// Time between probes of each RPC type, per endpoint, in milliseconds: 1 to 1000.
+    interval_ms: u64
+    /// A probe with no reply after this many milliseconds counts as lost: 1 to 60000.
+    timeout_ms: u64
+    /// Number of probes of each type to send, at least 1, or `None` to probe until stopped.
+    count: Option<u64>
+    /// Whether to write one JSON object per second instead of showing the terminal UI.
+    json: bool
+    /// TCP port of the NFS service.
+    port: u16
+    /// TCP port of the MOUNT service, never zero, or `None` to ask the server's port mapper.
+    mount_port: Option<u16>
+    /// Whether to send NFS and MOUNT requests from a source port below 1024.
+    reserved_port: bool
+    /// Host names or IP addresses of the NFS servers to probe: at least one.
+    targets: Vec<str>
+}
+
+/// Reads a command line. `arguments` are the words after the program's name.
+///
+/// Fails with what the user is to be told: the help page or the version (status 0), or the
+/// reason the line was refused (status 2). The text is laid out as the reference lays it out.
+pub fn parse(arguments: Vec<str>) -> Options fails { cli.Usage } {
+    let spec = cli.describe<Arguments>("nfspulse")
+    let spec = cli.with_version(move spec, "nfspulse $VERSION")
+    let spec = cli.with_after_help(move spec, HELP_FOOTER)
+    let spec = cli.with_usage_lines(move spec, [USAGE])
+    // Help is not wrapped: the reference does not wrap it when its output is not a terminal,
+    // and a page that looks the same everywhere can be compared.
+    let spec = cli.with_wrap(move spec, 0)
+    let given = cli.parse_spec<Arguments>(move spec, arguments) catch { usage => fail as_the_reference_says(move usage) }
+    if given.json > 1 { fail refusal("the argument '--json' cannot be used multiple times", USAGE) }
+    if given.reserved_port > 1 { fail refusal("the argument '--reserved-port' cannot be used multiple times", USAGE) }
+    // The derive takes a list of targets of any length. The reference wants at least one.
+    if given.targets.len() == 0 {
+        fail refusal("the following required arguments were not provided:\n  <TARGET>...", "nfspulse <TARGET>...")
+    }
+    Options {
+        export: given.export,
+        interval_ms: given.interval.ms,
+        timeout_ms: given.timeout.ms,
+        count: match given.count {
+            .Some(count) => .Some(count.probes),
+            .None => .None,
+        },
+        json: given.json == 1,
+        port: given.port.number,
+        mount_port: match given.mount_port {
+            .Some(port) => .Some(port.number),
+            .None => .None,
+        },
+        reserved_port: given.reserved_port == 1,
+        targets: given.targets,
+    }
+}
+
+/// A refusal that the derive cannot make itself, in the layout of its own.
+priv fn refusal(problem: str, usage: str) -> cli.Usage {
+    cli.refuse("error: $problem\n\nUsage: $usage\n\nFor more information, try '--help'.\n")
+}
+
+/// Closes the gaps between the library's wording and the reference's.
+priv fn as_the_reference_says(move usage: cli.Usage) -> cli.Usage {
+    // The list of targets is not optional.
+    usage.message = usage.message.replace("[TARGET]...", "<TARGET>...")
+    // The reference prints no usage line under a value that is wrong or missing.
+    let about_a_value = match usage.kind {
+        .Error { err } => err is .InvalidValue { .. } || err is .MissingValue { .. },
+        _ => false,
+    }
+    if about_a_value {
+        let found: Option<u64> = try usage.message.find("\n\nUsage: ")
+        if found is .Some(at) {
+            usage.message = "${usage.message[0..at]}\n\nFor more information, try '--help'.\n"
+        }
+    }
+    usage
+}

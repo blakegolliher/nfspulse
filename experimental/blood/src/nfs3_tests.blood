@@ -1,0 +1,41 @@
+/// Tests of `nfspulse.nfs3` against RFC 1813.
+namespace nfspulse.nfs3
+
+test "NULL is procedure 0 of version 3 of program 100003" {
+    // RFC 1813 section 2.1: `NFS_PROGRAM = 100003`, `NFS_V3 = 3`; section 3.3.0: procedure 0.
+    assert NULL == nfspulse.rpc.Procedure { program: 100003, version: 3, number: 0 }
+    assert DEFAULT_PORT == 2049
+}
+
+test "a NULL call is the record that RFC 5531 and RFC 1813 give together" {
+    let out = std.bytes.Bytes.new()
+    nfspulse.rpc.encode_call(mut out, nfspulse.rpc.Xid { raw: 0xcafe_f00d }, NULL, .None, b"")
+    let expected: [u8; 44] = [
+        0x80, 0x00, 0x00, 0x28, // record mark: last fragment, 40 bytes
+        0xca, 0xfe, 0xf0, 0x0d, // xid
+        0x00, 0x00, 0x00, 0x00, // msg_type = CALL
+        0x00, 0x00, 0x00, 0x02, // rpcvers = 2
+        0x00, 0x01, 0x86, 0xa3, // prog = 100003
+        0x00, 0x00, 0x00, 0x03, // vers = 3
+        0x00, 0x00, 0x00, 0x00, // proc = NULL
+        0x00, 0x00, 0x00, 0x00, // cred.flavor = AUTH_NONE
+        0x00, 0x00, 0x00, 0x00, // cred.body length = 0
+        0x00, 0x00, 0x00, 0x00, // verf.flavor = AUTH_NONE
+        0x00, 0x00, 0x00, 0x00, // verf.body length = 0
+    ]
+    assert out.into_vec() == expected
+}
+
+test "NULL returns nothing, and nothing is accepted" {
+    check_null_result(b"")?
+}
+
+test "result bytes after a NULL call are refused, however many" {
+    assert (try check_null_result(b"\x00\x00\x00\x00")) == .Err(Malformed { cause: .TrailingBytes { count: 4 } })
+    assert (try check_null_result(b"\x01")) == .Err(Malformed { cause: .TrailingBytes { count: 1 } })
+}
+
+test "the error says that the reply was malformed, in the words of the reference" {
+    let e = Malformed { cause: .TrailingBytes { count: 4 } }
+    assert e.message() == "malformed NFS reply: the message has 4 unexpected bytes after its last field"
+}

@@ -9,20 +9,6 @@ use std::time::{Duration, Instant};
 
 use crate::endpoint::EndpointId;
 
-/// How long after its scheduled time a probe may be sent before it counts as
-/// a late send.
-///
-/// A healthy client sends within about 0.2 ms of the schedule, so a delay of
-/// more than a millisecond means the client itself is short of CPU, and its
-/// measurements deserve less trust.
-pub const LATE_SEND_THRESHOLD: Duration = Duration::from_millis(1);
-
-/// Returns true if a probe due at `due` and written at `sent_at` counts as a
-/// late send.
-pub fn is_late_send(due: Instant, sent_at: Instant) -> bool {
-    sent_at.saturating_duration_since(due) > LATE_SEND_THRESHOLD
-}
-
 /// The kinds of probe. Each one measures the path to the server up to a
 /// different depth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -108,6 +94,20 @@ pub struct Sample {
     pub sent_late: bool,
     /// What became of the probe.
     pub outcome: ProbeOutcome,
+}
+
+/// How long after its scheduled time a probe may be sent before it counts as
+/// a late send.
+///
+/// A healthy client sends within about 0.2 ms of the schedule, so a delay of
+/// more than a millisecond means the client itself is short of CPU, and its
+/// measurements deserve less trust.
+pub const LATE_SEND_THRESHOLD: Duration = Duration::from_millis(1);
+
+/// Returns true if a probe due at `due` and written at `sent_at` counts as a
+/// late send.
+pub fn is_late_send(due: Instant, sent_at: Instant) -> bool {
+    sent_at.saturating_duration_since(due) > LATE_SEND_THRESHOLD
 }
 
 #[cfg(test)]

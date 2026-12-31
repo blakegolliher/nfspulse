@@ -1,4 +1,13 @@
 //! The command-line options.
+//!
+//! `main` parses them once and chooses from them how the run is shown. The
+//! chosen mode hands them to [`run::start`](crate::run::start), which
+//! resolves the targets and turns the rest into the plan for the probing
+//! threads. The mode also reads from them what its output states, such as
+//! the interval and the timeout.
+//!
+//! The parser checks every value against the bounds named here, so the rest
+//! of the crate can rely on them: an interval, for one, is never zero.
 
 use std::time::Duration;
 
@@ -16,7 +25,8 @@ const MIN_INTERVAL: Duration = Duration::from_millis(1);
 /// and a column without a single probe would be a hole in the graph.
 const MAX_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Shortest accepted `--timeout`.
+/// Shortest accepted `--timeout`. The option counts whole milliseconds, and
+/// with a timeout of zero every probe would be lost the moment it is sent.
 const MIN_TIMEOUT: Duration = Duration::from_millis(1);
 
 /// Longest accepted `--timeout`. A probe that has waited a minute is lost by
@@ -192,32 +202,20 @@ mod tests {
     }
 
     #[test]
-    fn the_mount_port_needs_an_export_and_cannot_be_zero() {
-        assert!(parse(&["--mount-port", "20048", "vip1"]).is_err());
-        assert!(parse(&["--export", "/data", "--mount-port", "0", "vip1"]).is_err());
-        assert!(parse(&["--export", "/data", "--mount-port", "20048", "vip1"]).is_ok());
-    }
-
-    #[test]
-    fn the_help_text_says_that_layers_are_estimates() {
-        use clap::CommandFactory;
-
-        let help = Options::command().render_help().to_string();
-        assert!(help.contains("estimates"), "{help}");
-    }
-
-    #[test]
-    fn requires_a_target() {
-        assert!(parse(&[]).is_err());
-    }
-
-    #[test]
     fn rejects_intervals_outside_one_millisecond_to_one_second() {
         assert!(parse(&["--interval", "0", "vip1"]).is_err());
         assert!(parse(&["--interval", "1001", "vip1"]).is_err());
         assert!(parse(&["--interval", "fast", "vip1"]).is_err());
         assert!(parse(&["--interval", "1", "vip1"]).is_ok());
         assert!(parse(&["--interval", "1000", "vip1"]).is_ok());
+    }
+
+    #[test]
+    fn the_range_error_tells_the_user_the_limits() {
+        let error = parse(&["--interval", "5000", "vip1"])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("from 1 to 1000"), "{error}");
     }
 
     #[test]
@@ -233,10 +231,22 @@ mod tests {
     }
 
     #[test]
-    fn the_range_error_tells_the_user_the_limits() {
-        let error = parse(&["--interval", "5000", "vip1"])
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("from 1 to 1000"), "{error}");
+    fn the_mount_port_needs_an_export_and_cannot_be_zero() {
+        assert!(parse(&["--mount-port", "20048", "vip1"]).is_err());
+        assert!(parse(&["--export", "/data", "--mount-port", "0", "vip1"]).is_err());
+        assert!(parse(&["--export", "/data", "--mount-port", "20048", "vip1"]).is_ok());
+    }
+
+    #[test]
+    fn requires_a_target() {
+        assert!(parse(&[]).is_err());
+    }
+
+    #[test]
+    fn the_help_text_says_that_layers_are_estimates() {
+        use clap::CommandFactory;
+
+        let help = Options::command().render_help().to_string();
+        assert!(help.contains("estimates"), "{help}");
     }
 }

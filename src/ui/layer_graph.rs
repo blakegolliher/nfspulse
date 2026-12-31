@@ -279,9 +279,9 @@ fn render_column(
     // cell, would be empty and say that there is no data. It gets the
     // smallest mark there is.
     if rows_shown == 0
-        && let Some(lowest_segment) = column.segments.first()
+        && let Some(band) = thickest_band(column)
     {
-        paint_smallest_mark(buffer, x, baseline_y, lowest_segment.band, theme);
+        paint_smallest_mark(buffer, x, baseline_y, band, theme);
         rows_shown = 1;
     }
 
@@ -318,6 +318,23 @@ fn render_bands(
         }
     }
     rows_shown
+}
+
+/// Returns the band that makes up the most of a column's latency, or `None`
+/// for a column without a latency. Of two bands of the same thickness it is
+/// the lower one.
+///
+/// The smallest mark stands for the whole column, so it names this band.
+/// A column that is a little higher shows the same band, because
+/// [`choose_fill`] keeps what covers the most of a cell.
+fn thickest_band(column: &Column) -> Option<Band> {
+    let mut thickest = column.segments.first()?;
+    for segment in &column.segments {
+        if segment.thickness > thickest.thickness {
+            thickest = segment;
+        }
+    }
+    Some(thickest.band)
 }
 
 /// Returns the row, counted from the bottom, for the mark of an unanswered
@@ -890,7 +907,29 @@ mod tests {
             ColorMode::TrueColor,
         );
         assert_eq!(symbols_from_the_bottom(&buffer, 0), ["▁", " ", " ", " "]);
-        assert_eq!(buffer[(0, 3)].fg, color_of(Band::Network));
+        // The mark names the band that is most of the latency.
+        assert_eq!(buffer[(0, 3)].fg, color_of(Band::Rpc));
+    }
+
+    #[test]
+    fn a_low_column_names_the_same_band_whether_or_not_it_reaches_a_block() {
+        // Four rows of 25,000. The first column covers a thousandth of the
+        // lowest row and gets the smallest mark. The second covers an eighth
+        // of it and is drawn as a block of that height. Both are mostly
+        // metadata.
+        let buffer = draw(
+            &[
+                column(&[(Band::Network, 5), (Band::Metadata, 20)]),
+                column(&[(Band::Network, 625), (Band::Metadata, 2500)]),
+            ],
+            4,
+            100_000,
+            ColorMode::TrueColor,
+        );
+        for x in [0, 1] {
+            assert_eq!(symbols_from_the_bottom(&buffer, x), ["▁", " ", " ", " "]);
+            assert_eq!(buffer[(x, 3)].fg, color_of(Band::Metadata));
+        }
     }
 
     #[test]
@@ -937,6 +976,7 @@ mod tests {
                 column(&[(Band::Network, 35)]),
                 column(&[(Band::Network, 60), (Band::Rpc, 40)]),
                 column(&[(Band::Rpc, 215)]),
+                column(&[(Band::Network, 60), (Band::Metadata, 140)]),
             ],
             3,
             1500,
@@ -945,6 +985,9 @@ mod tests {
         assert_eq!(symbols_from_the_bottom(&buffer, 0), ["░", " ", " "]);
         assert_eq!(symbols_from_the_bottom(&buffer, 1), ["░", " ", " "]);
         assert_eq!(symbols_from_the_bottom(&buffer, 2), ["▒", " ", " "]);
+        // The character is that of the band that is most of the latency,
+        // which is the band a display with color shows for this column.
+        assert_eq!(symbols_from_the_bottom(&buffer, 3), ["▓", " ", " "]);
     }
 
     #[test]

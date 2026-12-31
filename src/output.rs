@@ -7,7 +7,7 @@ use std::fmt;
 use std::time::Duration;
 
 use crate::endpoint::Endpoint;
-use crate::sample::ProbeKind;
+use crate::sample::{DeepestProbe, ProbeKind};
 use crate::statistics::{EndpointStatistics, ProbeStatistics, RunStatistics};
 
 /// The text shown in place of a number that does not exist, such as the
@@ -24,6 +24,9 @@ pub struct Summary<'run> {
     pub endpoints: &'run [Endpoint],
     /// The statistics of the run.
     pub statistics: &'run RunStatistics,
+    /// The deepest probe of the run. Only a run that reaches GETATTR has a
+    /// row for it and a metadata layer.
+    pub deepest_probe: DeepestProbe,
     /// The time between probes of each RPC type.
     pub interval: Duration,
     /// The time after which a probe counted as lost.
@@ -44,13 +47,13 @@ impl fmt::Display for Summary<'_> {
             write_table_header(formatter)?;
             let statistics = self.statistics.endpoint(endpoint.id);
             for kind in ProbeKind::ALL {
-                let probe = statistics.probe(kind);
-                // A kind with no probes at all was not part of this run.
-                if probe.probes() > 0 {
-                    write_probe_row(formatter, kind, probe)?;
+                let is_part_of_the_run =
+                    kind != ProbeKind::Getattr || self.deepest_probe == DeepestProbe::Getattr;
+                if is_part_of_the_run {
+                    write_probe_row(formatter, kind, statistics.probe(kind))?;
                 }
             }
-            write_layers_row(formatter, statistics)?;
+            write_layers_row(formatter, statistics, self.deepest_probe)?;
         }
         writeln!(formatter)?;
         for line in EXPLANATION {
@@ -107,6 +110,7 @@ fn write_probe_row(
 fn write_layers_row(
     formatter: &mut fmt::Formatter<'_>,
     statistics: &EndpointStatistics,
+    deepest_probe: DeepestProbe,
 ) -> fmt::Result {
     let layers = statistics.layers();
     write!(
@@ -116,7 +120,7 @@ fn write_layers_row(
         format_milliseconds(layers.network),
         format_milliseconds(layers.rpc)
     )?;
-    if statistics.probe(ProbeKind::Getattr).probes() > 0 {
+    if deepest_probe == DeepestProbe::Getattr {
         write!(
             formatter,
             "   metadata {}",
@@ -164,9 +168,9 @@ mod tests {
         sample(kind, ProbeOutcome::Answered { latency })
     }
 
-    /// Returns the words of the summary row that starts with `label`, for a
-    /// run against one endpoint with the given samples.
-    fn summary_row(samples: &[Sample], label: &str) -> Option<Vec<String>> {
+    /// Returns the summary of a run against one endpoint with the given
+    /// samples.
+    fn summary_text(samples: &[Sample], deepest_probe: DeepestProbe) -> String {
         let endpoints = endpoint::resolve_targets(&["127.0.0.1".to_string()]).unwrap();
         let mut statistics = RunStatistics::new(1, TIMEOUT);
         for sample in samples {
@@ -175,10 +179,21 @@ mod tests {
         let summary = Summary {
             endpoints: &endpoints,
             statistics: &statistics,
+            deepest_probe,
             interval: INTERVAL,
             timeout: TIMEOUT,
         };
-        let text = summary.to_string();
+        summary.to_string()
+    }
+
+    /// Returns the words of the row that starts with `label` in the summary
+    /// of a run against one endpoint with the given samples.
+    fn summary_row(
+        samples: &[Sample],
+        deepest_probe: DeepestProbe,
+        label: &str,
+    ) -> Option<Vec<String>> {
+        let text = summary_text(samples, deepest_probe);
         let row = text
             .lines()
             .find(|line| line.split_whitespace().next() == Some(label))?;
@@ -194,7 +209,7 @@ mod tests {
         ];
         // The steps between the medians 1, 3 and 7 ms are 1, 2 and 4 ms.
         assert_eq!(
-            summary_row(&samples, "layers").unwrap(),
+            summary_row(&samples, DeepestProbe::Getattr, "layers").unwrap(),
             [
                 "layers", "network", "1.000", "rpc", "2.000", "metadata", "4.000"
             ]
@@ -208,10 +223,30 @@ mod tests {
             answered(ProbeKind::Null, 3),
         ];
         assert_eq!(
-            summary_row(&samples, "layers").unwrap(),
+            summary_row(&samples, DeepestProbe::Null, "layers").unwrap(),
             ["layers", "network", "1.000", "rpc", "2.000"]
         );
-        assert_eq!(summary_row(&samples, "getattr"), None);
+        assert_eq!(summary_row(&samples, DeepestProbe::Null, "getattr"), None);
+    }
+
+    #[test]
+    fn a_run_with_an_export_has_a_getattr_row_before_any_getattr_probe_has_an_outcome() {
+        // A run that is interrupted early may have heard of no GETATTR probe
+        // yet. Its summary must not look like that of a run without an
+        // export.
+        let samples = [answered(ProbeKind::Handshake, 1)];
+        assert_eq!(
+            summary_row(&samples, DeepestProbe::Getattr, "getattr").unwrap(),
+            [
+                "getattr", "0", "0", "0", "0", "n/a", "n/a", "n/a", "n/a", "n/a", "n/a"
+            ]
+        );
+        assert_eq!(
+            summary_row(&samples, DeepestProbe::Getattr, "layers").unwrap(),
+            [
+                "layers", "network", "1.000", "rpc", "n/a", "metadata", "n/a"
+            ]
+        );
     }
 
     #[test]
@@ -222,7 +257,7 @@ mod tests {
             sample(ProbeKind::Getattr, ProbeOutcome::Lost),
         ];
         assert_eq!(
-            summary_row(&samples, "layers").unwrap(),
+            summary_row(&samples, DeepestProbe::Getattr, "layers").unwrap(),
             [
                 "layers", "network", "1.000", "rpc", "2.000", "metadata", "n/a"
             ]
@@ -250,28 +285,15 @@ mod tests {
     }
 
     #[test]
-    fn prints_one_row_per_probe_kind_that_ran() {
-        let endpoints = endpoint::resolve_targets(&["127.0.0.1".to_string()]).unwrap();
-        let mut statistics = RunStatistics::new(1, TIMEOUT);
-        for microseconds in [200, 100, 300] {
-            let latency = Duration::from_micros(microseconds);
-            statistics.record(&null_sample(ProbeOutcome::Answered { latency }));
-        }
-        statistics.record(&null_sample(ProbeOutcome::Lost));
-
-        let summary = Summary {
-            endpoints: &endpoints,
-            statistics: &statistics,
-            interval: INTERVAL,
-            timeout: TIMEOUT,
-        };
-        let text = summary.to_string();
+    fn the_summary_begins_with_a_title_and_a_table_for_each_endpoint() {
+        let text = summary_text(&[null_sample(ProbeOutcome::Lost)], DeepestProbe::Null);
         let lines: Vec<&str> = text.lines().collect();
 
         assert_eq!(
             lines[0],
             "nfspulse summary: NFSv3 over TCP, interval 100 ms, timeout 2000 ms"
         );
+        assert_eq!(lines[1], "");
         assert_eq!(lines[2], "127.0.0.1");
         let header: Vec<&str> = lines[3].split_whitespace().collect();
         assert_eq!(
@@ -281,39 +303,32 @@ mod tests {
                 "max"
             ]
         );
+    }
+
+    #[test]
+    fn a_row_counts_the_probes_and_gives_the_percentiles_of_the_answers() {
+        let mut samples = Vec::new();
+        for microseconds in [200, 100, 300] {
+            let latency = Duration::from_micros(microseconds);
+            samples.push(null_sample(ProbeOutcome::Answered { latency }));
+        }
+        samples.push(null_sample(ProbeOutcome::Lost));
+
         // Four probes, one lost. Of the three answers the median is the
         // second smallest, 0.200 ms. There are too few samples for p99.9.
-        let row: Vec<&str> = lines[4].split_whitespace().collect();
         assert_eq!(
-            row,
+            summary_row(&samples, DeepestProbe::Null, "null").unwrap(),
             [
                 "null", "4", "1", "0", "0", "0.100", "0.200", "0.300", "0.300", "n/a", "0.300"
             ]
         );
-        // Handshake and GETATTR did not run, so they have no row.
-        for line in &lines {
-            let label = line.split_whitespace().next();
-            assert_ne!(label, Some("handshake"));
-            assert_ne!(label, Some("getattr"));
-        }
     }
 
     #[test]
     fn a_probe_that_was_never_answered_shows_no_latency() {
-        let endpoints = endpoint::resolve_targets(&["127.0.0.1".to_string()]).unwrap();
-        let mut statistics = RunStatistics::new(1, TIMEOUT);
-        statistics.record(&null_sample(ProbeOutcome::Lost));
-
-        let summary = Summary {
-            endpoints: &endpoints,
-            statistics: &statistics,
-            interval: INTERVAL,
-            timeout: TIMEOUT,
-        };
-        let text = summary.to_string();
-        let row: Vec<&str> = text.lines().nth(4).unwrap().split_whitespace().collect();
+        let samples = [null_sample(ProbeOutcome::Lost)];
         assert_eq!(
-            row,
+            summary_row(&samples, DeepestProbe::Null, "null").unwrap(),
             [
                 "null", "1", "1", "0", "0", "n/a", "n/a", "n/a", "n/a", "n/a", "n/a"
             ]

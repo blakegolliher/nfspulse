@@ -29,6 +29,7 @@ use ratatui::text::{Line, Span};
 
 use crate::event::LinkState;
 use crate::history::{Band, Column, History, WINDOW_SECONDS};
+use crate::sample::DeepestProbe;
 use crate::ui::compact_list;
 use crate::ui::compact_list::Row;
 use crate::ui::endpoint_title::{EndpointTitle, Selection};
@@ -119,8 +120,9 @@ pub struct Screen<'run> {
     /// Number of the second that is in progress, counted from the start of
     /// the run. It is the newest column of every graph.
     pub newest_second: u64,
-    /// Whether the run probes an export and so has a metadata layer.
-    pub has_metadata_layer: bool,
+    /// The deepest probe of the run. Only a run that reaches GETATTR has
+    /// a metadata layer.
+    pub deepest_probe: DeepestProbe,
     /// Which endpoints the user wants to look at.
     pub focus: Focus,
     /// Which graph the user wants to see.
@@ -145,10 +147,9 @@ impl Screen<'_> {
 
     /// Returns the name of the probe whose samples the heatmap shows.
     fn deepest_probe_name(&self) -> &'static str {
-        if self.has_metadata_layer {
-            "GETATTR"
-        } else {
-            "NULL"
+        match self.deepest_probe {
+            DeepestProbe::Null => "NULL",
+            DeepestProbe::Getattr => "GETATTR",
         }
     }
 }
@@ -249,7 +250,7 @@ pub fn render(area: Rect, buffer: &mut Buffer, screen: &Screen<'_>, theme: &Them
         theme,
     );
     match screen.graph_kind {
-        GraphKind::Layers => render_legend(area, buffer, screen.has_metadata_layer, theme),
+        GraphKind::Layers => render_legend(area, buffer, screen.deepest_probe, theme),
         GraphKind::Heatmap => {
             render_heatmap_legend(area, buffer, screen.deepest_probe_name(), theme);
         }
@@ -406,8 +407,8 @@ impl LegendEntry {
 /// is the one a reader needs more often. If the row is too short, the names
 /// are shortened, and then entries are left out from the end: an entry is
 /// shown whole or not at all.
-fn render_legend(area: Rect, buffer: &mut Buffer, has_metadata_layer: bool, theme: &Theme) {
-    let entries = legend_entries(has_metadata_layer, theme);
+fn render_legend(area: Rect, buffer: &mut Buffer, deepest_probe: DeepestProbe, theme: &Theme) {
+    let entries = legend_entries(deepest_probe, theme);
     let room = usize::from(area.width);
 
     let mut full_width = 0;
@@ -437,7 +438,7 @@ fn render_legend(area: Rect, buffer: &mut Buffer, has_metadata_layer: bool, them
 }
 
 /// Returns the entries of the legend in the order they are shown.
-fn legend_entries(has_metadata_layer: bool, theme: &Theme) -> Vec<LegendEntry> {
+fn legend_entries(deepest_probe: DeepestProbe, theme: &Theme) -> Vec<LegendEntry> {
     let band_mark = |band: Band| {
         let mark = if theme.is_monochrome() {
             Theme::band_shade(band)
@@ -459,7 +460,7 @@ fn legend_entries(has_metadata_layer: bool, theme: &Theme) -> Vec<LegendEntry> {
             short_name: "rpc",
         },
     ];
-    if has_metadata_layer {
+    if deepest_probe == DeepestProbe::Getattr {
         entries.push(LegendEntry {
             mark: band_mark(Band::Metadata),
             name: "metadata",
@@ -652,7 +653,7 @@ fn render_panels(
             note: endpoint.note,
             graph: Graph::Layers(columns),
             summary: endpoint.history.summarize(seconds.clone()),
-            has_metadata_layer: screen.has_metadata_layer,
+            deepest_probe: screen.deepest_probe,
         };
         let panel_area = Rect {
             x: area.x,
@@ -685,7 +686,7 @@ fn render_list(
         buffer,
         &rows,
         screen.selected,
-        screen.has_metadata_layer,
+        screen.deepest_probe,
         theme,
     );
 }
@@ -710,7 +711,7 @@ fn render_selected_panel(
         note: endpoint.note,
         graph: Graph::Layers(&columns),
         summary: endpoint.history.summarize(seconds.clone()),
-        has_metadata_layer: screen.has_metadata_layer,
+        deepest_probe: screen.deepest_probe,
     };
     panel::render(area, buffer, &panel, scale, theme);
 }
@@ -735,7 +736,7 @@ fn render_selected_heatmap(
     let mut columns = Vec::new();
     for number in seconds.clone() {
         let column = match endpoint.history.second(number) {
-            Some(second) => HeatColumn::from_probe_second(second.probe(deepest_probe)),
+            Some(second) => HeatColumn::from_probe_second(second.probe(deepest_probe.kind())),
             None => HeatColumn::default(),
         };
         columns.push(column);
@@ -745,7 +746,7 @@ fn render_selected_heatmap(
         note: endpoint.note,
         graph: Graph::Heatmap(&columns),
         summary: endpoint.history.summarize(seconds.clone()),
-        has_metadata_layer: screen.has_metadata_layer,
+        deepest_probe: screen.deepest_probe,
     };
     panel::render(area, buffer, &panel, heatmap::scale_for(&columns), theme);
 }
@@ -807,7 +808,7 @@ mod tests {
         null: u64,
         getattr: u64,
     ) -> History {
-        let mut history = History::new(ProbeKind::Getattr);
+        let mut history = History::new(DeepestProbe::Getattr);
         for second in seconds {
             history.record(&sample(ProbeKind::Handshake, second, answered(handshake)));
             history.record(&sample(ProbeKind::Null, second, answered(null)));
@@ -879,7 +880,7 @@ mod tests {
                 slow_view,
             ],
             newest_second: 29,
-            has_metadata_layer: true,
+            deepest_probe: DeepestProbe::Getattr,
             selected: 0,
             focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Layers,
@@ -958,7 +959,7 @@ mod tests {
         let screen = Screen {
             endpoints: vec![view("10.0.0.1", "10.0.0.1", &history)],
             newest_second: 5,
-            has_metadata_layer: true,
+            deepest_probe: DeepestProbe::Getattr,
             selected: 0,
             focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Layers,
@@ -987,7 +988,7 @@ mod tests {
                 view("vip (10.0.0.2)", "10.0.0.2", &history),
             ],
             newest_second: 70,
-            has_metadata_layer: true,
+            deepest_probe: DeepestProbe::Getattr,
             selected: 0,
             focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Layers,
@@ -1010,7 +1011,7 @@ mod tests {
         let screen = Screen {
             endpoints: vec![view("vip (10.0.0.1)", "10.0.0.1", &history)],
             newest_second: 5,
-            has_metadata_layer: true,
+            deepest_probe: DeepestProbe::Getattr,
             selected: 0,
             focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Layers,
@@ -1055,7 +1056,7 @@ mod tests {
             endpoints,
             selected: 1,
             newest_second: 5,
-            has_metadata_layer: true,
+            deepest_probe: DeepestProbe::Getattr,
             focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Layers,
             help_first_line: None,
@@ -1150,7 +1151,7 @@ mod tests {
             ],
             selected: 0,
             newest_second: 5,
-            has_metadata_layer: true,
+            deepest_probe: DeepestProbe::Getattr,
             focus: Focus::SelectedEndpoint,
             graph_kind: GraphKind::Layers,
             help_first_line: None,
@@ -1194,7 +1195,7 @@ mod tests {
             ],
             selected: 0,
             newest_second: 5,
-            has_metadata_layer: true,
+            deepest_probe: DeepestProbe::Getattr,
             focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Layers,
             help_first_line: None,
@@ -1232,7 +1233,7 @@ mod tests {
             endpoints: vec![view("vip", "10.0.0.1", &history)],
             selected: 0,
             newest_second: 5,
-            has_metadata_layer: true,
+            deepest_probe: DeepestProbe::Getattr,
             focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Layers,
             help_first_line: Some(0),
@@ -1262,7 +1263,7 @@ mod tests {
             endpoints: vec![view("vip", "10.0.0.1", &history); 2],
             selected: 0,
             newest_second: 5,
-            has_metadata_layer: true,
+            deepest_probe: DeepestProbe::Getattr,
             focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Layers,
             help_first_line: None,
@@ -1303,7 +1304,7 @@ mod tests {
                 view("slow", "10.0.0.2", &slow),
             ],
             newest_second: 5,
-            has_metadata_layer: true,
+            deepest_probe: DeepestProbe::Getattr,
             selected: 0,
             focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Layers,
@@ -1328,7 +1329,7 @@ mod tests {
         let screen_at = |newest_second: u64| Screen {
             endpoints: vec![view("vip", "10.0.0.1", &history)],
             newest_second,
-            has_metadata_layer: true,
+            deepest_probe: DeepestProbe::Getattr,
             selected: 0,
             focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Layers,
@@ -1356,7 +1357,7 @@ mod tests {
         let screen = Screen {
             endpoints: vec![view("vip", "10.0.0.1", &history)],
             newest_second: 59,
-            has_metadata_layer: true,
+            deepest_probe: DeepestProbe::Getattr,
             selected: 0,
             focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Layers,
@@ -1378,7 +1379,7 @@ mod tests {
             endpoints: vec![view("vip", "10.0.0.1", &history); 3],
             selected: 0,
             newest_second: 5,
-            has_metadata_layer: true,
+            deepest_probe: DeepestProbe::Getattr,
             focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Layers,
             help_first_line: None,
@@ -1411,7 +1412,7 @@ mod tests {
         let screen = Screen {
             endpoints: vec![view("vip", "10.0.0.1", &history)],
             newest_second: 5,
-            has_metadata_layer: true,
+            deepest_probe: DeepestProbe::Getattr,
             selected: 0,
             focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Layers,
@@ -1434,13 +1435,13 @@ mod tests {
 
     #[test]
     fn without_an_export_the_legend_has_no_metadata() {
-        let mut history = History::new(ProbeKind::Null);
+        let mut history = History::new(DeepestProbe::Null);
         history.record(&sample(ProbeKind::Handshake, 0, answered(90)));
         history.record(&sample(ProbeKind::Null, 0, answered(140)));
         let screen = Screen {
             endpoints: vec![view("vip", "10.0.0.1", &history)],
             newest_second: 0,
-            has_metadata_layer: false,
+            deepest_probe: DeepestProbe::Null,
             selected: 0,
             focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Layers,
@@ -1462,7 +1463,7 @@ mod tests {
         let screen = Screen {
             endpoints: vec![view("vip", "10.0.0.1", &history)],
             newest_second: 5,
-            has_metadata_layer: true,
+            deepest_probe: DeepestProbe::Getattr,
             selected: 0,
             focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Layers,
@@ -1492,7 +1493,7 @@ mod tests {
     /// 0.3 ms, ten in each of the seconds 0 to 5. One probe of second 3
     /// took 45 ms, and half the probes of second 4 were lost.
     fn history_with_a_tail() -> History {
-        let mut history = History::new(ProbeKind::Getattr);
+        let mut history = History::new(DeepestProbe::Getattr);
         for second in 0..=5 {
             history.record(&sample(ProbeKind::Handshake, second, answered(90)));
             for probe in 0..10 {
@@ -1522,7 +1523,7 @@ mod tests {
             ],
             selected: 0,
             newest_second: 5,
-            has_metadata_layer: true,
+            deepest_probe: DeepestProbe::Getattr,
             focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Heatmap,
             help_first_line: None,
@@ -1604,7 +1605,7 @@ mod tests {
 
     #[test]
     fn the_heatmap_of_a_run_without_an_export_is_of_the_null_probes() {
-        let mut history = History::new(ProbeKind::Null);
+        let mut history = History::new(DeepestProbe::Null);
         for second in 0..=5 {
             history.record(&sample(ProbeKind::Handshake, second, answered(90)));
             history.record(&sample(ProbeKind::Null, second, answered(140)));
@@ -1613,7 +1614,7 @@ mod tests {
             endpoints: vec![view("vip1", "10.0.0.1", &history)],
             selected: 0,
             newest_second: 5,
-            has_metadata_layer: false,
+            deepest_probe: DeepestProbe::Null,
             focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Heatmap,
             help_first_line: None,

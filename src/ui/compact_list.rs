@@ -15,6 +15,7 @@ use ratatui::style::Style;
 
 use crate::history::WindowSummary;
 use crate::output::NOT_AVAILABLE;
+use crate::sample::DeepestProbe;
 use crate::ui::endpoint_title::{EndpointTitle, Selection};
 use crate::ui::panel;
 use crate::ui::theme::Theme;
@@ -82,14 +83,14 @@ impl Figure {
 /// A narrow list drops the layers first, because a slow layer is also named
 /// in words next to the endpoint, and then the 99th percentile. The median
 /// and the loss are what the list is sorted by, so they stay.
-fn figures_for(width: u16, has_metadata_layer: bool) -> Vec<Figure> {
+fn figures_for(width: u16, deepest_probe: DeepestProbe) -> Vec<Figure> {
     let mut everything = vec![
         Figure::Median,
         Figure::Percentile99,
         Figure::Network,
         Figure::Rpc,
     ];
-    if has_metadata_layer {
+    if deepest_probe == DeepestProbe::Getattr {
         everything.push(Figure::Metadata);
     }
     everything.push(Figure::Loss);
@@ -133,13 +134,13 @@ pub fn render(
     buffer: &mut Buffer,
     rows: &[Row<'_>],
     selected: usize,
-    has_metadata_layer: bool,
+    deepest_probe: DeepestProbe,
     theme: &Theme,
 ) {
     if area.height < MIN_HEIGHT || area.width == 0 {
         return;
     }
-    let figures = figures_for(area.width, has_metadata_layer);
+    let figures = figures_for(area.width, deepest_probe);
     let name_width = area.width.saturating_sub(figures_width(&figures));
 
     let visible = usize::from(area.height - 1);
@@ -273,7 +274,7 @@ mod tests {
             &mut buffer,
             &rows,
             selected,
-            true,
+            DeepestProbe::Getattr,
             &Theme::new(ColorMode::TrueColor),
         );
         buffer
@@ -337,7 +338,7 @@ mod tests {
             &mut buffer,
             &rows,
             0,
-            false,
+            DeepestProbe::Null,
             &Theme::new(ColorMode::TrueColor),
         );
         let mut heading = String::new();
@@ -440,7 +441,7 @@ mod tests {
             &mut buffer,
             &rows,
             0,
-            true,
+            DeepestProbe::Getattr,
             &Theme::new(ColorMode::TrueColor),
         );
         assert_eq!(buffer, Buffer::empty(area));

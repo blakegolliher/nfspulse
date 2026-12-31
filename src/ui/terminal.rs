@@ -28,7 +28,6 @@ use crate::options::Options;
 use crate::output::Summary;
 use crate::run;
 use crate::run::RunError;
-use crate::sample::ProbeKind;
 use crate::ui::app::App;
 use crate::ui::screen;
 use crate::ui::theme::{ColorMode, Theme};
@@ -50,11 +49,12 @@ const PANIC_EXIT_STATUS: i32 = 101;
 /// cannot be drawn on. The terminal is restored in either case.
 pub fn run(options: &Options) -> Result<(), RunError> {
     let run = run::start(options)?;
-    let deepest_probe = match options.export {
-        Some(_) => ProbeKind::Getattr,
-        None => ProbeKind::Null,
-    };
-    let mut app = App::new(&run.endpoints, run.start, deepest_probe, options.timeout);
+    let mut app = App::new(
+        &run.endpoints,
+        run.start,
+        options.deepest_probe(),
+        options.timeout,
+    );
     let theme = Theme::new(ColorMode::from_environment());
 
     let mut session = TerminalSession::try_new().map_err(RunError::Terminal)?;
@@ -66,6 +66,7 @@ pub fn run(options: &Options) -> Result<(), RunError> {
     let summary = Summary {
         endpoints: &run.endpoints,
         statistics: app.statistics(),
+        deepest_probe: options.deepest_probe(),
         interval: options.interval,
         timeout: options.timeout,
     };

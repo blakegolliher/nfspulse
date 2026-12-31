@@ -34,6 +34,7 @@ pub fn run(options: &Options) -> Result<(), RunError> {
     let summary = Summary {
         endpoints: &run.endpoints,
         statistics: &statistics,
+        deepest_probe: options.deepest_probe(),
         interval: options.interval,
         timeout: options.timeout,
     };

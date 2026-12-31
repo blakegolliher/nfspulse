@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
-use crate::sample::{ProbeKind, ProbeOutcome, Sample};
+use crate::sample::{DeepestProbe, ProbeKind, ProbeOutcome, Sample};
 use crate::statistics::{Boundaries, Layers, ProbeMedians};
 
 /// Length of the stretch of time that becomes one column of the graph.
@@ -171,13 +171,11 @@ pub struct Column {
 }
 
 impl Column {
-    /// Builds the column of a second. `deepest_probe` is the probe that
-    /// reaches furthest into the server in this run: GETATTR, or NULL when
-    /// no export is probed.
-    pub fn from_second(second: &Second, deepest_probe: ProbeKind) -> Self {
+    /// Builds the column of a second of a run with the given deepest probe.
+    pub fn from_second(second: &Second, deepest_probe: DeepestProbe) -> Self {
         Self {
             segments: segments_between(second.boundaries()),
-            is_unanswered: second.probe(deepest_probe).is_unanswered(),
+            is_unanswered: second.probe(deepest_probe.kind()).is_unanswered(),
         }
     }
 
@@ -277,8 +275,7 @@ const HIGH_PERCENT: u64 = 99;
 /// The samples of one endpoint for the last [`WINDOW_SECONDS`] seconds.
 #[derive(Debug, Clone)]
 pub struct History {
-    /// The probe that reaches furthest into the server in this run.
-    deepest_probe: ProbeKind,
+    deepest_probe: DeepestProbe,
     /// The seconds that have at least one sample, by their number: second
     /// `n` begins `n` seconds after the start of the run.
     seconds: BTreeMap<u64, Second>,
@@ -288,9 +285,8 @@ pub struct History {
 }
 
 impl History {
-    /// Creates an empty history. `deepest_probe` is GETATTR if the run
-    /// probes an export and NULL otherwise.
-    pub fn new(deepest_probe: ProbeKind) -> Self {
+    /// Creates an empty history for a run with the given deepest probe.
+    pub fn new(deepest_probe: DeepestProbe) -> Self {
         Self {
             deepest_probe,
             seconds: BTreeMap::new(),
@@ -318,7 +314,7 @@ impl History {
     }
 
     /// Returns the probe that reaches furthest into the server in this run.
-    pub fn deepest_probe(&self) -> ProbeKind {
+    pub fn deepest_probe(&self) -> DeepestProbe {
         self.deepest_probe
     }
 
@@ -390,9 +386,8 @@ impl History {
         getattr.sort_unstable();
 
         let deepest = match self.deepest_probe {
-            ProbeKind::Handshake => &handshake,
-            ProbeKind::Null => &null,
-            ProbeKind::Getattr => &getattr,
+            DeepestProbe::Null => &null,
+            DeepestProbe::Getattr => &getattr,
         };
         WindowSummary {
             median: nearest_rank(deepest, MEDIAN_PERCENT),
@@ -477,7 +472,7 @@ mod tests {
     /// A history with one second of all three probes: handshake 100, NULL
     /// 300 and GETATTR 700 microseconds.
     fn one_healthy_second() -> History {
-        let mut history = History::new(ProbeKind::Getattr);
+        let mut history = History::new(DeepestProbe::Getattr);
         history.record(&sample(ProbeKind::Handshake, 10, answered(100)));
         history.record(&sample(ProbeKind::Null, 20, answered(300)));
         history.record(&sample(ProbeKind::Getattr, 70, answered(700)));
@@ -499,7 +494,7 @@ mod tests {
 
     #[test]
     fn a_sample_belongs_to_the_second_it_was_scheduled_in() {
-        let mut history = History::new(ProbeKind::Null);
+        let mut history = History::new(DeepestProbe::Null);
         history.record(&sample(ProbeKind::Null, 999, answered(100)));
         history.record(&sample(ProbeKind::Null, 1000, answered(500)));
         history.record(&sample(ProbeKind::Null, 1999, answered(700)));
@@ -529,7 +524,7 @@ mod tests {
 
     #[test]
     fn without_an_export_a_second_has_two_bands() {
-        let mut history = History::new(ProbeKind::Null);
+        let mut history = History::new(DeepestProbe::Null);
         history.record(&sample(ProbeKind::Handshake, 0, answered(100)));
         history.record(&sample(ProbeKind::Null, 0, answered(300)));
         let columns = history.columns(0..=0);
@@ -542,7 +537,7 @@ mod tests {
 
     #[test]
     fn a_second_without_a_handshake_does_not_guess_the_network_share() {
-        let mut history = History::new(ProbeKind::Getattr);
+        let mut history = History::new(DeepestProbe::Getattr);
         history.record(&sample(ProbeKind::Handshake, 0, ProbeOutcome::Lost));
         history.record(&sample(ProbeKind::Null, 0, answered(300)));
         history.record(&sample(ProbeKind::Getattr, 50, answered(700)));
@@ -557,7 +552,7 @@ mod tests {
 
     #[test]
     fn a_second_without_null_does_not_guess_the_rpc_share() {
-        let mut history = History::new(ProbeKind::Getattr);
+        let mut history = History::new(DeepestProbe::Getattr);
         history.record(&sample(ProbeKind::Handshake, 0, answered(100)));
         history.record(&sample(ProbeKind::Null, 0, ProbeOutcome::Lost));
         history.record(&sample(ProbeKind::Getattr, 50, answered(700)));
@@ -571,7 +566,7 @@ mod tests {
 
     #[test]
     fn a_second_with_every_probe_lost_has_no_bands_and_is_not_blank() {
-        let mut history = History::new(ProbeKind::Getattr);
+        let mut history = History::new(DeepestProbe::Getattr);
         history.record(&sample(ProbeKind::Handshake, 0, ProbeOutcome::Lost));
         history.record(&sample(ProbeKind::Null, 0, ProbeOutcome::Lost));
         history.record(&sample(ProbeKind::Getattr, 50, ProbeOutcome::Lost));
@@ -590,7 +585,7 @@ mod tests {
         // The server's kernel still completes handshakes, but its NFS
         // service answers nothing. The second must not look like a fast one
         // just because the handshake was quick.
-        let mut history = History::new(ProbeKind::Getattr);
+        let mut history = History::new(DeepestProbe::Getattr);
         history.record(&sample(ProbeKind::Handshake, 0, answered(100)));
         history.record(&sample(ProbeKind::Null, 0, ProbeOutcome::Lost));
         history.record(&sample(ProbeKind::Getattr, 50, ProbeOutcome::Lost));
@@ -601,7 +596,7 @@ mod tests {
 
     #[test]
     fn error_replies_leave_the_deepest_probe_unanswered() {
-        let mut history = History::new(ProbeKind::Getattr);
+        let mut history = History::new(DeepestProbe::Getattr);
         history.record(&sample(ProbeKind::Null, 0, answered(300)));
         history.record(&sample(ProbeKind::Getattr, 50, ProbeOutcome::ErrorReply));
         let columns = history.columns(0..=0);
@@ -613,7 +608,7 @@ mod tests {
     fn a_second_whose_deepest_probe_has_no_outcome_yet_is_not_unanswered() {
         // Early in a second, NULL has been answered and GETATTR is still on
         // its way. Nothing has failed.
-        let mut history = History::new(ProbeKind::Getattr);
+        let mut history = History::new(DeepestProbe::Getattr);
         history.record(&sample(ProbeKind::Handshake, 0, answered(100)));
         history.record(&sample(ProbeKind::Null, 0, answered(300)));
         let columns = history.columns(0..=0);
@@ -625,7 +620,7 @@ mod tests {
     fn medians_out_of_order_never_make_a_negative_band() {
         // Noise put the handshake above NULL. The network band is held to
         // the NULL median and the RPC band has no thickness left.
-        let mut history = History::new(ProbeKind::Getattr);
+        let mut history = History::new(DeepestProbe::Getattr);
         history.record(&sample(ProbeKind::Handshake, 0, answered(500)));
         history.record(&sample(ProbeKind::Null, 0, answered(300)));
         history.record(&sample(ProbeKind::Getattr, 50, answered(700)));
@@ -657,7 +652,7 @@ mod tests {
 
     #[test]
     fn the_summary_takes_percentiles_from_the_raw_samples_of_the_window() {
-        let mut history = History::new(ProbeKind::Null);
+        let mut history = History::new(DeepestProbe::Null);
         // 100 NULL probes over ten seconds with latencies 1 to 100 ms, in an
         // order that is not sorted.
         for index in 0..100u64 {
@@ -678,7 +673,7 @@ mod tests {
 
     #[test]
     fn the_summary_covers_only_the_seconds_asked_for() {
-        let mut history = History::new(ProbeKind::Null);
+        let mut history = History::new(DeepestProbe::Null);
         history.record(&sample(ProbeKind::Null, 500, answered(100)));
         history.record(&sample(ProbeKind::Null, 1500, answered(900)));
         history.record(&sample(ProbeKind::Null, 2500, ProbeOutcome::Lost));
@@ -711,7 +706,7 @@ mod tests {
 
     #[test]
     fn the_summary_counts_losses_and_errors_of_every_kind_of_probe() {
-        let mut history = History::new(ProbeKind::Getattr);
+        let mut history = History::new(DeepestProbe::Getattr);
         history.record(&sample(ProbeKind::Handshake, 0, ProbeOutcome::Lost));
         history.record(&sample(ProbeKind::Null, 0, answered(300)));
         history.record(&sample(ProbeKind::Getattr, 50, ProbeOutcome::ErrorReply));
@@ -728,7 +723,7 @@ mod tests {
 
     #[test]
     fn an_empty_window_has_no_numbers() {
-        let summary = History::new(ProbeKind::Getattr).summarize(0..=59);
+        let summary = History::new(DeepestProbe::Getattr).summarize(0..=59);
         assert_eq!(summary.median, None);
         assert_eq!(summary.loss_percent(), None);
         assert_eq!(
@@ -743,7 +738,7 @@ mod tests {
 
     #[test]
     fn discarded_seconds_are_gone_and_stay_gone() {
-        let mut history = History::new(ProbeKind::Null);
+        let mut history = History::new(DeepestProbe::Null);
         history.record(&sample(ProbeKind::Null, 500, answered(100)));
         history.record(&sample(ProbeKind::Null, 1500, answered(200)));
         history.discard_before(1);
@@ -760,7 +755,7 @@ mod tests {
     fn samples_may_arrive_in_any_order() {
         // A lost probe is reported a timeout after it was sent, long after
         // the answers to later probes.
-        let mut history = History::new(ProbeKind::Null);
+        let mut history = History::new(DeepestProbe::Null);
         history.record(&sample(ProbeKind::Null, 2500, answered(200)));
         history.record(&sample(ProbeKind::Null, 500, ProbeOutcome::Lost));
         let columns = history.columns(0..=2);
@@ -779,7 +774,7 @@ mod tests {
 
     #[test]
     fn a_second_keeps_every_latency_and_counts_what_has_none() {
-        let mut history = History::new(ProbeKind::Null);
+        let mut history = History::new(DeepestProbe::Null);
         history.record(&sample(ProbeKind::Null, 1_000, answered(200)));
         history.record(&sample(ProbeKind::Null, 1_100, ProbeOutcome::Lost));
         history.record(&sample(ProbeKind::Null, 1_200, answered(150)));
@@ -794,12 +789,12 @@ mod tests {
         assert_eq!(null.probes(), 5);
         assert_eq!(second.probe(ProbeKind::Handshake).probes(), 0);
         assert!(history.second(0).is_none());
-        assert_eq!(history.deepest_probe(), ProbeKind::Null);
+        assert_eq!(history.deepest_probe(), DeepestProbe::Null);
     }
 
     #[test]
     fn late_sends_are_counted_whatever_became_of_the_probe() {
-        let mut history = History::new(ProbeKind::Null);
+        let mut history = History::new(DeepestProbe::Null);
         let late = |scheduled_ms: u64, outcome: ProbeOutcome| Sample {
             sent_late: true,
             ..sample(ProbeKind::Null, scheduled_ms, outcome)

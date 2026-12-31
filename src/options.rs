@@ -6,6 +6,7 @@ use clap::Parser;
 
 use crate::mount::ExportPath;
 use crate::nfs3;
+use crate::sample::DeepestProbe;
 
 /// Shortest accepted `--interval`. One probe per millisecond is already a
 /// thousand requests a second for each RPC type and endpoint.
@@ -81,6 +82,17 @@ pub struct Options {
     /// Host names or IP addresses of the NFS servers to probe
     #[arg(required = true, value_name = "TARGET")]
     pub targets: Vec<String>,
+}
+
+impl Options {
+    /// Returns the probe of this run that reaches furthest into the server:
+    /// GETATTR if an export is named, and NULL otherwise.
+    pub fn deepest_probe(&self) -> DeepestProbe {
+        match self.export {
+            Some(_) => DeepestProbe::Getattr,
+            None => DeepestProbe::Null,
+        }
+    }
 }
 
 fn parse_export_path(text: &str) -> Result<ExportPath, String> {

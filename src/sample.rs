@@ -51,6 +51,28 @@ impl ProbeKind {
     }
 }
 
+/// The probe of a run that reaches furthest into the server.
+///
+/// Every run sends handshakes and NULL calls. A run that names an export
+/// sends GETATTR calls as well, and only such a run has a metadata layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeepestProbe {
+    /// The run names no export, so NULL is as deep as it reaches.
+    Null,
+    /// The run reads the attributes of an export's root directory.
+    Getattr,
+}
+
+impl DeepestProbe {
+    /// Returns the kind of the probe.
+    pub fn kind(self) -> ProbeKind {
+        match self {
+            DeepestProbe::Null => ProbeKind::Null,
+            DeepestProbe::Getattr => ProbeKind::Getattr,
+        }
+    }
+}
+
 /// What became of a probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeOutcome {

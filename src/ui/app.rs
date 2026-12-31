@@ -14,7 +14,7 @@ use crate::endpoint::Endpoint;
 use crate::event::{Event, LinkState};
 use crate::history;
 use crate::history::{Band, History, WINDOW_SECONDS};
-use crate::sample::ProbeKind;
+use crate::sample::DeepestProbe;
 use crate::slowness;
 use crate::slowness::SLOW_SECONDS;
 use crate::statistics::RunStatistics;
@@ -66,7 +66,7 @@ pub struct App {
     start: Instant,
     /// The time after which a probe counts as lost.
     timeout: Duration,
-    has_metadata_layer: bool,
+    deepest_probe: DeepestProbe,
     quit_requested: bool,
 
     /// The size of the terminal at the latest [`App::tick`].
@@ -98,12 +98,11 @@ impl App {
     /// Creates the state for a run that probes `endpoints` and counts time
     /// from `start`.
     ///
-    /// `deepest_probe` is GETATTR if the run probes an export and NULL
-    /// otherwise. `timeout` is the time after which a probe counts as lost.
+    /// `timeout` is the time after which a probe counts as lost.
     pub fn new(
         endpoints: &[Endpoint],
         start: Instant,
-        deepest_probe: ProbeKind,
+        deepest_probe: DeepestProbe,
         timeout: Duration,
     ) -> Self {
         let mut states = Vec::with_capacity(endpoints.len());
@@ -122,7 +121,7 @@ impl App {
             statistics: RunStatistics::new(endpoints.len(), timeout),
             start,
             timeout,
-            has_metadata_layer: deepest_probe == ProbeKind::Getattr,
+            deepest_probe,
             quit_requested: false,
             width: 0,
             height: 0,
@@ -353,7 +352,7 @@ impl App {
             endpoints: views,
             selected,
             newest_second: self.newest_second(now),
-            has_metadata_layer: self.has_metadata_layer,
+            deepest_probe: self.deepest_probe,
             focus: self.focus,
             graph_kind: self.graph_kind,
             help_first_line: self.help_first_line,
@@ -470,7 +469,7 @@ mod tests {
     use super::*;
     use crate::endpoint;
     use crate::endpoint::EndpointId;
-    use crate::sample::{ProbeOutcome, Sample};
+    use crate::sample::{ProbeKind, ProbeOutcome, Sample};
 
     const TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -480,7 +479,7 @@ mod tests {
         let targets = ["127.0.0.1".to_string(), "127.0.0.2".to_string()];
         let endpoints = endpoint::resolve_targets(&targets).unwrap();
         let start = Instant::now();
-        let app = App::new(&endpoints, start, ProbeKind::Getattr, TIMEOUT);
+        let app = App::new(&endpoints, start, DeepestProbe::Getattr, TIMEOUT);
         (app, start)
     }
 
@@ -514,7 +513,7 @@ mod tests {
         }
         let endpoints = endpoint::resolve_targets(&targets).unwrap();
         let start = Instant::now();
-        let app = App::new(&endpoints, start, ProbeKind::Getattr, TIMEOUT);
+        let app = App::new(&endpoints, start, DeepestProbe::Getattr, TIMEOUT);
         (app, start)
     }
 
@@ -586,7 +585,7 @@ mod tests {
         assert_eq!(screen.endpoints[0].link, None);
         assert_eq!(screen.endpoints[0].note, None);
         assert_eq!(screen.newest_second, 0);
-        assert!(screen.has_metadata_layer);
+        assert_eq!(screen.deepest_probe, DeepestProbe::Getattr);
         assert!(!app.should_quit());
     }
 
@@ -594,8 +593,8 @@ mod tests {
     fn without_an_export_there_is_no_metadata_layer() {
         let targets = ["127.0.0.1".to_string()];
         let endpoints = endpoint::resolve_targets(&targets).unwrap();
-        let app = App::new(&endpoints, Instant::now(), ProbeKind::Null, TIMEOUT);
-        assert!(!app.screen(Instant::now()).has_metadata_layer);
+        let app = App::new(&endpoints, Instant::now(), DeepestProbe::Null, TIMEOUT);
+        assert_eq!(app.screen(Instant::now()).deepest_probe, DeepestProbe::Null);
     }
 
     #[test]
@@ -1145,7 +1144,7 @@ mod tests {
         let mut app = App::new(
             &endpoints,
             start,
-            ProbeKind::Getattr,
+            DeepestProbe::Getattr,
             Duration::from_secs(30),
         );
         for second in 0..100 {

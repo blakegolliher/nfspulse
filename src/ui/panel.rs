@@ -30,6 +30,7 @@ use ratatui::widgets::Block;
 
 use crate::history::{Band, Column, WindowSummary};
 use crate::output::NOT_AVAILABLE;
+use crate::sample::DeepestProbe;
 use crate::ui::endpoint_title;
 use crate::ui::endpoint_title::EndpointTitle;
 use crate::ui::heatmap;
@@ -80,8 +81,9 @@ pub struct Panel<'run> {
     pub graph: Graph<'run>,
     /// The figures for the same seconds.
     pub summary: WindowSummary,
-    /// Whether the run probes an export and so has a metadata layer.
-    pub has_metadata_layer: bool,
+    /// The deepest probe of the run. Only a run that reaches GETATTR has
+    /// a metadata layer.
+    pub deepest_probe: DeepestProbe,
 }
 
 /// Returns how many columns the graph of a panel of the given width has.
@@ -211,7 +213,7 @@ fn foot_line<'run>(panel: &Panel<'run>, theme: &Theme) -> Line<'run> {
         ),
         Span::raw(format!(" {} ", format_latency(layers.rpc))),
     ];
-    if panel.has_metadata_layer {
+    if panel.deepest_probe == DeepestProbe::Getattr {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(
             endpoint_title::short_name(Band::Metadata),
@@ -355,7 +357,7 @@ mod tests {
             note: None,
             graph: Graph::Layers(columns),
             summary,
-            has_metadata_layer: true,
+            deepest_probe: DeepestProbe::Getattr,
         }
     }
 
@@ -422,7 +424,7 @@ mod tests {
         let mut summary = healthy_summary();
         summary.layers.metadata = None;
         let mut two_layers = panel(&[], summary);
-        two_layers.has_metadata_layer = false;
+        two_layers.deepest_probe = DeepestProbe::Null;
         let rows = draw(&two_layers, 64, 6, Duration::from_millis(1));
         assert_eq!(
             rows[5],

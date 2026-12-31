@@ -57,7 +57,7 @@ use crate::options::Options;
 use crate::probing::EndpointTimetables;
 use crate::run;
 use crate::run::{Run, RunError};
-use crate::sample::{ProbeKind, Sample};
+use crate::sample::{DeepestProbe, ProbeKind, Sample};
 use crate::statistics::Layers;
 
 /// Probes every target named in `options` and writes one JSON object for
@@ -71,14 +71,10 @@ use crate::statistics::Layers;
 /// [`run::start`], or if standard output cannot be written to.
 pub fn run(options: &Options) -> Result<(), RunError> {
     let run = run::start(options)?;
-    let deepest_probe = match options.export {
-        Some(_) => ProbeKind::Getattr,
-        None => ProbeKind::Null,
-    };
     let mut log = IntervalLog::new(
         &run.endpoints,
         &run.timetables,
-        deepest_probe,
+        options.deepest_probe(),
         wall_clock_at(run.start),
     );
     let mut output = io::stdout().lock();
@@ -160,8 +156,7 @@ struct EndpointLog {
 #[derive(Debug, Clone)]
 pub struct IntervalLog {
     endpoints: Vec<EndpointLog>,
-    /// GETATTR if the run probes an export, NULL otherwise.
-    deepest_probe: ProbeKind,
+    deepest_probe: DeepestProbe,
     /// Number of the oldest second that has not been written.
     next_second: u64,
     /// The wall-clock time at the start of the run, as time since the
@@ -171,8 +166,7 @@ pub struct IntervalLog {
 
 impl IntervalLog {
     /// Creates the log of a run. `timetables` holds the timetables of each
-    /// endpoint in the order of `endpoints`. `deepest_probe` is GETATTR if
-    /// the run probes an export and NULL otherwise.
+    /// endpoint in the order of `endpoints`.
     ///
     /// # Panics
     ///
@@ -180,7 +174,7 @@ impl IntervalLog {
     pub fn new(
         endpoints: &[Endpoint],
         timetables: &[EndpointTimetables],
-        deepest_probe: ProbeKind,
+        deepest_probe: DeepestProbe,
         wall_clock_start: Option<Duration>,
     ) -> Self {
         assert_eq!(
@@ -257,7 +251,7 @@ impl IntervalLog {
     }
 
     fn record_of(&self, second: u64) -> IntervalRecord {
-        let has_export = self.deepest_probe == ProbeKind::Getattr;
+        let has_export = self.deepest_probe == DeepestProbe::Getattr;
         let nothing = Second::default();
         let mut endpoints = Vec::with_capacity(self.endpoints.len());
         for endpoint in &self.endpoints {
@@ -443,9 +437,9 @@ mod tests {
         }
         let endpoints = endpoint::resolve_targets(&targets).unwrap();
         let deepest_probe = if timetables.getattr.limit == Some(0) {
-            ProbeKind::Null
+            DeepestProbe::Null
         } else {
-            ProbeKind::Getattr
+            DeepestProbe::Getattr
         };
         IntervalLog::new(
             &endpoints,

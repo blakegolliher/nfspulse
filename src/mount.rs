@@ -149,11 +149,20 @@ pub fn encode_path_argument(path: &ExportPath) -> Vec<u8> {
     arguments.into_bytes()
 }
 
+/// What a server answered to an MNT call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MntOutcome {
+    /// The server granted the request. This is the file handle of the
+    /// export's root directory.
+    Granted(FileHandle),
+    /// The server refused the request and gave this status as its reason.
+    Refused(MountStatus),
+}
+
 /// Decodes the results of an MNT call.
 ///
-/// The inner result tells whether the server granted the request: it holds
-/// the file handle of the export's root directory, or the status the server
-/// gave for its refusal.
+/// A refusal is a well-formed answer, so it is an [`MntOutcome`] and not an
+/// error.
 ///
 /// # Errors
 ///
@@ -163,19 +172,19 @@ pub fn encode_path_argument(path: &ExportPath) -> Vec<u8> {
 // carries `mountres3_ok`: `fhandle`, an opaque of at most 64 bytes, and
 // `auth_flavors`, a variable-length array of integers. Every other status
 // carries nothing.
-pub fn decode_mnt_result(results: &[u8]) -> Result<Result<FileHandle, MountStatus>, MountError> {
+pub fn decode_mnt_result(results: &[u8]) -> Result<MntOutcome, MountError> {
     let mut reader = XdrReader::new(results);
     let status = reader.read_u32()?;
     if status != STATUS_OK {
         reader.finish()?;
-        return Ok(Err(MountStatus(status)));
+        return Ok(MntOutcome::Refused(MountStatus(status)));
     }
     let handle_bytes = reader.read_opaque(MAX_FILE_HANDLE_SIZE)?;
     skip_auth_flavors(&mut reader)?;
     reader.finish()?;
     let handle = FileHandle::try_new(handle_bytes)
         .expect("the opaque was read with the file handle size as its maximum length");
-    Ok(Ok(handle))
+    Ok(MntOutcome::Granted(handle))
 }
 
 /// Reads past the list of authentication flavors that the export accepts.
@@ -334,8 +343,11 @@ mod tests {
 
     #[test]
     fn decodes_the_file_handle_of_a_granted_mount() {
-        let handle = decode_mnt_result(&MNT_RESULT_BYTES).unwrap().unwrap();
-        assert_eq!(handle.as_bytes(), [0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6]);
+        let handle = FileHandle::try_new(&[0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6]).unwrap();
+        assert_eq!(
+            decode_mnt_result(&MNT_RESULT_BYTES),
+            Ok(MntOutcome::Granted(handle))
+        );
     }
 
     #[test]
@@ -344,10 +356,10 @@ mod tests {
         let access_denied = [
             0x00, 0x00, 0x00, 0x0d, // fhs_status: MNT3ERR_ACCES (13)
         ];
-        let status = decode_mnt_result(&access_denied).unwrap().unwrap_err();
-        assert_eq!(status, MountStatus(13));
-        assert!(status.is_access_error());
-        assert!(status.to_string().contains("MNT3ERR_ACCES"));
+        assert_eq!(
+            decode_mnt_result(&access_denied),
+            Ok(MntOutcome::Refused(MountStatus(13)))
+        );
     }
 
     #[test]
@@ -356,6 +368,15 @@ mod tests {
         assert!(MountStatus(13).is_access_error());
         assert!(!MountStatus(2).is_access_error());
         assert!(!MountStatus(10_006).is_access_error());
+    }
+
+    #[test]
+    fn a_status_from_the_rfc_is_shown_with_its_name() {
+        assert!(MountStatus(13).to_string().contains("MNT3ERR_ACCES"));
+    }
+
+    #[test]
+    fn an_unknown_status_is_shown_as_its_number() {
         assert!(MountStatus(4242).to_string().contains("4242"));
     }
 

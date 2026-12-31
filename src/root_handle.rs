@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use crate::connection::{ConnectError, SourcePort};
 use crate::mount;
-use crate::mount::{ExportPath, MountError, MountStatus};
+use crate::mount::{ExportPath, MntOutcome, MountError, MountStatus};
 use crate::nfs3::FileHandle;
 use crate::portmap;
 use crate::portmap::PortmapError;
@@ -135,13 +135,16 @@ fn mount_export(
             source,
             source_port: export.source_port,
         })?;
-    let granted = mount::decode_mnt_result(&results)
+    let outcome = mount::decode_mnt_result(&results)
         .map_err(|source| FetchError::MountReply { address, source })?;
-    granted.map_err(|status| FetchError::Refused {
-        path: export.path.clone(),
-        status,
-        source_port: export.source_port,
-    })
+    match outcome {
+        MntOutcome::Granted(handle) => Ok(handle),
+        MntOutcome::Refused(status) => Err(FetchError::Refused {
+            path: export.path.clone(),
+            status,
+            source_port: export.source_port,
+        }),
+    }
 }
 
 /// Sends UMNT, so that the server's mount list does not keep an entry for a

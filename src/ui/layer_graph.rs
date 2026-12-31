@@ -277,9 +277,12 @@ fn render_column(
 
     // A column that has a latency, but one too small to show a band in any
     // cell, would be empty and say that there is no data. It gets the
-    // smallest mark there is.
+    // smallest mark there is. The mark stands for the whole column, so it
+    // names the thickest band. A column that is a little higher shows the
+    // same band, because `choose_fill` keeps what covers the most of a
+    // cell.
     if rows_shown == 0
-        && let Some(band) = thickest_band(column)
+        && let Some(band) = column.thickest_band()
     {
         paint_smallest_mark(buffer, x, baseline_y, band, theme);
         rows_shown = 1;
@@ -318,23 +321,6 @@ fn render_bands(
         }
     }
     rows_shown
-}
-
-/// Returns the band that makes up the most of a column's latency, or `None`
-/// for a column without a latency. Of two bands of the same thickness it is
-/// the lower one.
-///
-/// The smallest mark stands for the whole column, so it names this band.
-/// A column that is a little higher shows the same band, because
-/// [`choose_fill`] keeps what covers the most of a cell.
-fn thickest_band(column: &Column) -> Option<Band> {
-    let mut thickest = column.segments.first()?;
-    for segment in &column.segments {
-        if segment.thickness > thickest.thickness {
-            thickest = segment;
-        }
-    }
-    Some(thickest.band)
 }
 
 /// Returns the row, counted from the bottom, for the mark of an unanswered

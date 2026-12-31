@@ -245,6 +245,21 @@ impl Column {
         height
     }
 
+    /// Returns the band that makes up the most of the column's latency, or
+    /// `None` for a column without a latency. Of two bands of the same
+    /// thickness it is the lower one.
+    ///
+    /// Where the graph has room for one band only, this is the one it shows.
+    pub fn thickest_band(&self) -> Option<Band> {
+        let mut thickest = self.segments.first()?;
+        for segment in &self.segments {
+            if segment.thickness > thickest.thickness {
+                thickest = segment;
+            }
+        }
+        Some(thickest.band)
+    }
+
     /// Returns true if nothing at all is known about the second, which the
     /// graph shows as a blank column.
     pub fn is_blank(&self) -> bool {
@@ -717,6 +732,28 @@ mod tests {
             [segment(Band::Network, 300), segment(Band::Metadata, 400)]
         );
         assert_eq!(columns[0].height(), micros(700));
+    }
+
+    #[test]
+    fn the_thickest_band_of_a_column_is_the_one_that_is_most_of_its_latency() {
+        let column = Column {
+            segments: vec![
+                segment(Band::Network, 100),
+                segment(Band::Rpc, 400),
+                segment(Band::Metadata, 200),
+            ],
+            is_unanswered: false,
+        };
+        assert_eq!(column.thickest_band(), Some(Band::Rpc));
+
+        // Of two bands that are equally thick it is the lower one.
+        let even = Column {
+            segments: vec![segment(Band::Network, 300), segment(Band::Rpc, 300)],
+            is_unanswered: false,
+        };
+        assert_eq!(even.thickest_band(), Some(Band::Network));
+
+        assert_eq!(Column::default().thickest_band(), None);
     }
 
     #[test]

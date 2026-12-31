@@ -638,6 +638,11 @@ mod tests {
     use crate::sample::{ProbeKind, ProbeOutcome, Sample};
     use crate::ui::theme::ColorMode;
 
+    /// The column in which the graph of a panel begins when the panel is as
+    /// wide as the terminal: after the line of the frame, a space, the five
+    /// characters of a label of the axis, another space and the tick mark.
+    const GRAPH_X: u16 = 9;
+
     fn sample(kind: ProbeKind, second: u64, outcome: ProbeOutcome) -> Sample {
         Sample {
             endpoint: EndpointId(0),
@@ -686,6 +691,24 @@ mod tests {
         }
     }
 
+    /// Returns a screen of the given endpoints in the state the display
+    /// starts in: the first endpoint is selected, all endpoints are in view
+    /// as layer graphs on a linear scale, and they are in the order given.
+    /// The run reaches GETATTR.
+    fn screen_of(endpoints: Vec<EndpointView<'_>>, newest_second: u64) -> Screen<'_> {
+        Screen {
+            endpoints,
+            selected: 0,
+            newest_second,
+            deepest_probe: DeepestProbe::Getattr,
+            focus: Focus::AllEndpoints,
+            graph_kind: GraphKind::Layers,
+            help_first_line: None,
+            scale_kind: ScaleKind::Linear,
+            sort_order: SortOrder::AsGiven,
+        }
+    }
+
     /// Draws the screen on a test terminal of the given size and returns
     /// what the terminal shows.
     fn draw(screen: &Screen<'_>, width: u16, height: u16, mode: ColorMode) -> Buffer {
@@ -727,21 +750,14 @@ mod tests {
         }
         let mut slow_view = view("10.0.0.3", "10.0.0.3", &slow);
         slow_view.slow_layers = &[Band::Rpc];
-        let screen = Screen {
-            endpoints: vec![
+        let screen = screen_of(
+            vec![
                 view("10.0.0.1", "10.0.0.1", &healthy_one),
                 view("10.0.0.2", "10.0.0.2", &healthy_two),
                 slow_view,
             ],
-            newest_second: 29,
-            deepest_probe: DeepestProbe::Getattr,
-            selected: 0,
-            focus: Focus::AllEndpoints,
-            graph_kind: GraphKind::Layers,
-            help_first_line: None,
-            scale_kind: ScaleKind::Linear,
-            sort_order: SortOrder::AsGiven,
-        };
+            29,
+        );
         let buffer = draw(&screen, 80, 21, ColorMode::TrueColor);
         let rows = rows_of(&buffer);
 
@@ -780,47 +796,45 @@ mod tests {
         // RPC band is behind it. The row above is RPC up to 0.92 ms, seven
         // eighths, with metadata behind. The top of the column, up to
         // 1.10 ms, is metadata.
+        //
+        // The panels are six rows high and begin in the rows 2, 8 and 14.
+        // The lowest of a panel's four graph rows is four rows below its
+        // top. Second 25 is one of the slow ones.
         let theme = Theme::new(ColorMode::TrueColor);
-        let slow_x = 9 + 25;
-        let lowest = &buffer[(slow_x, 18)];
+        let (first_top, second_top, third_top): (u16, u16, u16) = (2, 8, 14);
+        let slow_x = GRAPH_X + 25;
+        let lowest = &buffer[(slow_x, third_top + 4)];
         assert_eq!(lowest.fg, theme.band_color(Band::Network));
         assert_eq!(lowest.bg, theme.band_color(Band::Rpc));
-        let middle = &buffer[(slow_x, 17)];
+        let middle = &buffer[(slow_x, third_top + 3)];
         assert_eq!(middle.fg, theme.band_color(Band::Rpc));
         assert_eq!(middle.bg, theme.band_color(Band::Metadata));
-        let top = &buffer[(slow_x, 16)];
+        let top = &buffer[(slow_x, third_top + 2)];
         assert_eq!(top.fg, theme.band_color(Band::Metadata));
         assert_eq!(top.bg, Color::Reset);
 
         // The healthy endpoints, drawn on the same scale, stay in the
         // lowest row.
-        let healthy = &buffer[(slow_x, 6)];
+        let healthy = &buffer[(slow_x, first_top + 4)];
         assert_eq!(healthy.symbol(), "▅");
         assert_eq!(healthy.fg, theme.band_color(Band::Metadata));
 
         // The label and the frame of the slow endpoint have the color of a
-        // warning, and the frames of the others have not.
+        // warning, and the frames of the others have not. The label stands
+        // after the corner of the frame, a space, the eight characters of
+        // the address and another space.
         let warning = theme.warning_style().fg;
-        assert_eq!(buffer[(11, 14)].symbol(), "▲");
-        assert_eq!(Some(buffer[(11, 14)].fg), warning);
-        assert_eq!(Some(buffer[(0, 14)].fg), warning);
-        assert_ne!(Some(buffer[(0, 8)].fg), warning);
+        let label_x = 11;
+        assert_eq!(buffer[(label_x, third_top)].symbol(), "▲");
+        assert_eq!(Some(buffer[(label_x, third_top)].fg), warning);
+        assert_eq!(Some(buffer[(0, third_top)].fg), warning);
+        assert_ne!(Some(buffer[(0, second_top)].fg), warning);
     }
 
     #[test]
     fn a_terminal_that_is_too_small_says_so_instead_of_drawing_garbage() {
         let history = steady_history(0..=5, 90, 140, 310);
-        let screen = Screen {
-            endpoints: vec![view("10.0.0.1", "10.0.0.1", &history)],
-            newest_second: 5,
-            deepest_probe: DeepestProbe::Getattr,
-            selected: 0,
-            focus: Focus::AllEndpoints,
-            graph_kind: GraphKind::Layers,
-            help_first_line: None,
-            scale_kind: ScaleKind::Linear,
-            sort_order: SortOrder::AsGiven,
-        };
+        let screen = screen_of(vec![view("10.0.0.1", "10.0.0.1", &history)], 5);
         // One row too low.
         let rows = rows_of(&draw(&screen, 80, 8, ColorMode::TrueColor));
         assert_eq!(rows[0].trim_end(), "nfspulse needs 40x9");
@@ -836,20 +850,13 @@ mod tests {
     #[test]
     fn every_terminal_size_is_drawn_without_a_panic() {
         let history = steady_history(0..=70, 90, 140, 310);
-        let screen = Screen {
-            endpoints: vec![
+        let screen = screen_of(
+            vec![
                 view("vip (10.0.0.1)", "10.0.0.1", &history),
                 view("vip (10.0.0.2)", "10.0.0.2", &history),
             ],
-            newest_second: 70,
-            deepest_probe: DeepestProbe::Getattr,
-            selected: 0,
-            focus: Focus::AllEndpoints,
-            graph_kind: GraphKind::Layers,
-            help_first_line: None,
-            scale_kind: ScaleKind::Linear,
-            sort_order: SortOrder::AsGiven,
-        };
+            70,
+        );
         for width in 0..90 {
             for height in 0..30 {
                 let area = Rect::new(0, 0, width, height);
@@ -862,17 +869,7 @@ mod tests {
     #[test]
     fn the_smallest_supported_terminal_shows_one_whole_panel() {
         let history = steady_history(0..=5, 90, 140, 310);
-        let screen = Screen {
-            endpoints: vec![view("vip (10.0.0.1)", "10.0.0.1", &history)],
-            newest_second: 5,
-            deepest_probe: DeepestProbe::Getattr,
-            selected: 0,
-            focus: Focus::AllEndpoints,
-            graph_kind: GraphKind::Layers,
-            help_first_line: None,
-            scale_kind: ScaleKind::Linear,
-            sort_order: SortOrder::AsGiven,
-        };
+        let screen = screen_of(vec![view("vip (10.0.0.1)", "10.0.0.1", &history)], 5);
         // The scale tops out at 0.5 ms, so each row is 0.125 ms. The lowest
         // cell is network up to 0.09 ms, six eighths, with RPC behind it.
         // The next is RPC up to 0.14 ms, one eighth, with metadata behind
@@ -907,15 +904,8 @@ mod tests {
         ];
         endpoints[1].slow_layers = &[Band::Rpc];
         let screen = Screen {
-            endpoints,
             selected: 1,
-            newest_second: 5,
-            deepest_probe: DeepestProbe::Getattr,
-            focus: Focus::AllEndpoints,
-            graph_kind: GraphKind::Layers,
-            help_first_line: None,
-            scale_kind: ScaleKind::Linear,
-            sort_order: SortOrder::AsGiven,
+            ..screen_of(endpoints, 5)
         };
         // 20 rows leave 17 between the legend and the hints. Five panels
         // would need 30. The list takes a row for its heading and one for
@@ -1000,18 +990,14 @@ mod tests {
         let fast = steady_history(0..=5, 90, 140, 310);
         let slow = steady_history(0..=5, 2_000, 30_000, 73_000);
         let mut screen = Screen {
-            endpoints: vec![
-                view("fast", "10.0.0.1", &fast),
-                view("slow", "10.0.0.2", &slow),
-            ],
-            selected: 0,
-            newest_second: 5,
-            deepest_probe: DeepestProbe::Getattr,
             focus: Focus::SelectedEndpoint,
-            graph_kind: GraphKind::Layers,
-            help_first_line: None,
-            scale_kind: ScaleKind::Linear,
-            sort_order: SortOrder::AsGiven,
+            ..screen_of(
+                vec![
+                    view("fast", "10.0.0.1", &fast),
+                    view("slow", "10.0.0.2", &slow),
+                ],
+                5,
+            )
         };
         let rows = rows_of(&draw(&screen, 80, 9, ColorMode::TrueColor));
         assert!(
@@ -1044,18 +1030,14 @@ mod tests {
         let fast = steady_history(0..=5, 90, 140, 310);
         let slow = steady_history(0..=5, 2_000, 30_000, 73_000);
         let screen = Screen {
-            endpoints: vec![
-                view("fast", "10.0.0.1", &fast),
-                view("slow", "10.0.0.2", &slow),
-            ],
-            selected: 0,
-            newest_second: 5,
-            deepest_probe: DeepestProbe::Getattr,
-            focus: Focus::AllEndpoints,
-            graph_kind: GraphKind::Layers,
-            help_first_line: None,
             scale_kind: ScaleKind::Logarithmic,
-            sort_order: SortOrder::AsGiven,
+            ..screen_of(
+                vec![
+                    view("fast", "10.0.0.1", &fast),
+                    view("slow", "10.0.0.2", &slow),
+                ],
+                5,
+            )
         };
         let rows = rows_of(&draw(&screen, 80, 15, ColorMode::TrueColor));
         assert!(
@@ -1085,15 +1067,8 @@ mod tests {
     fn the_help_takes_the_place_of_the_endpoints() {
         let history = steady_history(0..=5, 90, 140, 310);
         let mut screen = Screen {
-            endpoints: vec![view("vip", "10.0.0.1", &history)],
-            selected: 0,
-            newest_second: 5,
-            deepest_probe: DeepestProbe::Getattr,
-            focus: Focus::AllEndpoints,
-            graph_kind: GraphKind::Layers,
             help_first_line: Some(0),
-            scale_kind: ScaleKind::Linear,
-            sort_order: SortOrder::AsGiven,
+            ..screen_of(vec![view("vip", "10.0.0.1", &history)], 5)
         };
         let rows = rows_of(&draw(&screen, 80, 12, ColorMode::TrueColor));
         assert_eq!(
@@ -1115,20 +1090,13 @@ mod tests {
     fn all_panels_share_the_scale_of_the_tallest_column() {
         let fast = steady_history(0..=5, 90, 140, 310);
         let slow = steady_history(0..=5, 2_000, 30_000, 73_000);
-        let screen = Screen {
-            endpoints: vec![
+        let screen = screen_of(
+            vec![
                 view("fast", "10.0.0.1", &fast),
                 view("slow", "10.0.0.2", &slow),
             ],
-            newest_second: 5,
-            deepest_probe: DeepestProbe::Getattr,
-            selected: 0,
-            focus: Focus::AllEndpoints,
-            graph_kind: GraphKind::Layers,
-            help_first_line: None,
-            scale_kind: ScaleKind::Linear,
-            sort_order: SortOrder::AsGiven,
-        };
+            5,
+        );
         let rows = rows_of(&draw(&screen, 80, 15, ColorMode::TrueColor));
         // 73 ms rounds up to a scale of 100 ms, in both panels.
         assert!(rows[3].starts_with("│    75 ┤"), "{}", rows[3]);
@@ -1143,25 +1111,24 @@ mod tests {
         // An 80-column terminal has room for the whole window of 60
         // seconds. Only the seconds 100 to 104 have data.
         let history = steady_history(100..=104, 90, 140, 310);
-        let screen_at = |newest_second: u64| Screen {
-            endpoints: vec![view("vip", "10.0.0.1", &history)],
-            newest_second,
-            deepest_probe: DeepestProbe::Getattr,
-            selected: 0,
-            focus: Focus::AllEndpoints,
-            graph_kind: GraphKind::Layers,
-            help_first_line: None,
-            scale_kind: ScaleKind::Linear,
-            sort_order: SortOrder::AsGiven,
-        };
+        let screen_at =
+            |newest_second: u64| screen_of(vec![view("vip", "10.0.0.1", &history)], newest_second);
         // At second 104 the window is 45 to 104, and the data is at its
         // right end, columns 55 to 59 of the graph.
         let rows = rows_of(&draw(&screen_at(104), 80, 9, ColorMode::TrueColor));
-        let graph: String = rows[6].chars().skip(9).take(60).collect();
+        let graph: String = rows[6]
+            .chars()
+            .skip(usize::from(GRAPH_X))
+            .take(60)
+            .collect();
         assert_eq!(graph, format!("{}{}", " ".repeat(55), "▆".repeat(5)));
         // Ten seconds later it has moved ten columns to the left.
         let rows = rows_of(&draw(&screen_at(114), 80, 9, ColorMode::TrueColor));
-        let graph: String = rows[6].chars().skip(9).take(60).collect();
+        let graph: String = rows[6]
+            .chars()
+            .skip(usize::from(GRAPH_X))
+            .take(60)
+            .collect();
         assert_eq!(
             graph,
             format!("{}{}{}", " ".repeat(45), "▆".repeat(5), " ".repeat(10))
@@ -1171,17 +1138,7 @@ mod tests {
     #[test]
     fn a_narrow_terminal_shows_fewer_seconds_and_says_how_many() {
         let history = steady_history(0..=59, 90, 140, 310);
-        let screen = Screen {
-            endpoints: vec![view("vip", "10.0.0.1", &history)],
-            newest_second: 59,
-            deepest_probe: DeepestProbe::Getattr,
-            selected: 0,
-            focus: Focus::AllEndpoints,
-            graph_kind: GraphKind::Layers,
-            help_first_line: None,
-            scale_kind: ScaleKind::Linear,
-            sort_order: SortOrder::AsGiven,
-        };
+        let screen = screen_of(vec![view("vip", "10.0.0.1", &history)], 59);
         // 50 columns less the frame, the axis and the margin leave 39.
         let rows = rows_of(&draw(&screen, 50, 9, ColorMode::TrueColor));
         assert!(rows[0].ends_with("1 endpoint, last 39s "), "{}", rows[0]);
@@ -1193,15 +1150,8 @@ mod tests {
     fn a_title_row_too_short_for_everything_keeps_the_status_whole() {
         let history = steady_history(0..=5, 90, 140, 310);
         let screen = Screen {
-            endpoints: vec![view("vip", "10.0.0.1", &history); 3],
-            selected: 0,
-            newest_second: 5,
-            deepest_probe: DeepestProbe::Getattr,
-            focus: Focus::AllEndpoints,
-            graph_kind: GraphKind::Layers,
-            help_first_line: None,
-            scale_kind: ScaleKind::Linear,
             sort_order: SortOrder::WorstFirst,
+            ..screen_of(vec![view("vip", "10.0.0.1", &history); 3], 5)
         };
         let title_row =
             |width: u16| rows_of(&draw(&screen, width, 9, ColorMode::TrueColor))[0].clone();
@@ -1229,15 +1179,8 @@ mod tests {
         history.record(&sample(ProbeKind::Handshake, 0, answered(90)));
         history.record(&sample(ProbeKind::Null, 0, answered(140)));
         let screen = Screen {
-            endpoints: vec![view("vip", "10.0.0.1", &history)],
-            newest_second: 0,
             deepest_probe: DeepestProbe::Null,
-            selected: 0,
-            focus: Focus::AllEndpoints,
-            graph_kind: GraphKind::Layers,
-            help_first_line: None,
-            scale_kind: ScaleKind::Linear,
-            sort_order: SortOrder::AsGiven,
+            ..screen_of(vec![view("vip", "10.0.0.1", &history)], 0)
         };
         let rows = rows_of(&draw(&screen, 80, 9, ColorMode::TrueColor));
         assert_eq!(
@@ -1250,17 +1193,7 @@ mod tests {
     #[test]
     fn without_color_the_legend_shows_the_character_of_each_band() {
         let history = steady_history(0..=5, 90, 140, 310);
-        let screen = Screen {
-            endpoints: vec![view("vip", "10.0.0.1", &history)],
-            newest_second: 5,
-            deepest_probe: DeepestProbe::Getattr,
-            selected: 0,
-            focus: Focus::AllEndpoints,
-            graph_kind: GraphKind::Layers,
-            help_first_line: None,
-            scale_kind: ScaleKind::Linear,
-            sort_order: SortOrder::AsGiven,
-        };
+        let screen = screen_of(vec![view("vip", "10.0.0.1", &history)], 5);
         let buffer = draw(&screen, 80, 9, ColorMode::Monochrome);
         let rows = rows_of(&buffer);
         assert_eq!(
@@ -1307,18 +1240,14 @@ mod tests {
 
     fn heatmap_screen<'run>(history: &'run History, other: &'run History) -> Screen<'run> {
         Screen {
-            endpoints: vec![
-                view("vip1", "10.0.0.1", history),
-                view("vip2", "10.0.0.2", other),
-            ],
-            selected: 0,
-            newest_second: 5,
-            deepest_probe: DeepestProbe::Getattr,
-            focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Heatmap,
-            help_first_line: None,
-            scale_kind: ScaleKind::Linear,
-            sort_order: SortOrder::AsGiven,
+            ..screen_of(
+                vec![
+                    view("vip1", "10.0.0.1", history),
+                    view("vip2", "10.0.0.2", other),
+                ],
+                5,
+            )
         }
     }
 
@@ -1372,12 +1301,17 @@ mod tests {
         );
 
         // The probes without an answer have the color of a lost probe, and
-        // the cells of the scale the terminal's own color.
+        // the cells of the scale the terminal's own color. Row 3 counts the
+        // probes without an answer, and row 4 holds the slow probe. The
+        // mark on the axis is the last character of its label, with a space
+        // and the tick mark between it and the graph.
         let theme = Theme::new(ColorMode::TrueColor);
-        assert_eq!(buffer[(6, 3)].symbol(), "×");
-        assert_eq!(Some(buffer[(6, 3)].fg), theme.lost_style().fg);
-        assert_eq!(Some(buffer[(9 + 4, 3)].fg), theme.lost_style().fg);
-        assert_eq!(buffer[(9 + 3, 4)].fg, ratatui::style::Color::Reset);
+        let mark_x = GRAPH_X - 3;
+        assert_eq!(buffer[(mark_x, 3)].symbol(), "×");
+        assert_eq!(Some(buffer[(mark_x, 3)].fg), theme.lost_style().fg);
+        let (second_3_x, second_4_x) = (GRAPH_X + 3, GRAPH_X + 4);
+        assert_eq!(Some(buffer[(second_4_x, 3)].fg), theme.lost_style().fg);
+        assert_eq!(buffer[(second_3_x, 4)].fg, Color::Reset);
     }
 
     #[test]
@@ -1389,7 +1323,7 @@ mod tests {
         let plain = draw(&screen, 80, 12, ColorMode::Monochrome);
         assert_eq!(rows_of(&colored), rows_of(&plain));
         for cell in plain.content() {
-            assert_eq!(cell.fg, ratatui::style::Color::Reset);
+            assert_eq!(cell.fg, Color::Reset);
         }
     }
 
@@ -1401,15 +1335,9 @@ mod tests {
             history.record(&sample(ProbeKind::Null, second, answered(140)));
         }
         let screen = Screen {
-            endpoints: vec![view("vip1", "10.0.0.1", &history)],
-            selected: 0,
-            newest_second: 5,
             deepest_probe: DeepestProbe::Null,
-            focus: Focus::AllEndpoints,
             graph_kind: GraphKind::Heatmap,
-            help_first_line: None,
-            scale_kind: ScaleKind::Linear,
-            sort_order: SortOrder::AsGiven,
+            ..screen_of(vec![view("vip1", "10.0.0.1", &history)], 5)
         };
         let rows = rows_of(&draw(&screen, 60, 9, ColorMode::TrueColor));
         assert_eq!(

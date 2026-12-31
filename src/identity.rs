@@ -5,10 +5,12 @@
 //! takes the statement on trust and decides from it whether the caller may
 //! see the export.
 //!
-//! The standard library has no call for the current user, and the system
-//! call is only reachable through `unsafe` code, which this crate forbids.
-//! Linux publishes the same facts as text under `/proc`, and that is where
-//! this module reads them.
+//! The standard library has no call for the current user. Linux publishes
+//! the user, the group and the host name as text under `/proc`, and that is
+//! where this module reads them. The other safe way would be `geteuid` and
+//! `getegid` of the `rustix` crate. They sit behind its `process` feature,
+//! which nfspulse has no other use for, while reading two small files needs
+//! nothing beyond the standard library.
 
 use std::error::Error;
 use std::fmt;

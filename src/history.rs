@@ -5,9 +5,11 @@
 //! kept apart by the second they belong to. [`History`] holds them, and turns
 //! each second into the [`Column`] that the graph draws for it.
 //!
-//! A sample belongs to the second in which its probe was scheduled, not the
-//! second in which its outcome became known. A reply that takes three
-//! seconds is a fact about the moment the request was sent.
+//! The seconds of a run are numbered from zero: second `n` begins `n`
+//! seconds after the start of the run. A sample belongs to the second in
+//! which its probe was scheduled, not the second in which its outcome
+//! became known. A reply that takes three seconds is a fact about the
+//! moment the request was sent.
 //!
 //! Like [`statistics`](crate::statistics), everything here is plain
 //! computation, without a clock or a terminal.
@@ -18,9 +20,6 @@ use std::time::Duration;
 
 use crate::sample::{DeepestProbe, ProbeKind, ProbeOutcome, Sample};
 use crate::statistics::{Boundaries, Layers, ProbeMedians};
-
-/// Length of the stretch of time that becomes one column of the graph.
-pub const BUCKET_LENGTH: Duration = Duration::from_secs(1);
 
 /// Number of seconds the live display covers at most.
 pub const WINDOW_SECONDS: u64 = 60;
@@ -325,12 +324,12 @@ impl History {
     /// left the display by then. The statistics of the whole run still
     /// count it.
     pub fn record(&mut self, sample: &Sample) {
-        let second = second_of(sample.scheduled_at);
-        if second < self.oldest_kept {
+        let number = second_of(sample.scheduled_at);
+        if number < self.oldest_kept {
             return;
         }
         self.seconds
-            .entry(second)
+            .entry(number)
             .or_default()
             .probe_mut(sample.kind)
             .record(sample);
@@ -341,25 +340,26 @@ impl History {
         self.deepest_probe
     }
 
-    /// Returns everything known about one second, or `None` if no probe
-    /// scheduled in it has an outcome yet.
+    /// Returns everything known about the second with the given number, or
+    /// `None` if no probe scheduled in it has an outcome yet.
     pub fn second(&self, number: u64) -> Option<&Second> {
         self.seconds.get(&number)
     }
 
-    /// Forgets every second before the given one.
-    pub fn discard_before(&mut self, second: u64) {
-        if second <= self.oldest_kept {
+    /// Forgets every second before the one with the given number.
+    pub fn discard_before(&mut self, number: u64) {
+        if number <= self.oldest_kept {
             return;
         }
-        self.oldest_kept = second;
-        self.seconds = self.seconds.split_off(&second);
+        self.oldest_kept = number;
+        self.seconds = self.seconds.split_off(&number);
     }
 
-    /// Returns the layers of one second, computed from the medians of that
-    /// second alone. A second without samples has no layers.
-    pub fn layers_of(&self, second: u64) -> Layers {
-        match self.seconds.get(&second) {
+    /// Returns the layers of the second with the given number, computed
+    /// from the medians of that second alone. A second without samples has
+    /// no layers.
+    pub fn layers_of(&self, number: u64) -> Layers {
+        match self.seconds.get(&number) {
             Some(second) => Layers::from_boundaries(second.boundaries()),
             None => Layers {
                 network: None,
@@ -430,15 +430,12 @@ impl History {
 /// Returns the time since the start of the run at which the second with the
 /// given number begins.
 pub fn start_of_second(number: u64) -> Duration {
-    // The length of a bucket is a whole number of seconds.
-    Duration::from_secs(number.saturating_mul(BUCKET_LENGTH.as_secs()))
+    Duration::from_secs(number)
 }
 
 /// Returns the number of the second that `since_start` falls in.
 pub fn second_of(since_start: Duration) -> u64 {
-    let seconds = since_start.as_nanos() / BUCKET_LENGTH.as_nanos();
-    // A run does not last the 584 billion years this could hold.
-    u64::try_from(seconds).unwrap_or(u64::MAX)
+    since_start.as_secs()
 }
 
 /// Returns the given percentile of latencies sorted in ascending order, or

@@ -423,43 +423,49 @@ impl History {
     /// The percentiles come from the raw latencies of those seconds, sorted,
     /// so they are exact.
     pub fn summarize(&self, seconds: RangeInclusive<u64>) -> WindowSummary {
-        let mut handshake = Vec::new();
-        let mut null = Vec::new();
-        let mut getattr = Vec::new();
+        let handshake_latencies = self.sorted_latencies(&seconds, ProbeKind::Handshake);
+        let null_latencies = self.sorted_latencies(&seconds, ProbeKind::Null);
+        let getattr_latencies = self.sorted_latencies(&seconds, ProbeKind::Getattr);
+        let deepest_latencies = match self.deepest_probe {
+            DeepestProbe::Null => &null_latencies,
+            DeepestProbe::Getattr => &getattr_latencies,
+        };
+
         let mut probes = 0;
         let mut lost = 0;
         let mut error_replies = 0;
         for (_, second) in self.seconds.range(seconds) {
-            handshake.extend_from_slice(&second.handshake.latencies);
-            null.extend_from_slice(&second.null.latencies);
-            getattr.extend_from_slice(&second.getattr.latencies);
             for kind in ProbeKind::ALL {
                 let probe = second.probe(kind);
                 probes += probe.probes();
-                lost += probe.lost;
-                error_replies += probe.error_replies;
+                lost += probe.lost();
+                error_replies += probe.error_replies();
             }
         }
-        handshake.sort_unstable();
-        null.sort_unstable();
-        getattr.sort_unstable();
 
-        let deepest = match self.deepest_probe {
-            DeepestProbe::Null => &null,
-            DeepestProbe::Getattr => &getattr,
-        };
         WindowSummary {
-            median: nearest_rank(deepest, MEDIAN_PERCENT),
-            percentile_99: nearest_rank(deepest, PERCENTILE_99),
+            median: nearest_rank(deepest_latencies, MEDIAN_PERCENT),
+            percentile_99: nearest_rank(deepest_latencies, PERCENTILE_99),
             layers: Layers::from_medians(ProbeMedians {
-                handshake: nearest_rank(&handshake, MEDIAN_PERCENT),
-                null: nearest_rank(&null, MEDIAN_PERCENT),
-                getattr: nearest_rank(&getattr, MEDIAN_PERCENT),
+                handshake: nearest_rank(&handshake_latencies, MEDIAN_PERCENT),
+                null: nearest_rank(&null_latencies, MEDIAN_PERCENT),
+                getattr: nearest_rank(&getattr_latencies, MEDIAN_PERCENT),
             }),
             probes,
             lost,
             error_replies,
         }
+    }
+
+    /// Returns the latency of every answered probe of one kind in the given
+    /// seconds, in ascending order.
+    fn sorted_latencies(&self, seconds: &RangeInclusive<u64>, kind: ProbeKind) -> Vec<Duration> {
+        let mut latencies = Vec::new();
+        for (_, second) in self.seconds.range(seconds.clone()) {
+            latencies.extend_from_slice(second.probe(kind).latencies());
+        }
+        latencies.sort_unstable();
+        latencies
     }
 }
 

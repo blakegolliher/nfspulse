@@ -490,20 +490,39 @@ fn note_to_show(endpoint: &EndpointState, now: Instant) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+
     use super::*;
     use crate::endpoint;
     use crate::sample::{ProbeKind, ProbeOutcome, Sample};
+    use crate::ui::theme::{ColorMode, Theme};
 
     const TIMEOUT: Duration = Duration::from_secs(2);
 
-    /// Creates the state for a run with two endpoints that started at the
-    /// returned instant.
-    fn app() -> (App, Instant) {
-        let targets = ["127.0.0.1".to_string(), "127.0.0.2".to_string()];
+    /// The column in which the graph of a panel begins when the panel is as
+    /// wide as the terminal: after the line of the frame, a space, the five
+    /// characters of a label of the axis, another space and the tick mark.
+    const GRAPH_X: u16 = 9;
+
+    /// Creates the state for a run with `count` endpoints, 127.0.0.1 and
+    /// up, that started at the returned instant.
+    fn app_with(count: usize, timeout: Duration) -> (App, Instant) {
+        let mut targets = Vec::new();
+        for last in 1..=count {
+            targets.push(format!("127.0.0.{last}"));
+        }
         let endpoints = endpoint::resolve_targets(&targets).unwrap();
         let start = Instant::now();
-        let app = App::new(&endpoints, start, DeepestProbe::Getattr, TIMEOUT);
+        let app = App::new(&endpoints, start, DeepestProbe::Getattr, timeout);
         (app, start)
+    }
+
+    /// Creates the state for a run with two endpoints and the usual
+    /// timeout, for the tests in which neither matters.
+    fn new_app() -> (App, Instant) {
+        app_with(2, TIMEOUT)
     }
 
     fn sample(endpoint: usize, kind: ProbeKind, scheduled_ms: u64, micros: u64) -> Event {
@@ -525,19 +544,6 @@ mod tests {
     /// Presses a key without a modifier.
     fn press(app: &mut App, code: KeyCode) {
         app.handle_key(key(code, KeyModifiers::NONE));
-    }
-
-    /// Creates the state for a run with `count` endpoints, 127.0.0.1 and
-    /// up, that started at the returned instant.
-    fn app_with(count: usize) -> (App, Instant) {
-        let mut targets = Vec::new();
-        for last in 1..=count {
-            targets.push(format!("127.0.0.{last}"));
-        }
-        let endpoints = endpoint::resolve_targets(&targets).unwrap();
-        let start = Instant::now();
-        let app = App::new(&endpoints, start, DeepestProbe::Getattr, TIMEOUT);
-        (app, start)
     }
 
     /// Records one second of probes for an endpoint: one handshake, one
@@ -575,11 +581,7 @@ mod tests {
     }
 
     /// Draws the screen of `app` at `now` on a test terminal.
-    fn draw(app: &App, now: Instant, width: u16, height: u16) -> ratatui::buffer::Buffer {
-        use crate::ui::theme::{ColorMode, Theme};
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
-
+    fn draw(app: &App, now: Instant, width: u16, height: u16) -> Buffer {
         let mut terminal =
             Terminal::new(TestBackend::new(width, height)).expect("a test terminal has no errors");
         let theme = Theme::new(ColorMode::TrueColor);
@@ -590,7 +592,7 @@ mod tests {
         terminal.backend().buffer().clone()
     }
 
-    fn row_of(buffer: &ratatui::buffer::Buffer, y: u16) -> String {
+    fn row_of(buffer: &Buffer, y: u16) -> String {
         let mut row = String::new();
         for x in 0..buffer.area().width {
             row.push_str(buffer[(x, y)].symbol());
@@ -600,7 +602,7 @@ mod tests {
 
     #[test]
     fn a_new_display_shows_every_endpoint_and_knows_nothing_yet() {
-        let (app, start) = app();
+        let (app, start) = app_with(2, TIMEOUT);
         let screen = app.screen(start);
         assert_eq!(screen.endpoints.len(), 2);
         assert_eq!(screen.endpoints[0].label, "127.0.0.1");
@@ -622,7 +624,7 @@ mod tests {
 
     #[test]
     fn a_sample_goes_to_its_endpoint_and_to_the_statistics_of_the_run() {
-        let (mut app, start) = app();
+        let (mut app, start) = new_app();
         app.handle_event(sample(1, ProbeKind::Getattr, 2500, 700), start);
 
         let screen = app.screen(start + Duration::from_millis(2600));
@@ -638,7 +640,7 @@ mod tests {
     #[test]
     fn the_newest_second_follows_the_clock_and_not_the_samples() {
         // An endpoint that answers nothing still moves through time.
-        let (app, start) = app();
+        let (app, start) = new_app();
         assert_eq!(
             app.screen(start + Duration::from_millis(999)).newest_second,
             0
@@ -651,7 +653,7 @@ mod tests {
 
     #[test]
     fn link_events_set_the_state_of_their_endpoint() {
-        let (mut app, start) = app();
+        let (mut app, start) = new_app();
         app.handle_event(
             Event::Link {
                 endpoint: EndpointId(0),
@@ -673,7 +675,7 @@ mod tests {
 
     #[test]
     fn a_note_is_shown_for_a_while_and_then_makes_room_for_the_figures() {
-        let (mut app, start) = app();
+        let (mut app, start) = new_app();
         app.handle_event(
             Event::Link {
                 endpoint: EndpointId(0),
@@ -697,7 +699,7 @@ mod tests {
 
     #[test]
     fn the_note_of_an_endpoint_that_is_down_stays() {
-        let (mut app, start) = app();
+        let (mut app, start) = new_app();
         app.handle_event(
             Event::Link {
                 endpoint: EndpointId(0),
@@ -721,7 +723,7 @@ mod tests {
 
     #[test]
     fn seconds_that_left_the_window_are_discarded() {
-        let (mut app, start) = app();
+        let (mut app, start) = new_app();
         app.handle_event(sample(0, ProbeKind::Getattr, 500, 700), start);
         app.handle_event(sample(0, ProbeKind::Getattr, 30_500, 700), start);
 
@@ -738,21 +740,21 @@ mod tests {
 
     #[test]
     fn q_and_ctrl_c_leave_the_display() {
-        let (mut app, _) = app();
+        let (mut app, _) = new_app();
         app.handle_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
         app.handle_key(key(KeyCode::Char('c'), KeyModifiers::NONE));
         assert!(!app.should_quit());
         app.handle_key(key(KeyCode::Char('q'), KeyModifiers::NONE));
         assert!(app.should_quit());
 
-        let (mut app, _) = self::app();
+        let (mut app, _) = new_app();
         app.handle_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL));
         assert!(app.should_quit());
     }
 
     #[test]
     fn a_key_that_is_released_does_nothing() {
-        let (mut app, _) = app();
+        let (mut app, _) = new_app();
         let mut release = key(KeyCode::Char('q'), KeyModifiers::NONE);
         release.kind = KeyEventKind::Release;
         app.handle_key(release);
@@ -761,7 +763,7 @@ mod tests {
 
     #[test]
     fn an_interrupt_from_outside_leaves_the_display() {
-        let (mut app, start) = app();
+        let (mut app, start) = new_app();
         app.handle_event(Event::Interrupted, start);
         assert!(app.should_quit());
     }
@@ -771,7 +773,7 @@ mod tests {
         // Two healthy endpoints and one whose RPC layer turns slow after
         // twenty seconds: NULL goes from 0.14 ms to 0.92 ms and GETATTR
         // with it.
-        let (mut app, start) = app_with(3);
+        let (mut app, start) = app_with(3, TIMEOUT);
         for second in 0..30 {
             record_second(&mut app, start, 0, second, HEALTHY);
             record_second(&mut app, start, 1, second, HEALTHY);
@@ -782,44 +784,51 @@ mod tests {
         app.tick(now, 80, 21);
         let buffer = draw(&app, now, 80, 21);
 
+        // The three panels are six rows high and begin in the rows 2, 8
+        // and 14. The lowest of a panel's four graph rows is four rows
+        // below its top.
+        let (first_top, second_top, third_top): (u16, u16, u16) = (2, 8, 14);
+
         // The label names the layer, and the figures agree with it.
         assert_eq!(
-            row_of(&buffer, 14),
+            row_of(&buffer, third_top),
             "┌ 127.0.0.3 ▲ rpc slow ───────────────────────────────── p50 0.31  p99 1.10 ms ┐"
         );
         assert!(
-            row_of(&buffer, 2).starts_with("┌ ▶ 127.0.0.1 ────"),
+            row_of(&buffer, first_top).starts_with("┌ ▶ 127.0.0.1 ────"),
             "a healthy endpoint has no label"
         );
-        assert!(row_of(&buffer, 8).starts_with("┌ 127.0.0.2 ────"));
+        assert!(row_of(&buffer, second_top).starts_with("┌ 127.0.0.2 ────"));
 
         // The graph shows it: the slow seconds stand three rows high next
         // to healthy seconds that stay in the lowest row, and what makes
         // them high has the color of the RPC layer.
         assert_eq!(
-            row_of(&buffer, 16),
+            row_of(&buffer, third_top + 2),
             "│  1.00 ┤                    ▂▂▂▂▂▂▂▂▂▂                                        │"
         );
         assert_eq!(
-            row_of(&buffer, 17),
+            row_of(&buffer, third_top + 3),
             "│  0.50 ┤                    ▇▇▇▇▇▇▇▇▇▇                                        │"
         );
         assert_eq!(
-            row_of(&buffer, 18),
+            row_of(&buffer, third_top + 4),
             "│  0.00 ┤▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▅▁▁▁▁▁▁▁▁▁▁                                        │"
         );
-        let theme = crate::ui::theme::Theme::new(crate::ui::theme::ColorMode::TrueColor);
+        let theme = Theme::new(ColorMode::TrueColor);
         let rpc = theme.band_color(Band::Rpc);
-        assert_eq!(buffer[(9 + 25, 17)].fg, rpc);
-        assert_eq!(buffer[(9 + 25, 18)].bg, rpc);
+        // Second 25 is one of the slow ones.
+        let slow_x = GRAPH_X + 25;
+        assert_eq!(buffer[(slow_x, third_top + 3)].fg, rpc);
+        assert_eq!(buffer[(slow_x, third_top + 4)].bg, rpc);
         // The frame of the slow endpoint has the color of a warning.
-        assert_eq!(Some(buffer[(0, 14)].fg), theme.warning_style().fg);
-        assert_eq!(Some(buffer[(0, 8)].fg), theme.muted_style().fg);
+        assert_eq!(Some(buffer[(0, third_top)].fg), theme.warning_style().fg);
+        assert_eq!(Some(buffer[(0, second_top)].fg), theme.muted_style().fg);
     }
 
     #[test]
     fn a_layer_is_called_slow_after_five_settled_seconds_and_no_sooner() {
-        let (mut app, start) = app_with(3);
+        let (mut app, start) = app_with(3, TIMEOUT);
         let slow_layers_at = |app: &mut App, elapsed_ms: u64| -> Vec<Band> {
             let now = start + Duration::from_millis(elapsed_ms);
             app.tick(now, 80, 24);
@@ -841,7 +850,7 @@ mod tests {
 
     #[test]
     fn the_slow_label_goes_when_the_layer_is_normal_for_a_second() {
-        let (mut app, start) = app_with(3);
+        let (mut app, start) = app_with(3, TIMEOUT);
         for second in 0..40 {
             record_second(&mut app, start, 0, second, HEALTHY);
             record_second(&mut app, start, 1, second, HEALTHY);
@@ -861,7 +870,7 @@ mod tests {
 
     #[test]
     fn two_endpoints_are_never_called_slow() {
-        let (mut app, start) = app();
+        let (mut app, start) = app_with(2, TIMEOUT);
         for second in 0..30 {
             record_second(&mut app, start, 0, second, HEALTHY);
             record_second(&mut app, start, 1, second, SLOW_RPC);
@@ -873,7 +882,7 @@ mod tests {
 
     #[test]
     fn the_arrows_move_the_selection_and_stop_at_the_ends() {
-        let (mut app, start) = app_with(3);
+        let (mut app, start) = app_with(3, TIMEOUT);
         app.tick(start, 80, 24);
         assert_eq!(app.screen(start).selected, 0);
 
@@ -891,7 +900,7 @@ mod tests {
 
     #[test]
     fn enter_zooms_into_the_selected_endpoint_and_back() {
-        let (mut app, start) = app_with(3);
+        let (mut app, start) = app_with(3, TIMEOUT);
         app.tick(start, 80, 24);
         press(&mut app, KeyCode::Down);
         assert_eq!(app.screen(start).focus, Focus::AllEndpoints);
@@ -919,7 +928,7 @@ mod tests {
 
     #[test]
     fn sorting_puts_the_worst_endpoint_first_and_the_selection_stays_with_its_endpoint() {
-        let (mut app, start) = app_with(3);
+        let (mut app, start) = app_with(3, TIMEOUT);
         for second in 0..10 {
             record_second(&mut app, start, 0, second, HEALTHY);
             record_second(&mut app, start, 1, second, HEALTHY);
@@ -956,7 +965,7 @@ mod tests {
 
     #[test]
     fn until_the_user_chooses_the_first_endpoint_shown_is_the_selected_one() {
-        let (mut app, start) = app_with(5);
+        let (mut app, start) = app_with(5, TIMEOUT);
         for second in 0..10 {
             for endpoint in 0..5 {
                 let latencies = if endpoint == 3 { SLOW_RPC } else { HEALTHY };
@@ -999,7 +1008,7 @@ mod tests {
     #[test]
     fn a_view_of_one_endpoint_stays_with_it_when_another_becomes_the_worst() {
         for key_that_opens_the_view in [KeyCode::Enter, KeyCode::Char('h')] {
-            let (mut app, start) = app_with(5);
+            let (mut app, start) = app_with(5, TIMEOUT);
             for second in 0..10 {
                 for endpoint in 0..5 {
                     let latencies = if endpoint == 3 { SLOW_RPC } else { HEALTHY };
@@ -1033,7 +1042,7 @@ mod tests {
 
     #[test]
     fn the_compact_list_starts_worst_first_until_the_user_chooses() {
-        let (mut app, start) = app_with(5);
+        let (mut app, start) = app_with(5, TIMEOUT);
         for second in 0..10 {
             for endpoint in 0..5 {
                 let latencies = if endpoint == 3 { SLOW_RPC } else { HEALTHY };
@@ -1063,7 +1072,7 @@ mod tests {
 
     #[test]
     fn the_order_changes_once_a_second_and_not_with_every_frame() {
-        let (mut app, start) = app_with(3);
+        let (mut app, start) = app_with(3, TIMEOUT);
         press(&mut app, KeyCode::Char('s'));
         record_second(&mut app, start, 0, 0, HEALTHY);
         record_second(&mut app, start, 1, 0, HEALTHY);
@@ -1088,7 +1097,7 @@ mod tests {
 
     #[test]
     fn l_switches_between_the_linear_and_the_logarithmic_scale() {
-        let (mut app, start) = app();
+        let (mut app, start) = new_app();
         assert_eq!(app.screen(start).scale_kind, ScaleKind::Linear);
         press(&mut app, KeyCode::Char('l'));
         assert_eq!(app.screen(start).scale_kind, ScaleKind::Logarithmic);
@@ -1098,7 +1107,7 @@ mod tests {
 
     #[test]
     fn the_help_opens_scrolls_and_closes() {
-        let (mut app, start) = app();
+        let (mut app, start) = new_app();
         app.tick(start, 80, 12);
         assert_eq!(app.screen(start).help_first_line, None);
         press(&mut app, KeyCode::Char('?'));
@@ -1138,7 +1147,7 @@ mod tests {
 
     #[test]
     fn a_taller_terminal_pulls_the_scrolled_help_back_into_sight() {
-        let (mut app, start) = app();
+        let (mut app, start) = new_app();
         app.tick(start, 80, 12);
         press(&mut app, KeyCode::Char('?'));
         press(&mut app, KeyCode::PageDown);
@@ -1150,7 +1159,7 @@ mod tests {
 
     #[test]
     fn q_quits_from_the_help_as_from_anywhere() {
-        let (mut app, start) = app();
+        let (mut app, start) = new_app();
         app.tick(start, 80, 24);
         press(&mut app, KeyCode::Char('?'));
         press(&mut app, KeyCode::Char('q'));
@@ -1161,15 +1170,7 @@ mod tests {
     fn a_long_timeout_keeps_the_seconds_that_the_slow_rule_still_needs() {
         // With a timeout of 30 seconds, the seconds judged at second 100
         // are 65 to 69, which the graphs no longer show.
-        let targets: Vec<String> = (1..=3).map(|last| format!("127.0.0.{last}")).collect();
-        let endpoints = endpoint::resolve_targets(&targets).unwrap();
-        let start = Instant::now();
-        let mut app = App::new(
-            &endpoints,
-            start,
-            DeepestProbe::Getattr,
-            Duration::from_secs(30),
-        );
+        let (mut app, start) = app_with(3, Duration::from_secs(30));
         for second in 0..100 {
             record_second(&mut app, start, 0, second, HEALTHY);
             record_second(&mut app, start, 1, second, HEALTHY);
@@ -1183,7 +1184,7 @@ mod tests {
 
     #[test]
     fn h_shows_the_heatmap_of_the_selected_endpoint_and_leads_back() {
-        let (mut app, start) = app_with(3);
+        let (mut app, start) = app_with(3, TIMEOUT);
         app.tick(start, 80, 24);
         press(&mut app, KeyCode::Down);
         assert_eq!(app.screen(start).graph_kind, GraphKind::Layers);
@@ -1207,7 +1208,7 @@ mod tests {
 
     #[test]
     fn enter_and_escape_leave_the_heatmap_for_what_was_shown_before() {
-        let (mut app, start) = app_with(3);
+        let (mut app, start) = app_with(3, TIMEOUT);
         app.tick(start, 80, 24);
         // From the zoomed panel into the heatmap and back to the panel.
         press(&mut app, KeyCode::Enter);
@@ -1228,7 +1229,7 @@ mod tests {
 
     #[test]
     fn the_key_for_the_scale_does_nothing_while_the_heatmap_is_shown() {
-        let (mut app, start) = app();
+        let (mut app, start) = new_app();
         press(&mut app, KeyCode::Char('h'));
         press(&mut app, KeyCode::Char('l'));
         press(&mut app, KeyCode::Char('h'));
@@ -1243,7 +1244,7 @@ mod tests {
     fn the_heatmap_of_a_run_drawn_from_its_events_shows_the_slow_probe() {
         // Thirty seconds of probes at ten a second. One GETATTR probe of
         // second 20 takes 80 ms, and the median of no second shows it.
-        let (mut app, start) = app();
+        let (mut app, start) = new_app();
         for second in 0..30 {
             for tenth in 0..10 {
                 let scheduled_ms = second * 1000 + tenth * 100;
@@ -1273,9 +1274,9 @@ mod tests {
         // column of second 20 looks like all the others.
         press(&mut app, KeyCode::Enter);
         let layers = graph_rows(&app);
-        assert_eq!(layers[6].chars().count(), 9 + 30);
+        assert_eq!(layers[6].chars().count(), usize::from(GRAPH_X) + 30);
         for row in &layers {
-            let cells: Vec<char> = row.chars().skip(9).collect();
+            let cells: Vec<char> = row.chars().skip(usize::from(GRAPH_X)).collect();
             for &cell in &cells {
                 assert_eq!(cell, cells[0], "{row}");
             }

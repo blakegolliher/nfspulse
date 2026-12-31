@@ -120,7 +120,8 @@ pub fn render(area: Rect, buffer: &mut Buffer, first_line: usize, theme: &Theme)
 mod tests {
     use super::*;
 
-    fn text(mode: ColorMode) -> Vec<String> {
+    /// Returns the lines of the help as plain text.
+    fn help_text(mode: ColorMode) -> Vec<String> {
         let mut text = Vec::new();
         for line in lines(&Theme::new(mode)) {
             text.push(line.to_string());
@@ -130,14 +131,14 @@ mod tests {
 
     #[test]
     fn the_help_says_that_the_layers_are_estimates() {
-        let text = text(ColorMode::TrueColor).join("\n");
+        let text = help_text(ColorMode::TrueColor).join("\n");
         assert!(text.contains("They are estimates"), "{text}");
         assert!(text.contains("differences between medians"), "{text}");
     }
 
     #[test]
     fn the_help_names_every_key() {
-        let text = text(ColorMode::TrueColor).join("\n");
+        let text = help_text(ColorMode::TrueColor).join("\n");
         for key in ["↑ ↓", "k j", "enter", " s ", " l ", " ? ", " q ", "Ctrl-C"] {
             assert!(text.contains(key), "the help does not mention {key}");
         }
@@ -145,7 +146,7 @@ mod tests {
 
     #[test]
     fn the_help_states_the_limits_of_the_slow_rule_as_the_code_has_them() {
-        let text = text(ColorMode::TrueColor).join("\n");
+        let text = help_text(ColorMode::TrueColor).join("\n");
         assert!(text.contains("more than 3 times the median"), "{text}");
         assert!(text.contains("at least 0.1 ms above it"), "{text}");
         assert!(text.contains("for 5 seconds"), "{text}");
@@ -161,13 +162,13 @@ mod tests {
 
     #[test]
     fn without_color_the_bands_are_shown_by_their_characters() {
-        let text = text(ColorMode::Monochrome).join("\n");
+        let text = help_text(ColorMode::Monochrome).join("\n");
         assert!(text.contains("░ network"), "{text}");
         assert!(text.contains("▒ rpc"), "{text}");
         assert!(text.contains("▓ metadata"), "{text}");
         assert!(text.contains("? unknown"), "{text}");
         // With color, every band has the same character and its own color.
-        let colored = super::tests::text(ColorMode::TrueColor).join("\n");
+        let colored = help_text(ColorMode::TrueColor).join("\n");
         for name in ["network", "rpc", "metadata", "unknown"] {
             assert!(colored.contains(&format!("█ {name}")), "{colored}");
             assert!(!text.contains(&format!("█ {name}")), "{text}");

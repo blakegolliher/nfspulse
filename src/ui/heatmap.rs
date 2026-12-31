@@ -35,7 +35,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 
 use crate::history::ProbeSecond;
-use crate::ui::axis::Scale;
+use crate::ui::scale::Scale;
 use crate::ui::theme::Theme;
 
 /// The shades of a cell, from few probes to many.

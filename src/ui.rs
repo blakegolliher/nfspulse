@@ -6,14 +6,13 @@
 //! are too many, or the [`help`]. A panel is a frame with the endpoint's
 //! [`endpoint_title`] and figures around a graph: the [`layer_graph`] of
 //! medians, or the [`heatmap`] of every sample. Both take their scale from
-//! [`axis`] and their colors from [`theme`]. [`order`] says which endpoint
+//! [`scale`] and their colors from [`theme`]. [`order`] says which endpoint
 //! comes first.
 //!
 //! All of that is plain code that draws into a buffer, so it is tested
 //! without a terminal. Only [`terminal`] touches the real one.
 
 pub mod app;
-pub mod axis;
 pub mod compact_list;
 pub mod endpoint_title;
 pub mod heatmap;
@@ -21,6 +20,7 @@ pub mod help;
 pub mod layer_graph;
 pub mod order;
 pub mod panel;
+pub mod scale;
 pub mod screen;
 pub mod terminal;
 pub mod theme;

@@ -29,7 +29,6 @@ use ratatui::text::{Line, Span};
 
 use crate::event::LinkState;
 use crate::history::{Band, Column, History, WINDOW_SECONDS};
-use crate::ui::axis::{Scale, ScaleKind};
 use crate::ui::compact_list;
 use crate::ui::compact_list::Row;
 use crate::ui::endpoint_title::{EndpointTitle, Selection};
@@ -40,6 +39,7 @@ use crate::ui::layer_graph::UNANSWERED_MARK;
 use crate::ui::order::SortOrder;
 use crate::ui::panel;
 use crate::ui::panel::{Graph, Panel};
+use crate::ui::scale::{Scale, ScaleKind};
 use crate::ui::theme::Theme;
 
 /// Rows above the endpoints: the title and the legend.

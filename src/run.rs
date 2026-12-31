@@ -18,10 +18,10 @@ use crate::endpoint::{Endpoint, ResolveError};
 use crate::event::Event;
 use crate::identity;
 use crate::identity::IdentityError;
-use crate::monitor;
-use crate::monitor::{EndpointTimetables, ProbePlan, StartError};
 use crate::options::Options;
 use crate::portmap;
+use crate::probing;
+use crate::probing::{EndpointTimetables, ProbePlan, StartError};
 use crate::root_handle::{ExportSettings, MountPort};
 
 /// A run whose probing threads have been started.
@@ -53,7 +53,7 @@ pub fn start(options: &Options) -> Result<Run, RunError> {
     let endpoints = endpoint::resolve_targets(&options.targets)?;
     let plan = probe_plan(options)?;
     let (sender, events) = mpsc::channel::<Event>();
-    let started = monitor::start(&endpoints, &plan, &sender)?;
+    let started = probing::start(&endpoints, &plan, &sender)?;
     // The handler is installed only now. Until the probes run there is
     // nothing to summarize, so Ctrl-C during the setup simply ends the
     // program.

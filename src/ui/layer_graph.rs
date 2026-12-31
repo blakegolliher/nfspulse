@@ -22,7 +22,7 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 
 use crate::history::{Band, Column};
-use crate::ui::axis::Scale;
+use crate::ui::scale::Scale;
 use crate::ui::theme::Theme;
 
 /// The characters that fill a cell from the bottom, by the number of eighths

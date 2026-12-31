@@ -30,14 +30,14 @@ use ratatui::widgets::Block;
 
 use crate::history::{Band, Column, WindowSummary};
 use crate::output::NOT_AVAILABLE;
-use crate::ui::axis;
-use crate::ui::axis::Scale;
 use crate::ui::endpoint_title;
 use crate::ui::endpoint_title::EndpointTitle;
 use crate::ui::heatmap;
 use crate::ui::heatmap::HeatColumn;
 use crate::ui::layer_graph;
 use crate::ui::layer_graph::UNANSWERED_MARK;
+use crate::ui::scale;
+use crate::ui::scale::Scale;
 use crate::ui::theme::Theme;
 
 /// Fewest rows a panel can have and still be worth reading: the two rows of
@@ -49,7 +49,7 @@ const FRAME_WIDTH: u16 = 2;
 
 /// Width of the axis left of the graph: a space, the label, a space and the
 /// tick mark.
-const AXIS_WIDTH: u16 = axis::LABEL_WIDTH as u16 + 3;
+const AXIS_WIDTH: u16 = scale::LABEL_WIDTH as u16 + 3;
 
 /// Width of the empty space between the graph and the right of the frame.
 const RIGHT_MARGIN: u16 = 1;
@@ -263,7 +263,7 @@ fn render_heatmap_axis(inside: Rect, buffer: &mut Buffer, scale: Scale, theme: &
     if inside.width < AXIS_WIDTH || inside.height <= heatmap::UNANSWERED_ROWS {
         return;
     }
-    let mark = format!("{UNANSWERED_MARK:>width$}", width = axis::LABEL_WIDTH);
+    let mark = format!("{UNANSWERED_MARK:>width$}", width = scale::LABEL_WIDTH);
     buffer.set_string(inside.x + 1, inside.y, mark, theme.lost_style());
     buffer.set_string(
         inside.x + AXIS_WIDTH - 1,

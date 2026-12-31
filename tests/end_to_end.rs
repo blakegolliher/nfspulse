@@ -20,12 +20,13 @@ use nfspulse::endpoint::EndpointId;
 use nfspulse::event::{Event, LinkState};
 use nfspulse::handshake;
 use nfspulse::handshake::HandshakeSettings;
-use nfspulse::monitor;
-use nfspulse::monitor::ProbePlan;
+
 use nfspulse::mount::ExportPath;
 use nfspulse::nfs3::FileHandle;
 use nfspulse::prober;
 use nfspulse::prober::ProberSettings;
+use nfspulse::probing;
+use nfspulse::probing::ProbePlan;
 use nfspulse::root_handle;
 use nfspulse::root_handle::{ExportSettings, FetchError, MountPort};
 use nfspulse::rpc::{AuthSys, Credential};
@@ -103,7 +104,7 @@ fn connect(address: SocketAddr) -> Option<TcpStream> {
     Some(stream)
 }
 
-/// Starts a prober on a connection that is already open, as `monitor` does.
+/// Starts a prober on a connection that is already open, as `probing::start` does.
 /// If the settings name an export, the prober is given its root handle.
 fn start_prober(settings: ProberSettings) -> Receiver<Event> {
     let connection = connect(settings.address);
@@ -686,7 +687,7 @@ fn the_endpoints_of_a_run_are_probed_at_staggered_times() {
     };
     let (sender, receiver) = mpsc::channel();
     let started =
-        monitor::start(&endpoints, &plan, &sender).expect("every fake server is in reach");
+        probing::start(&endpoints, &plan, &sender).expect("every fake server is in reach");
     let events = collect_events(&receiver, started.thread_count);
 
     // Half the interval, 30 ms, is shared by three endpoints, so each has a

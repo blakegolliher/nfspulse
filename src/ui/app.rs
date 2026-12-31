@@ -18,10 +18,10 @@ use crate::sample::ProbeKind;
 use crate::slowness;
 use crate::slowness::SLOW_SECONDS;
 use crate::statistics::RunStatistics;
-use crate::ui::axis::ScaleKind;
 use crate::ui::help;
 use crate::ui::order;
 use crate::ui::order::SortOrder;
+use crate::ui::scale::ScaleKind;
 use crate::ui::screen;
 use crate::ui::screen::{EndpointView, Focus, GraphKind, Layout, Screen};
 

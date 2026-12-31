@@ -14,7 +14,7 @@
 //! - [`identity`] and [`root_handle`] get what a GETATTR probe needs before
 //!   it can be sent: a credential and a file handle.
 //! - [`schedule`], [`prober`] and [`handshake`] send the probes and time
-//!   them, and [`monitor`] starts a thread for each.
+//!   them, and [`probing`] starts a thread for each.
 //! - [`sample`] and [`event`] carry results from the probing threads to the
 //!   main thread.
 //! - [`statistics`] turns the samples of a whole run into numbers, and
@@ -35,13 +35,13 @@ pub mod headless;
 pub mod history;
 pub mod identity;
 pub mod json_lines;
-pub mod monitor;
 pub mod mount;
 pub mod nfs3;
 pub mod options;
 pub mod output;
 pub mod portmap;
 pub mod prober;
+pub mod probing;
 pub mod root_handle;
 pub mod rpc;
 pub mod rpc_client;

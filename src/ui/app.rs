@@ -73,9 +73,10 @@ pub struct App {
     width: u16,
     height: u16,
     /// The position in `endpoints` of the endpoint the user selected.
-    /// `None` until the user moves the selection, which means the endpoint
-    /// that is shown first. In a list that starts with the worst endpoint,
-    /// the graph below it then shows the worst one without a key pressed.
+    /// `None` until the user moves the selection or opens a view of one
+    /// endpoint, which means the endpoint that is shown first. In a list
+    /// that starts with the worst endpoint, the graph below it then shows
+    /// the worst one without a key pressed.
     chosen: Option<usize>,
     focus: Focus,
     graph_kind: GraphKind,
@@ -228,13 +229,17 @@ impl App {
     /// are shown.
     fn handle_key_at_layer_graphs(&mut self, code: KeyCode) {
         match code {
-            KeyCode::Char('h') => self.graph_kind = GraphKind::Heatmap,
-            KeyCode::Enter => {
-                self.focus = match self.focus {
-                    Focus::AllEndpoints => Focus::SelectedEndpoint,
-                    Focus::SelectedEndpoint => Focus::AllEndpoints,
-                };
+            KeyCode::Char('h') => {
+                self.pin_selection();
+                self.graph_kind = GraphKind::Heatmap;
             }
+            KeyCode::Enter => match self.focus {
+                Focus::AllEndpoints => {
+                    self.pin_selection();
+                    self.focus = Focus::SelectedEndpoint;
+                }
+                Focus::SelectedEndpoint => self.focus = Focus::AllEndpoints,
+            },
             KeyCode::Esc => self.focus = Focus::AllEndpoints,
             KeyCode::Char('l') => {
                 self.scale_kind = match self.scale_kind {
@@ -300,6 +305,18 @@ impl App {
             Step::Down => (position + 1).min(order.len() - 1),
         };
         self.chosen = Some(order[moved_to]);
+    }
+
+    /// Makes the endpoint that is selected now the user's choice.
+    ///
+    /// A view of one endpoint must go on showing that endpoint when the
+    /// order of the list changes, also if the user opened it without ever
+    /// moving the selection.
+    fn pin_selection(&mut self) {
+        let order = self.display_order();
+        if let Some(&selected) = order.get(self.selected_position(&order)) {
+            self.chosen = Some(selected);
+        }
     }
 
     /// Returns the place in `order` of the selected endpoint: the one the
@@ -955,6 +972,41 @@ mod tests {
         press(&mut app, KeyCode::Char('s'));
         let screen = app.screen(later);
         assert_eq!(screen.endpoints[screen.selected].address, chosen);
+    }
+
+    #[test]
+    fn a_view_of_one_endpoint_stays_with_it_when_another_becomes_the_worst() {
+        for key_that_opens_the_view in [KeyCode::Enter, KeyCode::Char('h')] {
+            let (mut app, start) = app_with(5);
+            for second in 0..10 {
+                for endpoint in 0..5 {
+                    let latencies = if endpoint == 3 { SLOW_RPC } else { HEALTHY };
+                    record_second(&mut app, start, endpoint, second, latencies);
+                }
+            }
+            // The worst endpoint is at the top of the list and selected,
+            // and the user opens it without moving the selection first.
+            let now = start + Duration::from_secs(10);
+            app.tick(now, 80, 24);
+            press(&mut app, key_that_opens_the_view);
+            let screen = app.screen(now);
+            assert_eq!(screen.endpoints[screen.selected].address, "127.0.0.4");
+
+            for second in 10..80 {
+                for endpoint in 0..5 {
+                    let latencies = if endpoint == 1 { SLOW_RPC } else { HEALTHY };
+                    record_second(&mut app, start, endpoint, second, latencies);
+                }
+            }
+            let later = start + Duration::from_secs(80);
+            app.tick(later, 80, 24);
+            let screen = app.screen(later);
+            assert_eq!(screen.endpoints[0].address, "127.0.0.2");
+            assert_eq!(
+                screen.endpoints[screen.selected].address, "127.0.0.4",
+                "after {key_that_opens_the_view:?}"
+            );
+        }
     }
 
     #[test]

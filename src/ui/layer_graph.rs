@@ -32,24 +32,25 @@ const BLOCKS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇",
 /// Number of levels the block characters give one cell.
 const EIGHTHS: f64 = 8.0;
 
-/// A share of a cell below this is rounding noise from the arithmetic, not a
-/// layer.
+/// A share of a cell below this is rounding noise from the arithmetic, and
+/// not something to draw.
 const NEGLIGIBLE_SHARE: f64 = 1e-9;
 
-/// One of the things that can be seen in a cell of the graph.
+/// One of the things that can be seen in a cell of the graph. Several of
+/// them can meet in one cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Layer {
+pub enum CellPart {
     /// A band of the column.
     Band(Band),
     /// The empty space above the column.
     Background,
 }
 
-/// How much of one cell a layer covers.
+/// How much of one cell a part covers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Coverage {
-    /// The layer.
-    pub layer: Layer,
+    /// The part.
+    pub part: CellPart,
     /// The share of the cell's height it covers, between 0 and 1.
     pub share: f64,
 }
@@ -57,94 +58,98 @@ pub struct Coverage {
 /// What is drawn in one cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellFill {
-    /// The whole cell shows one layer.
-    Whole(Layer),
-    /// The cell shows two layers, one above the other.
+    /// The whole cell shows one part.
+    Whole(CellPart),
+    /// The cell shows two parts, one above the other.
     Split {
-        /// The layer in the lower part of the cell.
-        lower: Layer,
-        /// The layer in the upper part of the cell.
-        upper: Layer,
-        /// How many eighths of the cell the lower layer fills, from 1 to 7.
+        /// The part at the bottom of the cell.
+        lower: CellPart,
+        /// The part at the top of the cell.
+        upper: CellPart,
+        /// How many eighths of the cell the lower part fills, from 1 to 7.
         lower_eighths: u8,
     },
 }
 
-/// Decides what to draw in a cell that the given layers share. `layers` is
+/// Decides what to draw in a cell that the given parts share. `parts` is
 /// in stacking order, bottom first.
 ///
-/// A cell can show two layers, as a block character in one color on a
+/// A cell can show two parts, as a block character in one color on a
 /// background of another. Usually that is enough: most cells lie inside one
-/// band, and the rest contain one edge between two layers. But when the
+/// band, and the rest contain one edge between two parts. But when the
 /// bands are thin, a single cell can contain a piece of the network band, a
 /// piece of the RPC band and a piece of the metadata band, and the empty
 /// space above them as well.
 ///
-/// The rule then is to draw the two layers that cover the most of the cell,
-/// in their order. A layer that is left out covers the least of the cell,
-/// so leaving it out changes the picture the least. If two layers cover
+/// The rule then is to draw the two parts that cover the most of the cell,
+/// in their order. A part that is left out covers the least of the cell,
+/// so leaving it out changes the picture the least. If two parts cover
 /// equally much, the lower one is kept, so the result never depends on
 /// chance.
 ///
-/// The room of a layer that is left out goes to the drawn layer next to it:
+/// The room of a part that is left out goes to the drawn part next to it:
 ///
-/// - Below the lower drawn layer, it goes to that layer.
-/// - Above the upper drawn layer, it goes to that layer.
-/// - Between the two, it is shared equally. But if the upper drawn layer is
+/// - Below the lower drawn part, it goes to that part.
+/// - Above the upper drawn part, it goes to that part.
+/// - Between the two, it is shared equally. But if the upper drawn part is
 ///   the background, the lower one takes all of it. The empty space above a
 ///   column never grows, so the column keeps its height, which is the
 ///   latency the graph is there to show.
 ///
-/// The background can be the layer that is left out: two bands fill most
+/// The background can be the part that is left out: two bands fill most
 /// of the cell in which the column ends. The upper band then fills the
 /// cell to its top, and the column is drawn too high by what was empty,
 /// which is less than a third of a cell.
 ///
-/// The edge between the two drawn layers is then rounded to the nearest
+/// The edge between the two drawn parts is then rounded to the nearest
 /// eighth of the cell. If that puts it at the bottom or the top of the
-/// cell, the cell shows one layer only.
-pub fn choose_fill(layers: &[Coverage]) -> CellFill {
+/// cell, the cell shows one part only.
+pub fn choose_fill(parts: &[Coverage]) -> CellFill {
     let mut present: Vec<(usize, Coverage)> = Vec::new();
-    for (position, coverage) in layers.iter().enumerate() {
+    for (position, coverage) in parts.iter().enumerate() {
         if coverage.share > NEGLIGIBLE_SHARE {
             present.push((position, *coverage));
         }
     }
-    // The sort is stable, so of two layers with the same share the one that
+    // The sort is stable, so of two parts with the same share the one that
     // is lower in the stack stays in front.
     present.sort_by(|first, second| second.1.share.total_cmp(&first.1.share));
 
     match present.as_slice() {
-        [] => CellFill::Whole(Layer::Background),
-        [only] => CellFill::Whole(only.1.layer),
+        [] => CellFill::Whole(CellPart::Background),
+        [only] => CellFill::Whole(only.1.part),
         [largest, second_largest, ..] => {
             let lower_position = largest.0.min(second_largest.0);
             let upper_position = largest.0.max(second_largest.0);
-            split_at_positions(layers, lower_position, upper_position)
+            split_at_positions(parts, lower_position, upper_position)
         }
     }
 }
 
-/// Divides a cell between the layers at two positions of the stack, giving
-/// them the room of the layers that are left out as [`choose_fill`]
+/// Divides a cell between the parts at two positions of the stack, giving
+/// them the room of the parts that are left out as [`choose_fill`]
 /// describes.
 fn split_at_positions(
-    layers: &[Coverage],
+    parts: &[Coverage],
     lower_position: usize,
     upper_position: usize,
 ) -> CellFill {
-    let lower = layers[lower_position].layer;
-    let upper = layers[upper_position].layer;
+    let lower = parts[lower_position].part;
+    let upper = parts[upper_position].part;
 
     let mut up_to_lower = 0.0;
-    for coverage in &layers[..=lower_position] {
+    for coverage in &parts[..=lower_position] {
         up_to_lower += coverage.share;
     }
     let mut between = 0.0;
-    for coverage in &layers[lower_position + 1..upper_position] {
+    for coverage in &parts[lower_position + 1..upper_position] {
         between += coverage.share;
     }
-    let share_of_between_for_lower = if upper == Layer::Background { 1.0 } else { 0.5 };
+    let share_of_between_for_lower = if upper == CellPart::Background {
+        1.0
+    } else {
+        0.5
+    };
     let edge = up_to_lower + between * share_of_between_for_lower;
 
     let eighths = (edge * EIGHTHS).round();
@@ -163,7 +168,7 @@ fn split_at_positions(
 }
 
 /// Returns how much of the cell in row `row`, counted from the bottom, each
-/// layer of `column` covers. The layers are in stacking order, bottom first.
+/// part of `column` covers. The parts are in stacking order, bottom first.
 ///
 /// The graph is `rows` cells high, and `scale` says where in that height a
 /// latency lies.
@@ -172,7 +177,7 @@ pub fn cell_coverage(column: &Column, row: u16, rows: u16, scale: Scale) -> Vec<
     let cell_bottom = f64::from(row);
     let cell_top = cell_bottom + 1.0;
 
-    let mut layers = Vec::new();
+    let mut parts = Vec::new();
     let mut covered = 0.0;
     let mut segment_bottom: f64 = 0.0;
     let mut latency_below = Duration::ZERO;
@@ -182,19 +187,19 @@ pub fn cell_coverage(column: &Column, row: u16, rows: u16, scale: Scale) -> Vec<
         let overlap = segment_top.min(cell_top) - segment_bottom.max(cell_bottom);
         if overlap > 0.0 {
             covered += overlap;
-            layers.push(Coverage {
-                layer: Layer::Band(segment.band),
+            parts.push(Coverage {
+                part: CellPart::Band(segment.band),
                 share: overlap,
             });
         }
         segment_bottom = segment_top;
         latency_below = latency_at_top;
     }
-    layers.push(Coverage {
-        layer: Layer::Background,
+    parts.push(Coverage {
+        part: CellPart::Background,
         share: (1.0 - covered).max(0.0),
     });
-    layers
+    parts
 }
 
 /// Draws the columns into `area`, the oldest at the left edge, one cell wide
@@ -228,7 +233,7 @@ fn render_column(
     }
 
     let lowest_cell_is_empty =
-        lowest_row_fill(column, area.height, scale) == CellFill::Whole(Layer::Background);
+        lowest_row_fill(column, area.height, scale) == CellFill::Whole(CellPart::Background);
     if let (Some(lowest_segment), true) = (column.segments.first(), lowest_cell_is_empty) {
         // The column has a latency, but one too small for the scale to
         // show. An empty column would say that there is no data, so the
@@ -267,8 +272,8 @@ fn unanswered_mark_row(column: &Column, rows: u16, scale: Scale) -> u16 {
 
 fn paint_fill(buffer: &mut Buffer, x: u16, y: u16, fill: CellFill, theme: &Theme) {
     match fill {
-        CellFill::Whole(Layer::Background) => {}
-        CellFill::Whole(Layer::Band(band)) => paint_whole_cell(buffer, x, y, band, theme),
+        CellFill::Whole(CellPart::Background) => {}
+        CellFill::Whole(CellPart::Band(band)) => paint_whole_cell(buffer, x, y, band, theme),
         CellFill::Split {
             lower,
             upper,
@@ -290,28 +295,28 @@ fn paint_split_cell(
     buffer: &mut Buffer,
     x: u16,
     y: u16,
-    lower: Layer,
-    upper: Layer,
+    lower: CellPart,
+    upper: CellPart,
     lower_eighths: u8,
     theme: &Theme,
 ) {
     if theme.is_monochrome() {
-        // Without color a cell can show one layer only, so it shows the one
+        // Without color a cell can show one part only, so it shows the one
         // that covers more of it. The graph then has one level per row
         // instead of eight.
         let lower_covers_more = f64::from(lower_eighths) >= EIGHTHS / 2.0;
         let shown = if lower_covers_more { lower } else { upper };
-        if let Layer::Band(band) = shown {
+        if let CellPart::Band(band) = shown {
             set_cell(buffer, x, y, Theme::band_shade(band), Style::new());
         }
         return;
     }
 
     let mut style = Style::new();
-    if let Layer::Band(band) = lower {
+    if let CellPart::Band(band) = lower {
         style = style.fg(theme.band_color(band));
     }
-    if let Layer::Band(band) = upper {
+    if let CellPart::Band(band) = upper {
         style = style.bg(theme.band_color(band));
     }
     set_cell(buffer, x, y, BLOCKS[usize::from(lower_eighths)], style);
@@ -342,12 +347,13 @@ mod tests {
     use crate::history::Segment;
     use crate::ui::theme::ColorMode;
 
-    const NETWORK: Layer = Layer::Band(Band::Network);
-    const RPC: Layer = Layer::Band(Band::Rpc);
-    const METADATA: Layer = Layer::Band(Band::Metadata);
+    const NETWORK: CellPart = CellPart::Band(Band::Network);
+    const RPC: CellPart = CellPart::Band(Band::Rpc);
+    const METADATA: CellPart = CellPart::Band(Band::Metadata);
+    const BACKGROUND: CellPart = CellPart::Background;
 
-    fn coverage(layer: Layer, share: f64) -> Coverage {
-        Coverage { layer, share }
+    fn coverage(part: CellPart, share: f64) -> Coverage {
+        Coverage { part, share }
     }
 
     fn column(segments: &[(Band, u64)]) -> Column {
@@ -408,7 +414,7 @@ mod tests {
     #[test]
     fn a_cell_inside_one_band_shows_that_band() {
         assert_eq!(
-            choose_fill(&[coverage(RPC, 1.0), coverage(Layer::Background, 0.0)]),
+            choose_fill(&[coverage(RPC, 1.0), coverage(BACKGROUND, 0.0)]),
             CellFill::Whole(RPC)
         );
     }
@@ -416,14 +422,14 @@ mod tests {
     #[test]
     fn an_empty_cell_is_background() {
         assert_eq!(
-            choose_fill(&[coverage(Layer::Background, 1.0)]),
-            CellFill::Whole(Layer::Background)
+            choose_fill(&[coverage(BACKGROUND, 1.0)]),
+            CellFill::Whole(BACKGROUND)
         );
-        assert_eq!(choose_fill(&[]), CellFill::Whole(Layer::Background));
+        assert_eq!(choose_fill(&[]), CellFill::Whole(BACKGROUND));
     }
 
     #[test]
-    fn two_layers_split_the_cell_at_the_nearest_eighth() {
+    fn two_parts_split_the_cell_at_the_nearest_eighth() {
         // Three eighths are 0.375, and 0.4 is nearer to that than to a half.
         assert_eq!(
             choose_fill(&[coverage(NETWORK, 0.4), coverage(RPC, 0.6)]),
@@ -435,10 +441,10 @@ mod tests {
         );
         // The top of a column: a band below, the background above.
         assert_eq!(
-            choose_fill(&[coverage(METADATA, 0.75), coverage(Layer::Background, 0.25)]),
+            choose_fill(&[coverage(METADATA, 0.75), coverage(BACKGROUND, 0.25)]),
             CellFill::Split {
                 lower: METADATA,
-                upper: Layer::Background,
+                upper: BACKGROUND,
                 lower_eighths: 6,
             }
         );
@@ -458,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn of_three_layers_the_two_largest_are_drawn_in_their_order() {
+    fn of_three_parts_the_two_largest_are_drawn_in_their_order() {
         // The RPC band in the middle is the thinnest and is left out. The
         // other two cover the cell in equal shares, so they split it in half.
         assert_eq!(
@@ -491,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn the_background_counts_as_a_layer_when_four_meet() {
+    fn the_background_counts_as_a_part_when_four_meet() {
         // Three thin bands and mostly empty space: the background and the
         // largest band are drawn. The band takes the room of the other two,
         // so the column still ends at 0.4 of the cell, which is nearest to
@@ -501,18 +507,18 @@ mod tests {
                 coverage(NETWORK, 0.1),
                 coverage(RPC, 0.2),
                 coverage(METADATA, 0.1),
-                coverage(Layer::Background, 0.6),
+                coverage(BACKGROUND, 0.6),
             ]),
             CellFill::Split {
                 lower: RPC,
-                upper: Layer::Background,
+                upper: BACKGROUND,
                 lower_eighths: 3,
             }
         );
     }
 
     #[test]
-    fn of_equal_layers_the_lower_ones_are_kept() {
+    fn of_equal_parts_the_lower_ones_are_kept() {
         // The metadata band on top is left out, and the RPC band below it
         // takes its room. The network band keeps its third of the cell,
         // which is nearest to three eighths.
@@ -543,11 +549,11 @@ mod tests {
                 coverage(NETWORK, 0.18),
                 coverage(RPC, 0.10),
                 coverage(METADATA, 0.34),
-                coverage(Layer::Background, 0.38),
+                coverage(BACKGROUND, 0.38),
             ]),
             CellFill::Split {
                 lower: METADATA,
-                upper: Layer::Background,
+                upper: BACKGROUND,
                 lower_eighths: 5,
             }
         );
@@ -571,7 +577,7 @@ mod tests {
         );
     }
 
-    // How much of a cell each layer covers.
+    // How much of a cell each part covers.
 
     #[test]
     fn coverage_follows_the_stack_through_the_rows() {
@@ -582,34 +588,28 @@ mod tests {
             (Band::Rpc, 500),
             (Band::Metadata, 500),
         ]);
-        let shares = |row: u16| -> Vec<(Layer, f64)> {
+        let shares = |row: u16| -> Vec<(CellPart, f64)> {
             cell_coverage(&column, row, 4, linear(2000))
                 .iter()
-                .map(|coverage| (coverage.layer, (coverage.share * 1000.0).round() / 1000.0))
+                .map(|coverage| (coverage.part, (coverage.share * 1000.0).round() / 1000.0))
                 .collect()
         };
         // Row 0 is 0 to 500: all of the network band, half of the RPC band.
-        assert_eq!(
-            shares(0),
-            [(NETWORK, 0.5), (RPC, 0.5), (Layer::Background, 0.0)]
-        );
+        assert_eq!(shares(0), [(NETWORK, 0.5), (RPC, 0.5), (BACKGROUND, 0.0)]);
         // Row 1 is 500 to 1000: the rest of RPC, then metadata.
-        assert_eq!(
-            shares(1),
-            [(RPC, 0.5), (METADATA, 0.5), (Layer::Background, 0.0)]
-        );
+        assert_eq!(shares(1), [(RPC, 0.5), (METADATA, 0.5), (BACKGROUND, 0.0)]);
         // Row 2 is 1000 to 1500: metadata up to 1250, then nothing.
-        assert_eq!(shares(2), [(METADATA, 0.5), (Layer::Background, 0.5)]);
-        assert_eq!(shares(3), [(Layer::Background, 1.0)]);
+        assert_eq!(shares(2), [(METADATA, 0.5), (BACKGROUND, 0.5)]);
+        assert_eq!(shares(3), [(BACKGROUND, 1.0)]);
     }
 
     // The drawn cells.
 
     #[test]
     fn a_column_is_drawn_as_colored_blocks_from_the_bottom() {
-        // The column of the test above. Each cell has two layers in equal
-        // shares, so each is a half block: the lower layer is the character
-        // and the upper layer is behind it.
+        // The column of the test above. Each cell has two parts in equal
+        // shares, so each is a half block: the lower part is the character
+        // and the upper part is behind it.
         let buffer = draw(
             &[column(&[
                 (Band::Network, 250),
@@ -789,18 +789,18 @@ mod tests {
             bottom: Duration::from_micros(10),
             top: Duration::from_millis(100),
         };
-        let shares = |row: u16| -> Vec<(Layer, f64)> {
+        let shares = |row: u16| -> Vec<(CellPart, f64)> {
             cell_coverage(&column, row, 4, scale)
                 .iter()
-                .map(|coverage| (coverage.layer, (coverage.share * 100.0).round() / 100.0))
+                .map(|coverage| (coverage.part, (coverage.share * 100.0).round() / 100.0))
                 .collect()
         };
         // The network band reaches from the bottom of the scale to 0.1 ms:
         // the whole lowest row, although it is a thirtieth of the column.
-        assert_eq!(shares(0), [(NETWORK, 1.0), (Layer::Background, 0.0)]);
-        assert_eq!(shares(1), [(RPC, 1.0), (Layer::Background, 0.0)]);
-        assert_eq!(shares(2), [(METADATA, 0.5), (Layer::Background, 0.5)]);
-        assert_eq!(shares(3), [(Layer::Background, 1.0)]);
+        assert_eq!(shares(0), [(NETWORK, 1.0), (BACKGROUND, 0.0)]);
+        assert_eq!(shares(1), [(RPC, 1.0), (BACKGROUND, 0.0)]);
+        assert_eq!(shares(2), [(METADATA, 0.5), (BACKGROUND, 0.5)]);
+        assert_eq!(shares(3), [(BACKGROUND, 1.0)]);
     }
 
     #[test]

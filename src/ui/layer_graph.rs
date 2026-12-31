@@ -267,7 +267,7 @@ fn render_column(
 ) {
     let baseline_y = area.bottom() - 1;
 
-    let rows_shown = render_bands(area, x, buffer, column, scale, theme);
+    let mut rows_shown = render_bands(area, x, buffer, column, scale, theme);
 
     // A column that has a latency, but one too small to show a band in any
     // cell, would be empty and say that there is no data. It gets the
@@ -276,17 +276,12 @@ fn render_column(
         && let Some(lowest_segment) = column.segments.first()
     {
         paint_smallest_mark(buffer, x, baseline_y, lowest_segment.band, theme);
+        rows_shown = 1;
     }
 
     if column.is_unanswered {
-        let row = unanswered_mark_row(column, area.height, scale);
-        set_cell(
-            buffer,
-            x,
-            baseline_y - row,
-            UNANSWERED_MARK,
-            theme.lost_style(),
-        );
+        let y = baseline_y - unanswered_mark_row(rows_shown, area.height);
+        set_cell(buffer, x, y, UNANSWERED_MARK, theme.lost_style());
     }
 }
 
@@ -320,21 +315,19 @@ fn render_bands(
 }
 
 /// Returns the row, counted from the bottom, for the mark of an unanswered
-/// second: the first row above everything the column shows. That is the
-/// baseline if no probe was answered at all.
+/// second in a graph `rows` high, of which there is at least one.
+///
+/// It is the first row above the `rows_shown` rows in which the column
+/// shows something. That is the baseline if no probe was answered at all.
+/// The rows are counted as they are drawn and not worked out from the
+/// height of the column, because a column that reaches only a little way
+/// into a row shows nothing there, and the mark would hang a row above it.
 ///
 /// In a graph too low to have a row free, the mark replaces the top of the
 /// column. That the deepest probe went unanswered matters more than the
 /// exact height of what the shallower probes measured.
-fn unanswered_mark_row(column: &Column, rows: u16, scale: Scale) -> u16 {
-    if column.segments.is_empty() {
-        return 0;
-    }
-    let height_in_rows = scale.position(column.height()) * f64::from(rows);
-    // Even the smallest latency occupies the lowest row, by the smallest
-    // mark. The value is at most `rows`, so the conversion cannot truncate.
-    let occupied_rows = height_in_rows.ceil().max(1.0) as u16;
-    occupied_rows.min(rows - 1)
+fn unanswered_mark_row(rows_shown: u16, rows: u16) -> u16 {
+    rows_shown.min(rows - 1)
 }
 
 /// Paints one cell with its fill. A cell that shows only the background is
@@ -827,6 +820,46 @@ mod tests {
             ColorMode::TrueColor,
         );
         assert_eq!(symbols_from_the_bottom(&buffer, 0), ["█", "▂", "×", " "]);
+    }
+
+    #[test]
+    fn the_unanswered_mark_is_in_the_first_row_above_the_cells_that_are_drawn() {
+        // Four rows of 500. The handshake took 510: one full row and a
+        // fiftieth of the next, which is too little to draw. The mark goes
+        // in that row, on top of the block, and not a row higher.
+        let buffer = draw(
+            &[unanswered(column(&[(Band::Network, 510)]))],
+            4,
+            2000,
+            ColorMode::TrueColor,
+        );
+        assert_eq!(symbols_from_the_bottom(&buffer, 0), ["█", "×", " ", " "]);
+    }
+
+    #[test]
+    fn without_color_the_unanswered_mark_is_in_the_first_row_above_the_cells_that_are_drawn() {
+        // Four rows of 500. The handshake took 600: one full row and a
+        // fifth of the next. With color that fifth is a low block, and the
+        // mark goes above it. Without color it is not drawn, so the mark
+        // goes in its row.
+        let buffer = draw(
+            &[unanswered(column(&[(Band::Network, 600)]))],
+            4,
+            2000,
+            ColorMode::Monochrome,
+        );
+        assert_eq!(symbols_from_the_bottom(&buffer, 0), ["░", "×", " ", " "]);
+    }
+
+    #[test]
+    fn the_unanswered_mark_stands_on_the_mark_of_a_latency_too_small_to_see() {
+        let buffer = draw(
+            &[unanswered(column(&[(Band::Network, 4)]))],
+            4,
+            100_000,
+            ColorMode::TrueColor,
+        );
+        assert_eq!(symbols_from_the_bottom(&buffer, 0), ["▁", "×", " ", " "]);
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! the caller passes the time and the size of the terminal in, so every
 //! behavior can be tested.
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -173,24 +174,21 @@ impl App {
         self.clamp_help();
 
         let newest_second = self.newest_second(now);
-        if self.refreshed_in == Some(newest_second) {
-            return;
+        if self.refreshed_in != Some(newest_second) {
+            self.refreshed_in = Some(newest_second);
+            self.refresh_once_a_second(now);
         }
-        self.refreshed_in = Some(newest_second);
+    }
 
-        let settled_seconds = self.settled_seconds(now);
-        self.refresh_slow_layers(settled_seconds);
+    /// Does the work that is due once a second and not for every frame:
+    /// works out the slow layers and the order from worst to best, and
+    /// discards the seconds that nothing needs any more.
+    fn refresh_once_a_second(&mut self, now: Instant) {
+        let newest_second = self.newest_second(now);
+        let first_unsettled_second = self.first_unsettled_second(now);
+        self.refresh_slow_layers(first_unsettled_second);
         self.refresh_worst_first(newest_second);
-
-        // The graphs need the last minute. The slow layers need the seconds
-        // they are judged by, which lie further back if the timeout is long.
-        let oldest_shown = newest_second.saturating_sub(WINDOW_SECONDS - 1);
-        let oldest_judged = settled_seconds.saturating_sub(SLOW_SECONDS as u64);
-        for endpoint in &mut self.endpoints {
-            endpoint
-                .history
-                .discard_before(oldest_shown.min(oldest_judged));
-        }
+        self.discard_unneeded_seconds(newest_second, first_unsettled_second);
     }
 
     /// Reacts to a key.
@@ -371,13 +369,21 @@ impl App {
         history::second_of(now.saturating_duration_since(self.start))
     }
 
-    /// Returns how many seconds of the run are settled at `now`: over, and
-    /// over for long enough that each of their probes has been answered or
-    /// given up as lost. The settled seconds are those numbered below the
-    /// result.
-    fn settled_seconds(&self, now: Instant) -> u64 {
+    /// Returns the number of the first second of the run that is not
+    /// settled at `now`. A second is settled when it is over, and over for
+    /// long enough that each of its probes has been answered or given up as
+    /// lost. The settled seconds are those numbered below the result.
+    fn first_unsettled_second(&self, now: Instant) -> u64 {
         let elapsed = now.saturating_duration_since(self.start);
         history::second_of(elapsed.saturating_sub(self.timeout))
+    }
+
+    /// Returns the seconds by which the slow layers are judged: the latest
+    /// [`SLOW_SECONDS`] settled ones. Returns `None` as long as the run has
+    /// fewer settled seconds than that.
+    fn judged_seconds(first_unsettled_second: u64) -> Option<Range<u64>> {
+        let oldest_judged = first_unsettled_second.checked_sub(SLOW_SECONDS as u64)?;
+        Some(oldest_judged..first_unsettled_second)
     }
 
     /// Works out which layers of which endpoints are slow, from the latest
@@ -389,15 +395,14 @@ impl App {
     /// judged by those it would never be called slow. The settled seconds
     /// do not change any more, at the price that the label follows the
     /// graph by the length of the timeout.
-    fn refresh_slow_layers(&mut self, settled_seconds: u64) {
-        let judged_seconds = SLOW_SECONDS as u64;
-        if settled_seconds < judged_seconds {
+    fn refresh_slow_layers(&mut self, first_unsettled_second: u64) {
+        let Some(judged_seconds) = Self::judged_seconds(first_unsettled_second) else {
             return;
-        }
+        };
         let mut recent = Vec::with_capacity(self.endpoints.len());
         for endpoint in &self.endpoints {
             let mut layers = Vec::with_capacity(SLOW_SECONDS);
-            for second in settled_seconds - judged_seconds..settled_seconds {
+            for second in judged_seconds.clone() {
                 layers.push(endpoint.history.layers_of(second));
             }
             recent.push(layers);
@@ -417,6 +422,22 @@ impl App {
             summaries.push(endpoint.history.summarize(seconds.clone()));
         }
         self.worst_first = order::worst_first(&summaries);
+    }
+
+    /// Discards the seconds that nothing needs any more. The graphs need
+    /// the last minute. The slow layers need the seconds they are judged
+    /// by, which lie further back if the timeout is long.
+    fn discard_unneeded_seconds(&mut self, newest_second: u64, first_unsettled_second: u64) {
+        let Some(judged_seconds) = Self::judged_seconds(first_unsettled_second) else {
+            // The first seconds to be judged are the first of the run, so
+            // until they are settled every second is needed.
+            return;
+        };
+        let oldest_shown = newest_second.saturating_sub(WINDOW_SECONDS - 1);
+        let oldest_needed = oldest_shown.min(judged_seconds.start);
+        for endpoint in &mut self.endpoints {
+            endpoint.history.discard_before(oldest_needed);
+        }
     }
 
     /// Returns the rule by which the endpoints are put in order.

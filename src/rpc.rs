@@ -320,6 +320,9 @@ pub fn decode_reply(record: &[u8]) -> Result<Reply<'_>, RpcError> {
     if message_type != MESSAGE_TYPE_REPLY {
         return Err(RpcError::NotAReply { message_type });
     }
+    // A reply that the server accepted can still say that the call was not
+    // executed, so that decoder returns either the results or a rejection. A
+    // denied reply is always a rejection.
     let result = match reader.read_u32()? {
         REPLY_STATUS_ACCEPTED => decode_accepted_reply(reader)?,
         REPLY_STATUS_DENIED => Err(decode_rejected_reply(reader)?),
@@ -333,6 +336,12 @@ pub fn decode_reply(record: &[u8]) -> Result<Reply<'_>, RpcError> {
     Ok(Reply { xid, result })
 }
 
+/// Decodes the part of a reply that follows `MSG_ACCEPTED`.
+///
+/// The result has two layers. The outer one says whether the bytes are a
+/// well-formed reply. The inner one becomes the `result` of the [`Reply`]:
+/// the procedure's results if the server executed the call, or the reason it
+/// did not.
 // RFC 5531 section 9: `accepted_reply` is the server's verifier followed by a
 // union on `accept_stat`. `SUCCESS` carries the procedure's results and
 // `PROG_MISMATCH` carries the lowest and highest supported versions.
@@ -341,8 +350,13 @@ fn decode_accepted_reply<'record>(
 ) -> Result<Result<&'record [u8], Rejection>, RpcError> {
     let _verifier_flavor = reader.read_u32()?;
     let _verifier_body = reader.read_opaque(MAX_AUTH_BODY_LENGTH)?;
-    let rejection = match reader.read_u32()? {
-        ACCEPT_STATUS_SUCCESS => return Ok(Ok(reader.remaining())),
+    let accept_status = reader.read_u32()?;
+    if accept_status == ACCEPT_STATUS_SUCCESS {
+        // Everything after the status is the procedure's results, which only
+        // the caller knows how to decode.
+        return Ok(Ok(reader.remaining()));
+    }
+    let rejection = match accept_status {
         ACCEPT_STATUS_PROGRAM_UNAVAILABLE => Rejection::ProgramUnavailable,
         ACCEPT_STATUS_PROGRAM_MISMATCH => {
             let lowest = reader.read_u32()?;
@@ -363,6 +377,7 @@ fn decode_accepted_reply<'record>(
     Ok(Err(rejection))
 }
 
+/// Decodes the part of a reply that follows `MSG_DENIED`.
 // RFC 5531 section 9: `rejected_reply` is a union on `reject_stat`.
 // `RPC_MISMATCH` carries the lowest and highest supported RPC versions and
 // `AUTH_ERROR` carries an `auth_stat`.

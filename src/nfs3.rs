@@ -138,8 +138,10 @@ pub fn encode_getattr_arguments(object: &FileHandle) -> Vec<u8> {
 
 /// Decodes the results of a GETATTR call.
 ///
-/// The inner result tells whether the server carried out the call: it holds
-/// the attributes, or the status the server gave for its refusal.
+/// The result has two layers. The outer one says whether the results could
+/// be decoded. The inner one says what the server answered: the attributes,
+/// or the status it gave for not carrying out the call. A status is a
+/// well-formed answer, so it is not an error of this function.
 ///
 /// # Errors
 ///

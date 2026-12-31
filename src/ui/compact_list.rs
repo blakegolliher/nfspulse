@@ -9,6 +9,8 @@
 //! The display switches to this list when there are too many endpoints to
 //! give each a panel. The graph of the selected endpoint is drawn below it.
 
+use std::ops::Range;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -29,8 +31,11 @@ const FIGURE_WIDTH: u16 = 7;
 /// the mark of the selection and the mark of a state fits.
 const MIN_NAME_WIDTH: u16 = 20;
 
+/// Rows the heading takes at the top of the list.
+const HEADING_HEIGHT: u16 = 1;
+
 /// Rows the list needs at least: its heading and one endpoint.
-pub const MIN_HEIGHT: u16 = 2;
+pub const MIN_HEIGHT: u16 = HEADING_HEIGHT + 1;
 
 /// One line of the list.
 #[derive(Debug, Clone)]
@@ -127,8 +132,11 @@ fn first_visible_row(selected: usize, row_count: usize, visible: usize) -> usize
 
 /// Draws the list into `area`: a heading, then the rows.
 ///
-/// `selected` is the position of the selected row in `rows`. If not all
-/// rows fit, the heading says which ones are in sight.
+/// `selected` is the position in `rows` of the row to keep in sight, and
+/// does nothing but scroll the list. The mark `▶` is drawn for every row
+/// whose title says that it is selected, so a caller that marks a row
+/// passes the position of that row here. If not all rows fit, the heading
+/// says which ones are in sight.
 pub fn render(
     area: Rect,
     buffer: &mut Buffer,
@@ -143,43 +151,61 @@ pub fn render(
     let figures = figures_for(area.width, deepest_probe);
     let name_width = area.width.saturating_sub(figures_width(&figures));
 
-    let visible = usize::from(area.height - 1);
+    let visible = usize::from(area.height - HEADING_HEIGHT);
     let first = first_visible_row(selected, rows.len(), visible);
-    let last = (first + visible).min(rows.len());
+    let in_sight: Range<usize> = first..(first + visible).min(rows.len());
 
-    // The heading starts in the column of the names, which leave room in
-    // front for the mark of the selection.
-    let indent = " ".repeat(usize::from(endpoint_title::SELECTED_MARK_WIDTH));
-    let heading = if last - first < rows.len() {
-        format!(
-            "{indent}endpoints {} to {} of {}",
-            first + 1,
-            last,
-            rows.len()
-        )
-    } else {
-        format!("{indent}endpoint")
-    };
-    buffer.set_stringn(
-        area.x,
-        area.y,
-        heading,
-        usize::from(name_width),
-        theme.muted_style(),
-    );
-    let mut x = area.x + name_width;
-    for figure in &figures {
-        let text = format!("{:>width$}", figure.heading(), width = FIGURE_WIDTH.into());
-        buffer.set_string(x, area.y, text, theme.muted_style());
-        x += FIGURE_WIDTH;
-    }
+    let heading = heading_text(&in_sight, rows.len());
+    render_heading(area, buffer, &heading, &figures, name_width, theme);
 
-    let rows_below_heading = area.y + 1..area.bottom();
-    for (y, row) in rows_below_heading.zip(&rows[first..last]) {
+    let rows_below_heading = area.y + HEADING_HEIGHT..area.bottom();
+    for (y, row) in rows_below_heading.zip(&rows[in_sight]) {
         render_row(area, y, buffer, row, &figures, name_width, theme);
     }
 }
 
+/// Returns the words of the heading that stand above the names. If only
+/// the rows at the positions `in_sight` of all `row_count` rows fit, the
+/// words say which ones these are.
+fn heading_text(in_sight: &Range<usize>, row_count: usize) -> String {
+    // The heading starts in the column of the names, which leave room in
+    // front for the mark of the selection.
+    let indent = " ".repeat(usize::from(endpoint_title::SELECTED_MARK_WIDTH));
+    if in_sight.len() < row_count {
+        let first = in_sight.start + 1;
+        let last = in_sight.end;
+        format!("{indent}endpoints {first} to {last} of {row_count}")
+    } else {
+        format!("{indent}endpoint")
+    }
+}
+
+/// Draws the heading in the top row of `area`: `text` above the names, and
+/// above each column of figures what the column holds.
+fn render_heading(
+    area: Rect,
+    buffer: &mut Buffer,
+    text: &str,
+    figures: &[Figure],
+    name_width: u16,
+    theme: &Theme,
+) {
+    buffer.set_stringn(
+        area.x,
+        area.y,
+        text,
+        usize::from(name_width),
+        theme.muted_style(),
+    );
+    let mut x = area.x + name_width;
+    for figure in figures {
+        write_figure(buffer, x, area.y, figure.heading(), theme.muted_style());
+        x += FIGURE_WIDTH;
+    }
+}
+
+/// Draws one endpoint in row `y`: its title, and its value in each column
+/// of figures.
 fn render_row(
     area: Rect,
     y: u16,
@@ -202,19 +228,21 @@ fn render_row(
 
     let mut x = area.x + name_width;
     for figure in figures {
-        let text = format!(
-            "{:>width$}",
-            figure.value(&row.summary),
-            width = FIGURE_WIDTH.into()
-        );
         let style = if *figure == Figure::Loss && row.summary.lost > 0 {
             theme.lost_style()
         } else {
             Style::new()
         };
-        buffer.set_string(x, y, text, style);
+        write_figure(buffer, x, y, &figure.value(&row.summary), style);
         x += FIGURE_WIDTH;
     }
+}
+
+/// Writes a heading or a value at the right edge of the column of figures
+/// that begins at `x`.
+fn write_figure(buffer: &mut Buffer, x: u16, y: u16, text: &str, style: Style) {
+    let width = usize::from(FIGURE_WIDTH);
+    buffer.set_string(x, y, format!("{text:>width$}"), style);
 }
 
 #[cfg(test)]

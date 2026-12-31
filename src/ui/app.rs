@@ -204,8 +204,8 @@ impl App {
             self.quit_requested = true;
             return;
         }
-        if self.help_first_line.is_some() {
-            self.handle_key_in_help(key.code);
+        if let Some(first_line) = self.help_first_line {
+            self.handle_key_in_help(key.code, first_line);
             return;
         }
         match key.code {
@@ -259,12 +259,10 @@ impl App {
         }
     }
 
-    /// Reacts to a key while the help is open: the arrows scroll the text,
-    /// and the keys that mean "back" close it.
-    fn handle_key_in_help(&mut self, code: KeyCode) {
-        let Some(first_line) = self.help_first_line else {
-            return;
-        };
+    /// Reacts to a key while the help is open, with `first_line` as the
+    /// first line of its text in sight: the arrows scroll the text, and the
+    /// keys that mean "back" close it.
+    fn handle_key_in_help(&mut self, code: KeyCode, first_line: usize) {
         let page = usize::from(screen::help_height(self.height)).max(1);
         self.help_first_line = match code {
             KeyCode::Char('?') | KeyCode::Esc | KeyCode::Enter => None,
@@ -278,6 +276,10 @@ impl App {
     }
 
     /// Keeps the help text from being scrolled past its end.
+    ///
+    /// This is done after every key, so that the next key scrolls from the
+    /// line that is in sight, and at every tick, because the end moves when
+    /// the terminal becomes taller.
     fn clamp_help(&mut self) {
         if let Some(first_line) = self.help_first_line {
             let height = screen::help_height(self.height);

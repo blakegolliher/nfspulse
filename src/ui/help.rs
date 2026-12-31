@@ -92,7 +92,8 @@ pub fn lines(theme: &Theme) -> Vec<Line<'static>> {
 
 /// Returns the number of lines the help text has.
 pub fn line_count() -> usize {
-    // The number does not depend on the colors.
+    // The text has the same lines in every color mode, so any theme will
+    // do to count them.
     lines(&Theme::new(ColorMode::Monochrome)).len()
 }
 
@@ -105,6 +106,10 @@ pub fn clamp_first_line(first_line: usize, line_count: usize, height: u16) -> us
 /// Draws the help text into `area`, starting with line `first_line`.
 pub fn render(area: Rect, buffer: &mut Buffer, first_line: usize, theme: &Theme) {
     let lines = lines(theme);
+    // `App` keeps the first line within the text after every key and at
+    // every tick. It is limited once more here for a caller that has not
+    // done so, because taking the lines from a first line past the end of
+    // the text would panic.
     let first_line = clamp_first_line(first_line, lines.len(), area.height);
     for (y, line) in (area.y..area.bottom()).zip(&lines[first_line..]) {
         buffer.set_line(area.x, y, line, area.width);

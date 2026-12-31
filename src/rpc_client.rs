@@ -8,13 +8,14 @@
 use std::error::Error;
 use std::fmt;
 use std::io;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use crate::connection;
 use crate::connection::{ConnectError, SourcePort};
 use crate::rpc;
-use crate::rpc::{Credential, Procedure, RecordAssembler, Rejection, RpcError, XidSequence};
+use crate::rpc::{Credential, Procedure, RecordAssembler, Rejection, RpcError, Xid, XidSequence};
 
 /// Bytes asked of the socket in one read. Replies to setup calls are under
 /// 200 bytes, so one read nearly always returns a whole reply.
@@ -65,53 +66,87 @@ impl RpcClient {
         credential: &Credential,
         arguments: &[u8],
     ) -> Result<Vec<u8>, CallError> {
-        use std::io::{Read, Write};
-
         let xid = self.xids.allocate();
         let request = rpc::encode_call(xid, procedure, credential, arguments);
         let deadline = Instant::now() + self.timeout;
 
+        self.send_call(&request)?;
+        // The reply may arrive in several pieces, and behind replies to
+        // earlier calls, so looking for it and reading more take turns until
+        // it is there or the deadline has passed.
+        loop {
+            if let Some(results) = self.take_matching_reply(xid)? {
+                return Ok(results);
+            }
+            self.read_more(deadline)?;
+        }
+    }
+
+    /// Writes one encoded call to the connection.
+    fn send_call(&mut self, request: &[u8]) -> Result<(), CallError> {
+        // A server that has stopped reading must not block the write for
+        // ever. The timeout is set here and not once in `try_new`, so that a
+        // failure to set it is reported like any other failure of the call.
+        // `try_new` can only return a `ConnectError`, which is about opening
+        // the connection.
         self.stream.set_write_timeout(Some(self.timeout))?;
-        self.stream.write_all(&request)?;
+        self.stream.write_all(request)?;
+        Ok(())
+    }
+
+    /// Looks through the records received so far for the reply to the call
+    /// with the given XID. Returns the results that the reply carries, or
+    /// `None` if the reply has not arrived in full yet. A reply in which the
+    /// server refuses the call is returned as [`CallError::Rejected`].
+    fn take_matching_reply(&mut self, xid: Xid) -> Result<Option<Vec<u8>>, CallError> {
+        while let Some(record) = self.assembler.next_record()? {
+            let reply = rpc::decode_reply(&record)?;
+            // A reply with another XID answers an earlier call that had
+            // already timed out. It is of no use to anyone, so the search
+            // goes on with the next record.
+            if reply.xid != xid {
+                continue;
+            }
+            return match reply.result {
+                Ok(results) => Ok(Some(results.to_vec())),
+                Err(rejection) => Err(CallError::Rejected(rejection)),
+            };
+        }
+        Ok(None)
+    }
+
+    /// Waits for more bytes from the server, until `deadline` at the latest,
+    /// and hands them to the assembler.
+    fn read_more(&mut self, deadline: Instant) -> Result<(), CallError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(CallError::TimedOut {
+                timeout: self.timeout,
+            });
+        }
+        self.stream.set_read_timeout(Some(remaining))?;
 
         let mut buffer = [0u8; READ_BUFFER_SIZE];
-        loop {
-            while let Some(record) = self.assembler.next_record()? {
-                let reply = rpc::decode_reply(&record)?;
-                // A reply with another XID answers an earlier call that had
-                // already timed out. It is of no use to anyone now.
-                if reply.xid != xid {
-                    continue;
-                }
-                return match reply.result {
-                    Ok(results) => Ok(results.to_vec()),
-                    Err(rejection) => Err(CallError::Rejected(rejection)),
-                };
+        match self.stream.read(&mut buffer) {
+            Ok(0) => Err(CallError::ConnectionClosed),
+            Ok(length) => {
+                self.assembler.extend(&buffer[..length]);
+                Ok(())
             }
-
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(CallError::TimedOut {
+            // A signal cut the read short before any byte arrived. The
+            // caller comes back, and the deadline still holds.
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(()),
+            // A socket read that runs into its timeout reports
+            // `WouldBlock` on Linux and `TimedOut` elsewhere.
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut =>
+            {
+                Err(CallError::TimedOut {
                     timeout: self.timeout,
-                });
+                })
             }
-            self.stream.set_read_timeout(Some(remaining))?;
-            match self.stream.read(&mut buffer) {
-                Ok(0) => return Err(CallError::ConnectionClosed),
-                Ok(length) => self.assembler.extend(&buffer[..length]),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                // A socket read that runs into its timeout reports
-                // `WouldBlock` on Linux and `TimedOut` elsewhere.
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        || error.kind() == io::ErrorKind::TimedOut =>
-                {
-                    return Err(CallError::TimedOut {
-                        timeout: self.timeout,
-                    });
-                }
-                Err(error) => return Err(CallError::Io(error)),
-            }
+            Err(error) => Err(CallError::Io(error)),
         }
     }
 }

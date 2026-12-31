@@ -560,13 +560,13 @@ mod tests {
         }
     }
 
-    fn answered(milliseconds: u64) -> Sample {
-        sample(
-            ProbeKind::Null,
-            ProbeOutcome::Answered {
-                latency: Duration::from_millis(milliseconds),
-            },
-        )
+    /// A NULL probe that was answered after `latency`.
+    fn answered(latency: Duration) -> Sample {
+        sample(ProbeKind::Null, ProbeOutcome::Answered { latency })
+    }
+
+    fn millis(value: u64) -> Duration {
+        Duration::from_millis(value)
     }
 
     /// Asserts that `actual` is within the histogram's 0.1% of `expected`.
@@ -596,7 +596,7 @@ mod tests {
         // is the second smallest, 2 ms, and not the average 2.5 ms.
         let mut statistics = ProbeStatistics::new(TIMEOUT);
         for milliseconds in [4, 1, 3, 2] {
-            statistics.record(&answered(milliseconds));
+            statistics.record(&answered(millis(milliseconds)));
         }
         assert_close(statistics.median(), Duration::from_millis(2));
     }
@@ -605,7 +605,7 @@ mod tests {
     fn percentiles_of_one_to_one_hundred_milliseconds() {
         let mut statistics = ProbeStatistics::new(TIMEOUT);
         for milliseconds in 1..=100 {
-            statistics.record(&answered(milliseconds));
+            statistics.record(&answered(millis(milliseconds)));
         }
         assert_close(statistics.median(), Duration::from_millis(50));
         assert_close(statistics.percentile(90.0), Duration::from_millis(90));
@@ -629,7 +629,7 @@ mod tests {
     #[test]
     fn lost_probes_and_error_replies_are_counted_but_have_no_latency() {
         let mut statistics = ProbeStatistics::new(TIMEOUT);
-        statistics.record(&answered(10));
+        statistics.record(&answered(millis(10)));
         statistics.record(&sample(ProbeKind::Null, ProbeOutcome::Lost));
         statistics.record(&sample(ProbeKind::Null, ProbeOutcome::Lost));
         statistics.record(&sample(ProbeKind::Null, ProbeOutcome::ErrorReply));
@@ -655,13 +655,13 @@ mod tests {
     #[test]
     fn late_sends_are_counted_whatever_the_outcome() {
         let mut statistics = ProbeStatistics::new(TIMEOUT);
-        let mut late_answer = answered(5);
+        let mut late_answer = answered(millis(5));
         late_answer.sent_late = true;
         let mut late_loss = sample(ProbeKind::Null, ProbeOutcome::Lost);
         late_loss.sent_late = true;
         statistics.record(&late_answer);
         statistics.record(&late_loss);
-        statistics.record(&answered(5));
+        statistics.record(&answered(millis(5)));
         assert_eq!(statistics.late_sends(), 2);
     }
 
@@ -669,13 +669,13 @@ mod tests {
     fn the_999th_percentile_needs_ten_thousand_samples() {
         let mut statistics = ProbeStatistics::new(TIMEOUT);
         for _ in 0..9_999 {
-            statistics.record(&answered(1));
+            statistics.record(&answered(millis(1)));
         }
         assert_eq!(statistics.percentile_999(), None);
 
         // The ten-thousandth sample is slow. It is the slowest 0.01%, so the
         // 99.9th percentile is still 1 ms.
-        statistics.record(&answered(500));
+        statistics.record(&answered(millis(500)));
         assert_close(statistics.percentile_999(), Duration::from_millis(1));
     }
 
@@ -700,7 +700,7 @@ mod tests {
             },
         );
         getattr_on_second.endpoint = EndpointId(1);
-        statistics.record(&answered(3));
+        statistics.record(&answered(millis(3)));
         statistics.record(&getattr_on_second);
 
         let first = statistics.endpoint(EndpointId(0));

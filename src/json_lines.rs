@@ -495,10 +495,12 @@ mod tests {
         }
     }
 
-    fn answered(micros: u64) -> ProbeOutcome {
-        ProbeOutcome::Answered {
-            latency: Duration::from_micros(micros),
-        }
+    fn answered(latency: Duration) -> ProbeOutcome {
+        ProbeOutcome::Answered { latency }
+    }
+
+    fn micros(value: u64) -> Duration {
+        Duration::from_micros(value)
     }
 
     /// Records every probe of one second of one endpoint as answered: the
@@ -509,16 +511,21 @@ mod tests {
             endpoint,
             ProbeKind::Handshake,
             begin + 100,
-            answered(90),
+            answered(micros(90)),
         ));
         for quarter in 0..4 {
             let null_at = begin + quarter * 250;
-            log.record(&sample(endpoint, ProbeKind::Null, null_at, answered(140)));
+            log.record(&sample(
+                endpoint,
+                ProbeKind::Null,
+                null_at,
+                answered(micros(140)),
+            ));
             log.record(&sample(
                 endpoint,
                 ProbeKind::Getattr,
                 null_at + 125,
-                answered(310),
+                answered(micros(310)),
             ));
         }
     }
@@ -526,18 +533,19 @@ mod tests {
     #[test]
     fn a_second_is_written_when_its_last_probe_has_an_outcome() {
         let mut log = log_with_export(1);
-        log.record(&sample(0, ProbeKind::Handshake, 100, answered(90)));
+        log.record(&sample(0, ProbeKind::Handshake, 100, answered(micros(90))));
         for quarter in 0..4 {
-            log.record(&sample(0, ProbeKind::Null, quarter * 250, answered(140)));
+            let at = quarter * 250;
+            log.record(&sample(0, ProbeKind::Null, at, answered(micros(140))));
         }
         for quarter in 0..3 {
             let at = quarter * 250 + 125;
-            log.record(&sample(0, ProbeKind::Getattr, at, answered(310)));
+            log.record(&sample(0, ProbeKind::Getattr, at, answered(micros(310))));
         }
         // The GETATTR probe scheduled at 875 ms is still on its way.
         assert_eq!(log.take_complete(), []);
 
-        log.record(&sample(0, ProbeKind::Getattr, 875, answered(330)));
+        log.record(&sample(0, ProbeKind::Getattr, 875, answered(micros(330))));
         let lines = log.take_complete();
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].second, 0);
@@ -550,13 +558,14 @@ mod tests {
         let mut log = log_with_export(1);
         // Second 0 is complete but for one NULL probe, whose answer has not
         // come. Seconds 1 and 2 are complete.
-        log.record(&sample(0, ProbeKind::Handshake, 100, answered(90)));
+        log.record(&sample(0, ProbeKind::Handshake, 100, answered(micros(90))));
         for quarter in 0..4 {
+            let null_at = quarter * 250;
             if quarter != 2 {
-                log.record(&sample(0, ProbeKind::Null, quarter * 250, answered(140)));
+                log.record(&sample(0, ProbeKind::Null, null_at, answered(micros(140))));
             }
-            let at = quarter * 250 + 125;
-            log.record(&sample(0, ProbeKind::Getattr, at, answered(310)));
+            let at = null_at + 125;
+            log.record(&sample(0, ProbeKind::Getattr, at, answered(micros(310))));
         }
         record_healthy_second(&mut log, 0, 1);
         record_healthy_second(&mut log, 0, 2);
@@ -590,15 +599,15 @@ mod tests {
     #[test]
     fn a_line_holds_the_counts_latencies_and_layers_of_its_second() {
         let mut log = log_with_export(1);
-        log.record(&sample(0, ProbeKind::Handshake, 100, answered(90)));
+        log.record(&sample(0, ProbeKind::Handshake, 100, answered(micros(90))));
         // NULL: 130, 150 and 170 µs, and one lost.
-        log.record(&sample(0, ProbeKind::Null, 0, answered(150)));
-        log.record(&sample(0, ProbeKind::Null, 250, answered(130)));
+        log.record(&sample(0, ProbeKind::Null, 0, answered(micros(150))));
+        log.record(&sample(0, ProbeKind::Null, 250, answered(micros(130))));
         log.record(&sample(0, ProbeKind::Null, 500, ProbeOutcome::Lost));
-        log.record(&sample(0, ProbeKind::Null, 750, answered(170)));
+        log.record(&sample(0, ProbeKind::Null, 750, answered(micros(170))));
         // GETATTR: 300, 310 and 2,000 µs, and one the server refused. The
         // one at 2,000 µs was sent late.
-        log.record(&sample(0, ProbeKind::Getattr, 125, answered(310)));
+        log.record(&sample(0, ProbeKind::Getattr, 125, answered(micros(310))));
         log.record(&sample(
             0,
             ProbeKind::Getattr,
@@ -607,9 +616,9 @@ mod tests {
         ));
         log.record(&Sample {
             sent_late: true,
-            ..sample(0, ProbeKind::Getattr, 625, answered(2_000))
+            ..sample(0, ProbeKind::Getattr, 625, answered(micros(2_000)))
         });
-        log.record(&sample(0, ProbeKind::Getattr, 875, answered(300)));
+        log.record(&sample(0, ProbeKind::Getattr, 875, answered(micros(300))));
 
         let lines = log.take_complete();
         assert_eq!(
@@ -667,9 +676,10 @@ mod tests {
         // not known, and neither is how much of NULL is the RPC layer.
         log.record(&sample(0, ProbeKind::Handshake, 100, ProbeOutcome::Lost));
         for quarter in 0..4 {
-            log.record(&sample(0, ProbeKind::Null, quarter * 250, answered(140)));
-            let at = quarter * 250 + 125;
-            log.record(&sample(0, ProbeKind::Getattr, at, answered(310)));
+            let null_at = quarter * 250;
+            log.record(&sample(0, ProbeKind::Null, null_at, answered(micros(140))));
+            let at = null_at + 125;
+            log.record(&sample(0, ProbeKind::Getattr, at, answered(micros(310))));
         }
         let lines = log.take_complete();
         let json = serde_json::to_string(&lines[0]).unwrap();
@@ -692,9 +702,10 @@ mod tests {
     #[test]
     fn without_an_export_a_line_has_no_getattr_and_no_metadata_layer() {
         let mut log = log_without_export(1);
-        log.record(&sample(0, ProbeKind::Handshake, 100, answered(90)));
+        log.record(&sample(0, ProbeKind::Handshake, 100, answered(micros(90))));
         for quarter in 0..4 {
-            log.record(&sample(0, ProbeKind::Null, quarter * 250, answered(140)));
+            let at = quarter * 250;
+            log.record(&sample(0, ProbeKind::Null, at, answered(micros(140))));
         }
         // No GETATTR probe is scheduled, so none is waited for.
         let lines = log.take_complete();
@@ -749,11 +760,21 @@ mod tests {
         timetables.handshake.limit = Some(2);
         let mut log = log_of(1, timetables, DeepestProbe::Getattr);
         record_healthy_second(&mut log, 0, 0);
-        log.record(&sample(0, ProbeKind::Handshake, 1_100, answered(90)));
+        log.record(&sample(
+            0,
+            ProbeKind::Handshake,
+            1_100,
+            answered(micros(90)),
+        ));
         for quarter in 0..2 {
             let null_at = 1_000 + quarter * 250;
-            log.record(&sample(0, ProbeKind::Null, null_at, answered(140)));
-            log.record(&sample(0, ProbeKind::Getattr, null_at + 125, answered(310)));
+            log.record(&sample(0, ProbeKind::Null, null_at, answered(micros(140))));
+            log.record(&sample(
+                0,
+                ProbeKind::Getattr,
+                null_at + 125,
+                answered(micros(310)),
+            ));
         }
         let lines = log.take_complete();
         assert_eq!(lines.len(), 2);
@@ -768,12 +789,17 @@ mod tests {
         let mut log = log_with_export(1);
         // All of second 1 arrives before the last probe of second 0.
         record_healthy_second(&mut log, 0, 1);
-        log.record(&sample(0, ProbeKind::Handshake, 100, answered(90)));
+        log.record(&sample(0, ProbeKind::Handshake, 100, answered(micros(90))));
         for quarter in (0..4).rev() {
             let null_at = quarter * 250;
-            log.record(&sample(0, ProbeKind::Getattr, null_at + 125, answered(310)));
+            log.record(&sample(
+                0,
+                ProbeKind::Getattr,
+                null_at + 125,
+                answered(micros(310)),
+            ));
             assert_eq!(log.take_complete(), []);
-            log.record(&sample(0, ProbeKind::Null, null_at, answered(140)));
+            log.record(&sample(0, ProbeKind::Null, null_at, answered(micros(140))));
         }
         let lines = log.take_complete();
         assert_eq!(lines.len(), 2);
@@ -801,10 +827,15 @@ mod tests {
         let mut log = log_without_export(1);
         for second in 0..2 {
             let begin = second * 1000;
-            log.record(&sample(0, ProbeKind::Handshake, begin + 100, answered(90)));
+            log.record(&sample(
+                0,
+                ProbeKind::Handshake,
+                begin + 100,
+                answered(micros(90)),
+            ));
             for quarter in 0..4 {
                 let at = begin + quarter * 250;
-                log.record(&sample(0, ProbeKind::Null, at, answered(140)));
+                log.record(&sample(0, ProbeKind::Null, at, answered(micros(140))));
             }
         }
         let mut output = Vec::new();

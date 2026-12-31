@@ -526,10 +526,8 @@ mod tests {
         }
     }
 
-    fn answered(micros: u64) -> ProbeOutcome {
-        ProbeOutcome::Answered {
-            latency: Duration::from_micros(micros),
-        }
+    fn answered(latency: Duration) -> ProbeOutcome {
+        ProbeOutcome::Answered { latency }
     }
 
     fn micros(value: u64) -> Duration {
@@ -547,9 +545,9 @@ mod tests {
     /// 300 and GETATTR 700 microseconds.
     fn one_healthy_second() -> History {
         let mut history = History::new(DeepestProbe::Getattr);
-        history.record(&sample(ProbeKind::Handshake, 10, answered(100)));
-        history.record(&sample(ProbeKind::Null, 20, answered(300)));
-        history.record(&sample(ProbeKind::Getattr, 70, answered(700)));
+        history.record(&sample(ProbeKind::Handshake, 10, answered(micros(100))));
+        history.record(&sample(ProbeKind::Null, 20, answered(micros(300))));
+        history.record(&sample(ProbeKind::Getattr, 70, answered(micros(700))));
         history
     }
 
@@ -569,9 +567,9 @@ mod tests {
     #[test]
     fn a_sample_belongs_to_the_second_it_was_scheduled_in() {
         let mut history = History::new(DeepestProbe::Null);
-        history.record(&sample(ProbeKind::Null, 999, answered(100)));
-        history.record(&sample(ProbeKind::Null, 1000, answered(500)));
-        history.record(&sample(ProbeKind::Null, 1999, answered(700)));
+        history.record(&sample(ProbeKind::Null, 999, answered(micros(100))));
+        history.record(&sample(ProbeKind::Null, 1000, answered(micros(500))));
+        history.record(&sample(ProbeKind::Null, 1999, answered(micros(700))));
 
         let columns = history.columns(0..=2);
         assert_eq!(columns[0].height(), micros(100));
@@ -599,8 +597,8 @@ mod tests {
     #[test]
     fn without_an_export_a_second_has_two_bands() {
         let mut history = History::new(DeepestProbe::Null);
-        history.record(&sample(ProbeKind::Handshake, 0, answered(100)));
-        history.record(&sample(ProbeKind::Null, 0, answered(300)));
+        history.record(&sample(ProbeKind::Handshake, 0, answered(micros(100))));
+        history.record(&sample(ProbeKind::Null, 0, answered(micros(300))));
         let columns = history.columns(0..=0);
         assert_eq!(
             columns[0].segments,
@@ -613,8 +611,8 @@ mod tests {
     fn a_second_without_a_handshake_does_not_guess_the_network_share() {
         let mut history = History::new(DeepestProbe::Getattr);
         history.record(&sample(ProbeKind::Handshake, 0, ProbeOutcome::Lost));
-        history.record(&sample(ProbeKind::Null, 0, answered(300)));
-        history.record(&sample(ProbeKind::Getattr, 50, answered(700)));
+        history.record(&sample(ProbeKind::Null, 0, answered(micros(300))));
+        history.record(&sample(ProbeKind::Getattr, 50, answered(micros(700))));
         let columns = history.columns(0..=0);
         // Network and RPC layer together took 300, in unknown shares.
         assert_eq!(
@@ -627,9 +625,9 @@ mod tests {
     #[test]
     fn a_second_without_null_does_not_guess_the_rpc_share() {
         let mut history = History::new(DeepestProbe::Getattr);
-        history.record(&sample(ProbeKind::Handshake, 0, answered(100)));
+        history.record(&sample(ProbeKind::Handshake, 0, answered(micros(100))));
         history.record(&sample(ProbeKind::Null, 0, ProbeOutcome::Lost));
-        history.record(&sample(ProbeKind::Getattr, 50, answered(700)));
+        history.record(&sample(ProbeKind::Getattr, 50, answered(micros(700))));
         let columns = history.columns(0..=0);
         // RPC layer and metadata path together took 600, in unknown shares.
         assert_eq!(
@@ -660,7 +658,7 @@ mod tests {
         // service answers nothing. The second must not look like a fast one
         // just because the handshake was quick.
         let mut history = History::new(DeepestProbe::Getattr);
-        history.record(&sample(ProbeKind::Handshake, 0, answered(100)));
+        history.record(&sample(ProbeKind::Handshake, 0, answered(micros(100))));
         history.record(&sample(ProbeKind::Null, 0, ProbeOutcome::Lost));
         history.record(&sample(ProbeKind::Getattr, 50, ProbeOutcome::Lost));
         let columns = history.columns(0..=0);
@@ -671,7 +669,7 @@ mod tests {
     #[test]
     fn error_replies_leave_the_deepest_probe_unanswered() {
         let mut history = History::new(DeepestProbe::Getattr);
-        history.record(&sample(ProbeKind::Null, 0, answered(300)));
+        history.record(&sample(ProbeKind::Null, 0, answered(micros(300))));
         history.record(&sample(ProbeKind::Getattr, 50, ProbeOutcome::ErrorReply));
         let columns = history.columns(0..=0);
         assert!(columns[0].is_unanswered);
@@ -683,8 +681,8 @@ mod tests {
         // Early in a second, NULL has been answered and GETATTR is still on
         // its way. Nothing has failed.
         let mut history = History::new(DeepestProbe::Getattr);
-        history.record(&sample(ProbeKind::Handshake, 0, answered(100)));
-        history.record(&sample(ProbeKind::Null, 0, answered(300)));
+        history.record(&sample(ProbeKind::Handshake, 0, answered(micros(100))));
+        history.record(&sample(ProbeKind::Null, 0, answered(micros(300))));
         let columns = history.columns(0..=0);
         assert!(!columns[0].is_unanswered);
         assert_eq!(columns[0].height(), micros(300));
@@ -695,9 +693,9 @@ mod tests {
         // Noise put the handshake above NULL. The network band is held to
         // the NULL median and the RPC band has no thickness left.
         let mut history = History::new(DeepestProbe::Getattr);
-        history.record(&sample(ProbeKind::Handshake, 0, answered(500)));
-        history.record(&sample(ProbeKind::Null, 0, answered(300)));
-        history.record(&sample(ProbeKind::Getattr, 50, answered(700)));
+        history.record(&sample(ProbeKind::Handshake, 0, answered(micros(500))));
+        history.record(&sample(ProbeKind::Null, 0, answered(micros(300))));
+        history.record(&sample(ProbeKind::Getattr, 50, answered(micros(700))));
         let columns = history.columns(0..=0);
         assert_eq!(
             columns[0].segments,
@@ -709,9 +707,9 @@ mod tests {
     #[test]
     fn the_layers_of_one_second_come_from_that_second_alone() {
         let mut history = one_healthy_second();
-        history.record(&sample(ProbeKind::Handshake, 1_000, answered(90)));
-        history.record(&sample(ProbeKind::Null, 1_000, answered(920)));
-        history.record(&sample(ProbeKind::Getattr, 1_000, answered(1_100)));
+        history.record(&sample(ProbeKind::Handshake, 1_000, answered(micros(90))));
+        history.record(&sample(ProbeKind::Null, 1_000, answered(micros(920))));
+        history.record(&sample(ProbeKind::Getattr, 1_000, answered(micros(1_100))));
 
         let slow_second = history.layers_of(1);
         assert_eq!(slow_second.network, Some(micros(90)));
@@ -734,7 +732,7 @@ mod tests {
             history.record(&sample(
                 ProbeKind::Null,
                 index * 100,
-                answered(latency_ms * 1000),
+                answered(Duration::from_millis(latency_ms)),
             ));
         }
         let summary = history.summarize(0..=9);
@@ -748,8 +746,8 @@ mod tests {
     #[test]
     fn the_summary_covers_only_the_seconds_asked_for() {
         let mut history = History::new(DeepestProbe::Null);
-        history.record(&sample(ProbeKind::Null, 500, answered(100)));
-        history.record(&sample(ProbeKind::Null, 1500, answered(900)));
+        history.record(&sample(ProbeKind::Null, 500, answered(micros(100))));
+        history.record(&sample(ProbeKind::Null, 1500, answered(micros(900))));
         history.record(&sample(ProbeKind::Null, 2500, ProbeOutcome::Lost));
 
         let first_second = history.summarize(0..=0);
@@ -782,7 +780,7 @@ mod tests {
     fn the_summary_counts_losses_and_errors_of_every_kind_of_probe() {
         let mut history = History::new(DeepestProbe::Getattr);
         history.record(&sample(ProbeKind::Handshake, 0, ProbeOutcome::Lost));
-        history.record(&sample(ProbeKind::Null, 0, answered(300)));
+        history.record(&sample(ProbeKind::Null, 0, answered(micros(300))));
         history.record(&sample(ProbeKind::Getattr, 50, ProbeOutcome::ErrorReply));
         history.record(&sample(ProbeKind::Getattr, 150, ProbeOutcome::Lost));
         let summary = history.summarize(0..=0);
@@ -813,8 +811,8 @@ mod tests {
     #[test]
     fn discarded_seconds_are_gone_and_stay_gone() {
         let mut history = History::new(DeepestProbe::Null);
-        history.record(&sample(ProbeKind::Null, 500, answered(100)));
-        history.record(&sample(ProbeKind::Null, 1500, answered(200)));
+        history.record(&sample(ProbeKind::Null, 500, answered(micros(100))));
+        history.record(&sample(ProbeKind::Null, 1500, answered(micros(200))));
         history.discard_before(1);
         // A late outcome for the discarded second is not stored again.
         history.record(&sample(ProbeKind::Null, 900, ProbeOutcome::Lost));
@@ -830,7 +828,7 @@ mod tests {
         // A lost probe is reported a timeout after it was sent, long after
         // the answers to later probes.
         let mut history = History::new(DeepestProbe::Null);
-        history.record(&sample(ProbeKind::Null, 2500, answered(200)));
+        history.record(&sample(ProbeKind::Null, 2500, answered(micros(200))));
         history.record(&sample(ProbeKind::Null, 500, ProbeOutcome::Lost));
         let columns = history.columns(0..=2);
         assert!(columns[0].is_unanswered);
@@ -849,9 +847,9 @@ mod tests {
     #[test]
     fn a_second_keeps_every_latency_and_counts_what_has_none() {
         let mut history = History::new(DeepestProbe::Null);
-        history.record(&sample(ProbeKind::Null, 1_000, answered(200)));
+        history.record(&sample(ProbeKind::Null, 1_000, answered(micros(200))));
         history.record(&sample(ProbeKind::Null, 1_100, ProbeOutcome::Lost));
-        history.record(&sample(ProbeKind::Null, 1_200, answered(150)));
+        history.record(&sample(ProbeKind::Null, 1_200, answered(micros(150))));
         history.record(&sample(ProbeKind::Null, 1_300, ProbeOutcome::ErrorReply));
         history.record(&sample(ProbeKind::Null, 1_400, ProbeOutcome::Lost));
 
@@ -869,10 +867,10 @@ mod tests {
     #[test]
     fn a_second_knows_how_many_probes_were_answered_and_how_fast() {
         let mut history = History::new(DeepestProbe::Null);
-        history.record(&sample(ProbeKind::Null, 0, answered(200)));
+        history.record(&sample(ProbeKind::Null, 0, answered(micros(200))));
         history.record(&sample(ProbeKind::Null, 100, ProbeOutcome::Lost));
-        history.record(&sample(ProbeKind::Null, 200, answered(150)));
-        history.record(&sample(ProbeKind::Null, 300, answered(900)));
+        history.record(&sample(ProbeKind::Null, 200, answered(micros(150))));
+        history.record(&sample(ProbeKind::Null, 300, answered(micros(900))));
 
         let second = history.second(0).expect("second 0 has samples");
         let null = second.probe(ProbeKind::Null);
@@ -894,9 +892,9 @@ mod tests {
             sent_late: true,
             ..sample(ProbeKind::Null, scheduled_ms, outcome)
         };
-        history.record(&late(2_000, answered(200)));
+        history.record(&late(2_000, answered(micros(200))));
         history.record(&late(2_100, ProbeOutcome::Lost));
-        history.record(&sample(ProbeKind::Null, 2_200, answered(210)));
+        history.record(&sample(ProbeKind::Null, 2_200, answered(micros(210))));
 
         let second = history.second(2).expect("second 2 has samples");
         assert_eq!(second.probe(ProbeKind::Null).late_sends(), 2);

@@ -210,9 +210,12 @@ mod tests {
         sample(ProbeKind::Null, outcome)
     }
 
-    fn answered(kind: ProbeKind, milliseconds: u64) -> Sample {
-        let latency = Duration::from_millis(milliseconds);
+    fn answered(kind: ProbeKind, latency: Duration) -> Sample {
         sample(kind, ProbeOutcome::Answered { latency })
+    }
+
+    fn millis(value: u64) -> Duration {
+        Duration::from_millis(value)
     }
 
     /// Returns the summary of a run against one endpoint with the given
@@ -250,9 +253,9 @@ mod tests {
     #[test]
     fn prints_three_layers_when_getattr_was_probed() {
         let samples = [
-            answered(ProbeKind::Handshake, 1),
-            answered(ProbeKind::Null, 3),
-            answered(ProbeKind::Getattr, 7),
+            answered(ProbeKind::Handshake, millis(1)),
+            answered(ProbeKind::Null, millis(3)),
+            answered(ProbeKind::Getattr, millis(7)),
         ];
         // The steps between the medians 1, 3 and 7 ms are 1, 2 and 4 ms.
         assert_eq!(
@@ -266,8 +269,8 @@ mod tests {
     #[test]
     fn prints_two_layers_when_getattr_was_not_probed() {
         let samples = [
-            answered(ProbeKind::Handshake, 1),
-            answered(ProbeKind::Null, 3),
+            answered(ProbeKind::Handshake, millis(1)),
+            answered(ProbeKind::Null, millis(3)),
         ];
         assert_eq!(
             summary_row(&samples, DeepestProbe::Null, "layers").unwrap(),
@@ -281,7 +284,7 @@ mod tests {
         // A run that is interrupted early may have heard of no GETATTR probe
         // yet. Its summary must not look like that of a run without an
         // export.
-        let samples = [answered(ProbeKind::Handshake, 1)];
+        let samples = [answered(ProbeKind::Handshake, millis(1))];
         assert_eq!(
             summary_row(&samples, DeepestProbe::Getattr, "getattr").unwrap(),
             [
@@ -299,8 +302,8 @@ mod tests {
     #[test]
     fn a_layer_without_a_measurement_is_not_printed_as_zero() {
         let samples = [
-            answered(ProbeKind::Handshake, 1),
-            answered(ProbeKind::Null, 3),
+            answered(ProbeKind::Handshake, millis(1)),
+            answered(ProbeKind::Null, millis(3)),
             sample(ProbeKind::Getattr, ProbeOutcome::Lost),
         ];
         assert_eq!(
@@ -365,10 +368,10 @@ mod tests {
     #[test]
     fn the_whole_text_of_a_summary_has_its_columns_lined_up() {
         let samples = [
-            answered(ProbeKind::Handshake, 1),
-            answered(ProbeKind::Null, 3),
+            answered(ProbeKind::Handshake, millis(1)),
+            answered(ProbeKind::Null, millis(3)),
             null_sample(ProbeOutcome::Lost),
-            answered(ProbeKind::Getattr, 7),
+            answered(ProbeKind::Getattr, millis(7)),
         ];
         let text = summary_text(&samples, DeepestProbe::Getattr);
         let lines: Vec<&str> = text.lines().collect();

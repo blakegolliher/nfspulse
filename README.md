@@ -289,6 +289,11 @@ nfspulse --export /data --json vip1 vip2 |
 - If the connection breaks, the probes that were outstanding are lost, the
   endpoint is shown as down, and nfspulse reconnects with a delay that
   doubles from 250 ms to 5 s.
+- An endpoint that is out of reach when nfspulse starts is shown as down
+  from the first second and tried again in the same way. That includes an
+  endpoint whose NFS port answers while its MOUNT service or its port
+  mapper gives no answer. nfspulse refuses to start only when a server
+  answers and says no, as for an export that it does not have.
 - The endpoints of a run are probed at different moments within the
   interval, so that the client does not have to send to all of them at
   once.

@@ -115,13 +115,15 @@ pub struct StartedProbes {
 /// report to `events`.
 ///
 /// An endpoint that is out of reach is not an error: a note says why, and
-/// its prober starts in the down state and keeps trying.
+/// its prober starts in the down state and keeps trying. The same goes for
+/// an endpoint whose NFS port answers while the services that hand out the
+/// export's file handle give no answer.
 ///
 /// # Errors
 ///
 /// Returns a [`StartError`] if something is wrong that waiting will not
 /// cure: a socket or a thread cannot be had on this machine, or a server
-/// that is in reach will not hand out the export's file handle.
+/// that answers will not hand out the export's file handle.
 pub fn start(
     endpoints: &[Endpoint],
     plan: &ProbePlan,
@@ -189,14 +191,35 @@ fn prepare(
             root_handle: None,
         });
     };
-    // The NFS port answers, so the server is up. If it will not hand out the
-    // file handle now, the cause is the export's settings or the options
-    // given, and trying again would not change the answer.
-    let fetched =
-        root_handle::fetch(address, export, plan.timeout).map_err(|source| StartError::Export {
-            endpoint: endpoint.label(),
-            source,
-        })?;
+    let fetched = match root_handle::fetch(address, export, plan.timeout) {
+        Ok(fetched) => fetched,
+        // The NFS port answers, but the services that hand out the file
+        // handle do not. That can pass, as on a server that is still
+        // starting, and it must not keep the other endpoints from being
+        // probed. The endpoint is treated like one whose NFS port is out of
+        // reach: its prober starts down and fetches the handle when it
+        // connects.
+        Err(error) if error.is_out_of_reach() => {
+            send_note(
+                endpoint,
+                events,
+                format!("{error}; the endpoint starts as down"),
+            );
+            return Ok(Preparation {
+                stream: None,
+                root_handle: None,
+            });
+        }
+        // A server answered and will not hand out the file handle. The
+        // cause is the export's settings or the options given, and asking
+        // again would not change the answer.
+        Err(source) => {
+            return Err(StartError::Export {
+                endpoint: endpoint.label(),
+                source,
+            });
+        }
+    };
     if let Some(failure) = fetched.unmount_failure {
         send_note(endpoint, events, failure);
     }
@@ -316,7 +339,7 @@ pub enum StartError {
     Thread(io::Error),
     /// A socket could not be set up on this machine.
     Socket(ConnectError),
-    /// A server is in reach but did not hand out the export's file handle.
+    /// A server answered and did not hand out the export's file handle.
     Export {
         /// The endpoint's label, as shown to the user.
         endpoint: String,

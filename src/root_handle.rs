@@ -14,7 +14,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use crate::connection::{ConnectError, SourcePort};
+use crate::connection::{ConnectError, ConnectStep, SourcePort};
 use crate::mount;
 use crate::mount::{ExportPath, MntOutcome, MountError, MountStatus};
 use crate::nfs3::FileHandle;
@@ -244,6 +244,37 @@ pub enum FetchError {
     },
 }
 
+impl FetchError {
+    /// Returns true if the port mapper or the MOUNT service could not be
+    /// asked at all: it was out of reach, or it gave no answer. Such a
+    /// failure says nothing about the export or the options, and asking
+    /// again later may succeed.
+    ///
+    /// In every other case a server answered, and it would give the same
+    /// answer again.
+    pub fn is_out_of_reach(&self) -> bool {
+        match self {
+            FetchError::PortMapperUnreachable(error) | FetchError::MountUnreachable(error) => {
+                // A socket that cannot be set up is a problem on this
+                // machine, and not on the way to the server.
+                error.step == ConnectStep::Connect
+            }
+            FetchError::PortMapperCall { source, .. } | FetchError::MountCall { source, .. } => {
+                match source {
+                    CallError::Io(_) | CallError::TimedOut { .. } | CallError::ConnectionClosed => {
+                        true
+                    }
+                    CallError::Malformed(_) | CallError::Rejected(_) => false,
+                }
+            }
+            FetchError::PortMapperReply { .. }
+            | FetchError::MountNotRegistered { .. }
+            | FetchError::MountReply { .. }
+            | FetchError::Refused { .. } => false,
+        }
+    }
+}
+
 /// Advice for a refusal that may be about who is asking. Servers refuse a
 /// client that is not on the export's list in the same way as one that calls
 /// from a port of 1024 or above, so the advice depends on which of the two
@@ -347,9 +378,11 @@ impl Error for FetchError {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::net::{Ipv6Addr, SocketAddrV6};
 
     use super::*;
+    use crate::connection::ConnectFailure;
     use crate::rpc::Rejection;
 
     #[test]
@@ -424,6 +457,56 @@ mod tests {
             source_port: SourcePort::Ephemeral,
         };
         assert!(!error.to_string().contains("--reserved-port"));
+    }
+
+    fn mount_call_failure(source: CallError) -> FetchError {
+        FetchError::MountCall {
+            address: "192.0.2.1:20048".parse().unwrap(),
+            source,
+            source_port: SourcePort::Ephemeral,
+        }
+    }
+
+    #[test]
+    fn a_service_that_gives_no_answer_is_out_of_reach() {
+        let timeout = Duration::from_secs(2);
+        assert!(mount_call_failure(CallError::TimedOut { timeout }).is_out_of_reach());
+        assert!(mount_call_failure(CallError::ConnectionClosed).is_out_of_reach());
+        let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+        assert!(mount_call_failure(CallError::Io(reset)).is_out_of_reach());
+
+        let refused = ConnectError {
+            address: "192.0.2.1:111".parse().unwrap(),
+            step: ConnectStep::Connect,
+            cause: ConnectFailure::Io(io::Error::from(io::ErrorKind::ConnectionRefused)),
+        };
+        assert!(FetchError::PortMapperUnreachable(refused).is_out_of_reach());
+    }
+
+    #[test]
+    fn a_server_that_answers_with_a_refusal_is_not_out_of_reach() {
+        let too_weak = Rejection::AuthenticationError { status: 5 };
+        assert!(!mount_call_failure(CallError::Rejected(too_weak)).is_out_of_reach());
+
+        let no_such_export = FetchError::Refused {
+            path: ExportPath::try_new("/data").unwrap(),
+            status: MountStatus(2),
+            source_port: SourcePort::Ephemeral,
+        };
+        assert!(!no_such_export.is_out_of_reach());
+
+        let port_mapper: SocketAddr = "192.0.2.1:111".parse().unwrap();
+        assert!(!FetchError::MountNotRegistered { port_mapper }.is_out_of_reach());
+    }
+
+    #[test]
+    fn a_socket_that_cannot_be_set_up_here_is_not_the_server_out_of_reach() {
+        let denied = ConnectError {
+            address: "192.0.2.1:20048".parse().unwrap(),
+            step: ConnectStep::PrepareSocket,
+            cause: ConnectFailure::ReservedPortDenied,
+        };
+        assert!(!FetchError::MountUnreachable(denied).is_out_of_reach());
     }
 
     #[test]

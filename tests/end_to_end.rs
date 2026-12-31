@@ -1121,6 +1121,79 @@ fn the_endpoints_of_a_run_are_probed_at_staggered_times() {
     }
 }
 
+#[test]
+fn an_endpoint_whose_mount_service_is_out_of_reach_starts_as_down() {
+    let healthy_server = FakeNfsServer::start(Behavior::default());
+    let port = healthy_server.address().port();
+    // The NFS port of the second endpoint answers as well, so a connection
+    // to it says nothing of what is wrong.
+    let _server_without_mount_service = FakeNfsServer::start_at(
+        SocketAddr::from(([127, 0, 0, 2], port)),
+        Behavior::default(),
+    );
+    // The MOUNT service has a port of its own in this run, and only the
+    // first address has one listening there.
+    let mount_service = FakeNfsServer::start(Behavior::default());
+    let mount_port = mount_service.address().port();
+    let targets = ["127.0.0.1", "127.0.0.2"].map(str::to_string);
+    let endpoints =
+        endpoint::resolve_targets(&targets).expect("address literals need no name server");
+    let healthy = endpoints[0].id;
+    let without_mount_service = endpoints[1].id;
+
+    let plan = ProbePlan {
+        port,
+        interval: Duration::from_millis(20),
+        timeout: LONG_TIMEOUT,
+        count: Some(3),
+        source_port: SourcePort::Ephemeral,
+        export: Some(export_settings(MountPort::Fixed(mount_port))),
+    };
+    let (sender, receiver) = mpsc::channel();
+    let started = probing::start(&endpoints, &plan, &sender)
+        .expect("one endpoint without a MOUNT service does not stop the run");
+    let events = collect_events(&receiver, started.thread_count);
+
+    let getattr_samples = samples_of(&events, ProbeKind::Getattr);
+    let getattr_samples_of = |endpoint: EndpointId| -> Vec<&Sample> {
+        getattr_samples
+            .iter()
+            .filter(|sample| sample.endpoint == endpoint)
+            .collect()
+    };
+    let of_the_healthy_endpoint = getattr_samples_of(healthy);
+    assert_eq!(of_the_healthy_endpoint.len(), 3);
+    assert!(
+        of_the_healthy_endpoint
+            .iter()
+            .all(|sample| is_answered(sample)),
+        "{of_the_healthy_endpoint:?}"
+    );
+    // The probes of the other endpoint are counted as lost, and not left
+    // out.
+    let of_the_other_endpoint = getattr_samples_of(without_mount_service);
+    assert_eq!(of_the_other_endpoint.len(), 3);
+    assert!(
+        of_the_other_endpoint
+            .iter()
+            .all(|sample| sample.outcome == ProbeOutcome::Lost),
+        "{of_the_other_endpoint:?}"
+    );
+
+    let mut first_note = None;
+    for event in &events {
+        if let Event::Note { endpoint, text } = event
+            && *endpoint == without_mount_service
+        {
+            first_note = Some(text.clone());
+            break;
+        }
+    }
+    let first_note = first_note.expect("a note says why the endpoint is down");
+    assert!(first_note.contains("MOUNT service"), "{first_note}");
+    assert!(first_note.contains("starts as down"), "{first_note}");
+}
+
 // Section 6: the command.
 //
 // The `nfspulse` binary runs against the fake server, and the tests read what

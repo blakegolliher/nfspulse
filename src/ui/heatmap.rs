@@ -135,6 +135,16 @@ pub fn shade_for(count: u64, fullest_count: u64) -> Option<&'static str> {
     Some(SHADES[(level - 1) as usize])
 }
 
+/// The probes of one column, counted by the cell they are drawn in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CellCounts {
+    /// The answered probes in each row of the scale, from the bottom row
+    /// up.
+    by_row: Vec<u64>,
+    /// The probes without an answer, which the row above the scale shows.
+    unanswered: u64,
+}
+
 /// Draws the heatmap into `area`: the row of unanswered probes at the top
 /// and the rows of `scale` below it, with the oldest column at the left.
 pub fn render(
@@ -147,31 +157,65 @@ pub fn render(
     if area.height <= UNANSWERED_ROWS {
         return;
     }
-    let rows = area.height - UNANSWERED_ROWS;
-    let mut counts_of_each = Vec::with_capacity(columns.len());
-    let mut most = 0;
-    for column in columns {
-        let counts = counts_by_row(column, scale, rows);
-        for &count in &counts {
-            most = most.max(count);
-        }
-        most = most.max(column.unanswered);
-        counts_of_each.push(counts);
-    }
+    let scale_rows = area.height - UNANSWERED_ROWS;
+    let counts_of_each = count_cells(columns, scale, scale_rows);
+    let fullest_count = count_in_fullest_cell(&counts_of_each);
 
-    for (x, (column, counts)) in (area.x..area.right()).zip(columns.iter().zip(&counts_of_each)) {
-        if let Some(shade) = shade_for(column.unanswered, most) {
-            set_cell(buffer, x, area.y, shade, theme.lost_style());
+    for (x, counts) in (area.x..area.right()).zip(&counts_of_each) {
+        render_column(area, x, buffer, counts, fullest_count, theme);
+    }
+}
+
+/// Counts the probes of each column by the cell they are drawn in, on a
+/// scale divided into `scale_rows` rows.
+fn count_cells(columns: &[HeatColumn<'_>], scale: Scale, scale_rows: u16) -> Vec<CellCounts> {
+    let mut counts_of_each = Vec::with_capacity(columns.len());
+    for column in columns {
+        counts_of_each.push(CellCounts {
+            by_row: counts_by_row(column, scale, scale_rows),
+            unanswered: column.unanswered,
+        });
+    }
+    counts_of_each
+}
+
+/// Returns the number of probes in the fullest cell of the given columns.
+/// It is what [`shade_for`] measures every other cell against.
+fn count_in_fullest_cell(counts_of_each: &[CellCounts]) -> u64 {
+    let mut fullest_count: u64 = 0;
+    for counts in counts_of_each {
+        fullest_count = fullest_count.max(counts.unanswered);
+        for &count in &counts.by_row {
+            fullest_count = fullest_count.max(count);
         }
-        for (row, &count) in (0..rows).zip(counts) {
-            if let Some(shade) = shade_for(count, most) {
-                let y = area.bottom() - 1 - row;
-                set_cell(buffer, x, y, shade, Style::new());
-            }
+    }
+    fullest_count
+}
+
+/// Draws one column into the cells of `area` at `x`: the probes without an
+/// answer in the top row, in the color of a lost probe, and the others in
+/// the rows of the scale below it.
+fn render_column(
+    area: Rect,
+    x: u16,
+    buffer: &mut Buffer,
+    counts: &CellCounts,
+    fullest_count: u64,
+    theme: &Theme,
+) {
+    if let Some(shade) = shade_for(counts.unanswered, fullest_count) {
+        set_cell(buffer, x, area.y, shade, theme.lost_style());
+    }
+    for (row, &count) in (0_u16..).zip(&counts.by_row) {
+        if let Some(shade) = shade_for(count, fullest_count) {
+            let y = area.bottom() - 1 - row;
+            set_cell(buffer, x, y, shade, Style::new());
         }
     }
 }
 
+/// Writes one cell. A position outside the buffer is ignored, so drawing
+/// never panics on a terminal that has just become smaller.
 fn set_cell(buffer: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
     if let Some(cell) = buffer.cell_mut((x, y)) {
         cell.set_symbol(symbol);

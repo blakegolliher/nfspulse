@@ -179,6 +179,22 @@ pub enum Layout {
     Single,
 }
 
+impl Layout {
+    /// Returns how many of `endpoint_count` endpoints the layout has in
+    /// sight at once, as a panel or as a line of the list.
+    pub fn endpoints_in_sight(self, endpoint_count: usize) -> usize {
+        match self {
+            Layout::Panels { .. } => endpoint_count,
+            Layout::Compact { list_height } => {
+                // Which lines are in sight depends on the selected one.
+                // How many there are does not.
+                compact_list::rows_in_sight(list_height, 0, endpoint_count).len()
+            }
+            Layout::Single => 1,
+        }
+    }
+}
+
 /// Decides how a terminal of `width` by `height` cells shows
 /// `endpoint_count` endpoints, of which the user wants to see those that
 /// `focus` names.
@@ -657,6 +673,11 @@ fn hints_for(screen: &Screen<'_>, layout: Layout) -> Vec<Hint> {
     if has_several_endpoints {
         hints.push(Hint::Select);
     }
+    // Only a list has more endpoints than are in sight, and so a use for
+    // the keys that move by a page.
+    if matches!(layout, Layout::Compact { .. }) {
+        hints.push(Hint::Page);
+    }
     match screen.graph_kind {
         GraphKind::Layers => {
             if has_several_endpoints {
@@ -1045,6 +1066,27 @@ mod tests {
     }
 
     #[test]
+    fn only_a_list_offers_the_page_keys() {
+        let history = steady_history(0..=5, 90, 140, 310);
+        let endpoints = |count: usize| vec![view("10.0.0.1", "10.0.0.1", &history); count];
+        let hints_of = |count: usize, height: u16| -> String {
+            let screen = screen_of(endpoints(count), 5);
+            let rows = rows_of(&draw(&screen, 100, height, ColorMode::TrueColor));
+            rows[usize::from(height) - 1].trim_end().to_string()
+        };
+        // Nine endpoints on 13 rows are a list.
+        assert_eq!(
+            hints_of(9, 13),
+            " ↑↓ select   pgup/pgdn page   enter zoom   s sort   h heatmap   l log   ? help   q quit"
+        );
+        // Two endpoints on 15 rows have a panel each, and all are in sight.
+        assert_eq!(
+            hints_of(2, 15),
+            " ↑↓ select   enter zoom   s sort   h heatmap   l log   ? help   q quit"
+        );
+    }
+
+    #[test]
     fn the_latest_seconds_are_the_end_of_the_seconds_on_screen() {
         assert_eq!(latest_seconds(&(0..=59), 10), 50..=59);
         assert_eq!(latest_seconds(&(100..=159), 60), 100..=159);
@@ -1189,13 +1231,16 @@ mod tests {
             format!("{:<75}help", " nfspulse v3/tcp")
         );
         assert_eq!(rows[1].trim_end(), " Keys");
-        assert_eq!(rows[2].trim_end(), "   ↑ ↓  or  k j   select an endpoint");
+        assert_eq!(
+            rows[2].trim_end(),
+            "   ↑ ↓  or  k j   select the endpoint above or below"
+        );
         assert_eq!(rows[11].trim_end(), " ↑↓ scroll   ? back   q quit");
         assert!(rows.iter().all(|row| !row.starts_with('┌')));
 
-        // Scrolled down by eleven lines, the text starts at its second
+        // Scrolled down by thirteen lines, the text starts at its second
         // part.
-        screen.help_first_line = Some(11);
+        screen.help_first_line = Some(13);
         let rows = rows_of(&draw(&screen, 80, 12, ColorMode::TrueColor));
         assert_eq!(rows[1].trim_end(), " The graph");
     }

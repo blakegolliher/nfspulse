@@ -49,11 +49,22 @@ struct EndpointState {
     slow_layers: Vec<Band>,
 }
 
-/// A step of the selection through the list of endpoints.
+/// A step of the selection through the endpoints, in the order they are
+/// shown in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
+    /// To the endpoint above.
     Up,
+    /// To the endpoint below.
     Down,
+    /// Up by as many endpoints as are in sight at once.
+    PageUp,
+    /// Down by as many endpoints as are in sight at once.
+    PageDown,
+    /// To the first endpoint.
+    First,
+    /// To the last endpoint.
+    Last,
 }
 
 /// The state of the live display.
@@ -304,6 +315,10 @@ impl App {
             KeyCode::Char('?') => self.help_first_line = Some(0),
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(Step::Up),
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(Step::Down),
+            KeyCode::PageUp => self.move_selection(Step::PageUp),
+            KeyCode::PageDown => self.move_selection(Step::PageDown),
+            KeyCode::Home => self.move_selection(Step::First),
+            KeyCode::End => self.move_selection(Step::Last),
             KeyCode::Char('s') => {
                 self.sort_choice = Some(self.sort_order().toggled());
             }
@@ -315,8 +330,8 @@ impl App {
     }
 
     /// Reacts to a key while the help is open, with `first_line` as the
-    /// first line of its text in sight: the arrows scroll the text, and the
-    /// keys that mean "back" close it.
+    /// first line of its text in sight: the keys that move the selection
+    /// elsewhere scroll the text, and the keys that mean "back" close it.
     fn handle_key_in_help(&mut self, code: KeyCode, first_line: usize) {
         let page = usize::from(screen::help_height(self.height)).max(1);
         self.help_first_line = match code {
@@ -325,6 +340,10 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => Some(first_line + 1),
             KeyCode::PageUp => Some(first_line.saturating_sub(page)),
             KeyCode::PageDown => Some(first_line + page),
+            KeyCode::Home => Some(0),
+            // This is past the last line that can be the first in sight,
+            // and `clamp_help` brings it back to that one.
+            KeyCode::End => Some(help::line_count()),
             _ => Some(first_line),
         };
         self.clamp_help();
@@ -367,19 +386,55 @@ impl App {
         }
     }
 
-    /// Moves the selection one endpoint up or down in the order the
-    /// endpoints are shown in. At either end it stays where it is.
+    /// Moves the selection by one step through the endpoints, in the order
+    /// they are shown in. A step that would lead past either end stops at
+    /// that end.
     fn move_selection(&mut self, step: Step) {
         let order = self.display_order();
         if order.is_empty() {
             return;
         }
         let position = self.selected_position(&order);
+        let last = order.len() - 1;
+        let page = self.page_length();
         let moved_to = match step {
             Step::Up => position.saturating_sub(1),
-            Step::Down => (position + 1).min(order.len() - 1),
+            Step::Down => (position + 1).min(last),
+            Step::PageUp => position.saturating_sub(page),
+            Step::PageDown => (position + page).min(last),
+            Step::First => 0,
+            Step::Last => last,
         };
         self.chosen_endpoint = Some(order[moved_to]);
+    }
+
+    /// Returns how many endpoints the selection moves by with a page key:
+    /// as many as are in sight at once when all endpoints are shown.
+    ///
+    /// In the compact list these are the lines of the list. Where every
+    /// endpoint has a panel, all are in sight, so a page leads to the first
+    /// or the last. A terminal with room for one panel and nothing else has
+    /// pages of one endpoint.
+    ///
+    /// A page is as long while one endpoint is shown alone, so that the
+    /// keys do the same there as in the list the user came from.
+    fn page_length(&self) -> usize {
+        match self.layout_of_all_endpoints() {
+            Some(layout) => layout.endpoints_in_sight(self.endpoints.len()),
+            None => 1,
+        }
+    }
+
+    /// Returns the layout in which the terminal shows all endpoints,
+    /// whatever the user is looking at now, or `None` if the terminal is
+    /// too small to show anything.
+    fn layout_of_all_endpoints(&self) -> Option<Layout> {
+        screen::layout_for(
+            self.width,
+            self.height,
+            self.endpoints.len(),
+            Focus::AllEndpoints,
+        )
     }
 
     /// Makes the endpoint that is selected now the user's choice.
@@ -444,13 +499,7 @@ impl App {
         }
         // The order should not change when the user zooms into an endpoint
         // and back, so the layout asked about is the one that shows all.
-        let layout = screen::layout_for(
-            self.width,
-            self.height,
-            self.endpoints.len(),
-            Focus::AllEndpoints,
-        );
-        match layout {
+        match self.layout_of_all_endpoints() {
             Some(Layout::Compact { .. }) => SortOrder::WorstFirst,
             Some(Layout::Panels { .. } | Layout::Single) | None => SortOrder::AsGiven,
         }
@@ -899,6 +948,70 @@ mod tests {
     }
 
     #[test]
+    fn the_page_keys_move_the_selection_by_the_lines_of_the_list() {
+        let (mut app, start) = app_with(30, TIMEOUT);
+        // 19 rows leave 16 between the legend and the hints: six for the
+        // panel, one for the heading of the list and nine for its lines.
+        app.tick(start, 80, 19);
+
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.screen(start).selected, 9);
+        press(&mut app, KeyCode::PageDown);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.screen(start).selected, 27);
+        // A page that would lead past the end stops at the end.
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.screen(start).selected, 29);
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.screen(start).selected, 20);
+
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.screen(start).selected, 0);
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.screen(start).selected, 0);
+        press(&mut app, KeyCode::End);
+        assert_eq!(app.screen(start).selected, 29);
+    }
+
+    #[test]
+    fn a_page_is_as_long_while_one_endpoint_is_shown_alone() {
+        let (mut app, start) = app_with(30, TIMEOUT);
+        app.tick(start, 80, 19);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.screen(start).selected, 9);
+
+        press(&mut app, KeyCode::Char('h'));
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.screen(start).selected, 18);
+    }
+
+    #[test]
+    fn where_every_endpoint_is_in_sight_a_page_leads_to_the_first_or_the_last() {
+        let (mut app, start) = app_with(3, TIMEOUT);
+        // 24 rows have room for three panels.
+        app.tick(start, 80, 24);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.screen(start).selected, 2);
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.screen(start).selected, 0);
+    }
+
+    #[test]
+    fn a_terminal_with_room_for_one_panel_has_pages_of_one_endpoint() {
+        let (mut app, start) = app_with(3, TIMEOUT);
+        app.tick(start, 80, 9);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.screen(start).selected, 1);
+        press(&mut app, KeyCode::End);
+        assert_eq!(app.screen(start).selected, 2);
+        // A terminal too small to show anything has them as well.
+        app.tick(start, 20, 4);
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(app.screen(start).selected, 1);
+    }
+
+    #[test]
     fn enter_zooms_into_the_selected_endpoint_and_back() {
         let (mut app, start) = app_with(3, TIMEOUT);
         app.tick(start, 80, 24);
@@ -1136,6 +1249,12 @@ mod tests {
             app.screen(start).help_first_line,
             Some(last_first_line - 10)
         );
+        // Home and end lead to the two ends of the text.
+        press(&mut app, KeyCode::End);
+        assert_eq!(app.screen(start).help_first_line, Some(last_first_line));
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.screen(start).help_first_line, Some(0));
+        assert_eq!(app.screen(start).selected, 0);
 
         press(&mut app, KeyCode::Char('?'));
         assert_eq!(app.screen(start).help_first_line, None);

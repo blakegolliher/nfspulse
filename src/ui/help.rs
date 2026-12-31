@@ -28,15 +28,17 @@ pub fn lines(theme: &Theme) -> Vec<Line<'static>> {
 
     vec![
         heading(" Keys"),
-        plain("   ↑ ↓  or  k j   select an endpoint"),
+        plain("   ↑ ↓  or  k j   select the endpoint above or below"),
+        plain("   page up/down   select the endpoint a page further up or down"),
+        plain("   home  end      select the first or the last endpoint"),
         plain("   enter          show the selected endpoint alone, and all again"),
         plain("   s              sort: worst first, or as given on the command line"),
         plain("   h              heatmap of the selected endpoint, and back"),
         plain("   l              linear or logarithmic scale"),
         plain("   esc            back: to all endpoints, out of the heatmap or this help"),
         plain("   ?              this help, and back"),
-        plain("   page up/down   scroll this help by a page, as ↑ ↓ do by a line"),
         plain("   q  or  Ctrl-C  quit and print the summary of the run"),
+        plain("   In this help, the keys that select an endpoint scroll the text."),
         plain(""),
         heading(" The graph"),
         plain("   One column is one second, the newest at the right. It is as high as"),
@@ -212,7 +214,7 @@ mod tests {
         for x in 0..30 {
             first_row.push_str(buffer[(x, 0)].symbol());
         }
-        assert_eq!(first_row, "   ↑ ↓  or  k j   select an en");
+        assert_eq!(first_row, "   ↑ ↓  or  k j   select the e");
     }
 
     #[test]

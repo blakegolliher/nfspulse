@@ -177,15 +177,19 @@ a row. This needs at least three endpoints.
 
 | Key | Action |
 |---|---|
-| `↑` `↓` or `k` `j` | Select an endpoint |
+| `↑` `↓` or `k` `j` | Select the endpoint above or below |
+| `page up` `page down` | Select the endpoint a page further up or down |
+| `home` `end` | Select the first or the last endpoint |
 | `enter` | Show the selected endpoint alone, and all again |
 | `s` | Sort: worst first, or as given on the command line |
 | `h` | Heatmap of the selected endpoint, and back |
 | `l` | Linear or logarithmic scale |
 | `?` | Help, and back |
 | `esc` | Back: to all endpoints, out of the heatmap or the help |
-| `page up` `page down` | Scroll the help by a page, as `↑` `↓` do by a line |
 | `q` or `Ctrl-C` | Quit and print the summary of the run |
+
+A page is as many endpoints as the list has in sight. In the help, the
+keys that select an endpoint scroll the text instead.
 
 **Many endpoints.** When the terminal has no room for a panel of six rows
 for each endpoint, the endpoints become a list with one line each, sorted

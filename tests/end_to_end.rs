@@ -1043,13 +1043,51 @@ fn nfspulse(arguments: &[&str]) -> Output {
         .expect("the nfspulse binary runs")
 }
 
-/// Returns the columns of the summary row for one kind of probe.
-fn summary_row<'text>(stdout: &'text str, probe: &str) -> Vec<&'text str> {
-    let row = stdout
-        .lines()
-        .find(|line| line.trim_start().starts_with(probe))
-        .unwrap_or_else(|| panic!("no row for the {probe} probe in:\n{stdout}"));
-    row.split_whitespace().collect()
+/// Where the median stands in a probe's row of the summary. The columns are
+/// the name of the probe, then probes, lost, errors, late, min, and p50,
+/// which is the median.
+const MEDIAN_COLUMN: usize = 6;
+
+/// Returns the columns of every row of the summary that begins with `name`.
+/// A probe's row begins with the name of the probe, and the row of the
+/// layers with `layers`. The summary has one such row for each endpoint.
+fn summary_rows<'text>(stdout: &'text str, name: &str) -> Vec<Vec<&'text str>> {
+    let mut rows = Vec::new();
+    for line in stdout.lines() {
+        if line.trim_start().starts_with(name) {
+            rows.push(line.split_whitespace().collect());
+        }
+    }
+    rows
+}
+
+/// Returns the columns of the one row that begins with `name` in the
+/// summary of a run with a single endpoint.
+fn summary_row<'text>(stdout: &'text str, name: &str) -> Vec<&'text str> {
+    let mut rows = summary_rows(stdout, name);
+    assert_eq!(rows.len(), 1, "expected one {name} row in:\n{stdout}");
+    rows.remove(0)
+}
+
+/// Returns the three counts in a probe's row of the summary: probes, lost
+/// and errors. They are the columns after the name of the probe.
+fn counts_of<'text>(probe_row: &[&'text str]) -> [&'text str; 3] {
+    [probe_row[1], probe_row[2], probe_row[3]]
+}
+
+/// Returns the names of the layers in the layers row of the summary. After
+/// its label, the row holds a name and a figure for each layer.
+fn layer_names_of<'text>(layers_row: &[&'text str]) -> Vec<&'text str> {
+    let mut names = Vec::new();
+    for name_and_figure in layers_row[1..].chunks(2) {
+        assert_eq!(
+            name_and_figure.len(),
+            2,
+            "a layer without a figure in: {layers_row:?}"
+        );
+        names.push(name_and_figure[0]);
+    }
+    names
 }
 
 #[test]
@@ -1070,32 +1108,36 @@ fn the_command_prints_a_summary_of_both_probes() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "nfspulse failed: {stderr}");
 
-    // Columns: probe, probes, lost, errors, late, min, p50, and so on.
     let null_row = summary_row(&stdout, "null");
     assert_eq!(
-        null_row[1..4],
+        counts_of(&null_row),
         ["5", "0", "0"],
         "probes, lost, errors in: {null_row:?}"
     );
-    assert_ne!(null_row[6], "n/a", "the median in: {null_row:?}");
+    assert_ne!(
+        null_row[MEDIAN_COLUMN], "n/a",
+        "the median in: {null_row:?}"
+    );
     // Five probes at 10 ms span 50 ms, which leaves room for one handshake.
     let handshake_row = summary_row(&stdout, "handshake");
     assert_eq!(
-        handshake_row[1..4],
+        counts_of(&handshake_row),
         ["1", "0", "0"],
-        "in: {handshake_row:?}"
+        "probes, lost, errors in: {handshake_row:?}"
     );
-    assert_ne!(handshake_row[6], "n/a", "the median in: {handshake_row:?}");
+    assert_ne!(
+        handshake_row[MEDIAN_COLUMN], "n/a",
+        "the median in: {handshake_row:?}"
+    );
 
     // Without an export there is no GETATTR probe and no metadata layer.
-    let has_getattr_row = stdout
-        .lines()
-        .any(|line| line.trim_start().starts_with("getattr"));
-    assert!(!has_getattr_row, "{stdout}");
+    assert!(summary_rows(&stdout, "getattr").is_empty(), "{stdout}");
     let layers_row = summary_row(&stdout, "layers");
-    assert_eq!(layers_row[1], "network", "in: {layers_row:?}");
-    assert_eq!(layers_row[3], "rpc", "in: {layers_row:?}");
-    assert_eq!(layers_row.len(), 5, "in: {layers_row:?}");
+    assert_eq!(
+        layer_names_of(&layers_row),
+        ["network", "rpc"],
+        "in: {layers_row:?}"
+    );
     assert!(!layers_row.contains(&"n/a"), "in: {layers_row:?}");
 }
 
@@ -1141,16 +1183,18 @@ fn the_command_probes_an_export_and_prints_three_layers() {
     for probe in ["null", "getattr"] {
         let row = summary_row(&stdout, probe);
         assert_eq!(
-            row[1..4],
+            counts_of(&row),
             ["20", "0", "0"],
             "probes, lost, errors in: {row:?}"
         );
-        assert_ne!(row[6], "n/a", "the median in: {row:?}");
+        assert_ne!(row[MEDIAN_COLUMN], "n/a", "the median in: {row:?}");
     }
     let layers_row = summary_row(&stdout, "layers");
-    assert_eq!(layers_row[1], "network", "in: {layers_row:?}");
-    assert_eq!(layers_row[3], "rpc", "in: {layers_row:?}");
-    assert_eq!(layers_row[5], "metadata", "in: {layers_row:?}");
+    assert_eq!(
+        layer_names_of(&layers_row),
+        ["network", "rpc", "metadata"],
+        "in: {layers_row:?}"
+    );
     assert!(!layers_row.contains(&"n/a"), "in: {layers_row:?}");
     assert!(stdout.contains("Layers are estimates"), "{stdout}");
 
@@ -1221,15 +1265,18 @@ fn the_command_probes_several_endpoints_at_once() {
     let lines: Vec<&str> = stdout.lines().collect();
     assert!(lines.contains(&"127.0.0.1"), "{stdout}");
     assert!(lines.contains(&"127.0.0.2"), "{stdout}");
-    for line in &lines {
-        if line.trim_start().starts_with("null") {
-            let columns: Vec<&str> = line.split_whitespace().collect();
-            assert_eq!(
-                columns[1..4],
-                ["5", "0", "0"],
-                "probes, lost, errors in: {line}"
-            );
-        }
+    let null_rows = summary_rows(&stdout, "null");
+    assert_eq!(
+        null_rows.len(),
+        2,
+        "one row for each endpoint in:\n{stdout}"
+    );
+    for row in &null_rows {
+        assert_eq!(
+            counts_of(row),
+            ["5", "0", "0"],
+            "probes, lost, errors in: {row:?}"
+        );
     }
     assert_eq!(first_server.take_received_calls().len(), 5);
     assert_eq!(second_server.take_received_calls().len(), 5);
@@ -1259,20 +1306,20 @@ fn the_command_reports_a_dead_endpoint_as_lost_probes() {
 
     let null_row = summary_row(&stdout, "null");
     assert_eq!(
-        null_row[1..4],
+        counts_of(&null_row),
         ["3", "3", "0"],
         "probes, lost, errors in: {null_row:?}"
     );
     assert_eq!(
-        null_row[6], "n/a",
+        null_row[MEDIAN_COLUMN], "n/a",
         "a lost probe has no latency: {null_row:?}"
     );
     // The port answers the handshake with a reset, which is an error reply.
     let handshake_row = summary_row(&stdout, "handshake");
     assert_eq!(
-        handshake_row[1..4],
+        counts_of(&handshake_row),
         ["1", "0", "1"],
-        "in: {handshake_row:?}"
+        "probes, lost, errors in: {handshake_row:?}"
     );
 }
 
@@ -1293,14 +1340,21 @@ fn number(value: &serde_json::Value) -> u64 {
         .unwrap_or_else(|| panic!("expected a whole number, found {value}"))
 }
 
+/// Reads a latency from a JSON value that must hold a whole number of
+/// nanoseconds.
+fn nanoseconds(value: &serde_json::Value) -> Duration {
+    Duration::from_nanos(number(value))
+}
+
 #[test]
 fn the_command_writes_one_json_object_for_each_second() {
-    let behavior = Behavior {
-        null_delay: Duration::from_millis(10),
-        getattr_delay: Duration::from_millis(30),
+    let null_delay = Duration::from_millis(10);
+    let getattr_delay = Duration::from_millis(30);
+    let server = FakeNfsServer::start(Behavior {
+        null_delay,
+        getattr_delay,
         ..Behavior::default()
-    };
-    let server = FakeNfsServer::start(behavior);
+    });
     let port = server.address().port().to_string();
     // 25 probes of each type at 100 ms: ten in each of the first two
     // seconds and five in the third.
@@ -1345,19 +1399,33 @@ fn the_command_writes_one_json_object_for_each_second() {
 
     // The latencies are whole nanoseconds. The fake server never answers
     // early, so the lowest of a second is no less than its delay.
-    assert!(number(&first["null"]["min_ns"]) >= 10_000_000, "{first}");
-    assert!(number(&first["getattr"]["min_ns"]) >= 30_000_000, "{first}");
+    assert!(
+        nanoseconds(&first["null"]["min_ns"]) >= null_delay,
+        "{first}"
+    );
+    assert!(
+        nanoseconds(&first["getattr"]["min_ns"]) >= getattr_delay,
+        "{first}"
+    );
     assert!(
         number(&first["null"]["min_ns"]) <= number(&first["null"]["median_ns"])
             && number(&first["null"]["median_ns"]) <= number(&first["null"]["max_ns"]),
         "{first}"
     );
-    // The delay of NULL is in the RPC layer and the further delay of
-    // GETATTR in the metadata layer, with a wide margin for a busy machine.
+    // The delay of NULL is in the RPC layer, and what GETATTR waits beyond
+    // it is in the metadata layer. Each bound is half of the delay it is
+    // about, which leaves the other half as the margin for a busy machine.
     let layers = &first["layers"];
-    assert!(number(&layers["network_ns"]) < 5_000_000, "{layers}");
-    assert!(number(&layers["rpc_ns"]) >= 5_000_000, "{layers}");
-    assert!(number(&layers["metadata_ns"]) >= 10_000_000, "{layers}");
+    let metadata_delay = getattr_delay - null_delay;
+    assert!(
+        nanoseconds(&layers["network_ns"]) < null_delay / 2,
+        "{layers}"
+    );
+    assert!(nanoseconds(&layers["rpc_ns"]) >= null_delay / 2, "{layers}");
+    assert!(
+        nanoseconds(&layers["metadata_ns"]) >= metadata_delay / 2,
+        "{layers}"
+    );
 }
 
 #[test]

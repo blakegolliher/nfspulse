@@ -57,7 +57,6 @@ use crate::probing::EndpointTimetables;
 use crate::run;
 use crate::run::{Run, RunError};
 use crate::sample::{DeepestProbe, ProbeKind, Sample};
-use crate::statistics::Layers;
 
 /// Probes every target named in `options` and writes one JSON object for
 /// each second to standard output, until the run has sent all its probes
@@ -242,7 +241,7 @@ impl IntervalLog {
         let mut endpoints = Vec::with_capacity(self.endpoints.len());
         for endpoint in &self.endpoints {
             let samples = endpoint.history.second(second).unwrap_or(&nothing);
-            let layers = Layers::from_boundaries(samples.boundaries());
+            let layers = samples.layers();
             endpoints.push(EndpointRecord {
                 target: endpoint.target.clone(),
                 address: endpoint.address.clone(),
@@ -328,25 +327,14 @@ pub struct ProbeRecord {
 
 impl ProbeRecord {
     fn from_probe_second(probe: &ProbeSecond) -> Self {
-        let mut lowest: Option<Duration> = None;
-        let mut highest: Option<Duration> = None;
-        for &latency in probe.latencies() {
-            if lowest.is_none_or(|lowest| latency < lowest) {
-                lowest = Some(latency);
-            }
-            if highest.is_none_or(|highest| latency > highest) {
-                highest = Some(latency);
-            }
-        }
-        let known = probe.probes();
         Self {
-            answered: known - probe.lost() - probe.error_replies(),
+            answered: probe.answered(),
             lost: probe.lost(),
             error_replies: probe.error_replies(),
             late_sends: probe.late_sends(),
-            min_ns: nanoseconds(lowest),
+            min_ns: nanoseconds(probe.fastest()),
             median_ns: nanoseconds(probe.median()),
-            max_ns: nanoseconds(highest),
+            max_ns: nanoseconds(probe.slowest()),
         }
     }
 }

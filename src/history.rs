@@ -68,6 +68,11 @@ impl ProbeSecond {
         &self.latencies
     }
 
+    /// Returns the number of probes that were answered.
+    pub fn answered(&self) -> u64 {
+        count(self.latencies.len())
+    }
+
     /// Returns the number of probes that were lost.
     pub fn lost(&self) -> u64 {
         self.lost
@@ -84,6 +89,17 @@ impl ProbeSecond {
         self.late_sends
     }
 
+    /// Returns the number of probes whose outcome is known.
+    pub fn probes(&self) -> u64 {
+        self.answered() + self.lost + self.error_replies
+    }
+
+    /// Returns the lowest latency of the answered probes, or `None` if none
+    /// was answered.
+    pub fn fastest(&self) -> Option<Duration> {
+        self.latencies.iter().min().copied()
+    }
+
     /// Returns the median latency of the answered probes, or `None` if none
     /// was answered.
     pub fn median(&self) -> Option<Duration> {
@@ -92,9 +108,10 @@ impl ProbeSecond {
         nearest_rank(&sorted, MEDIAN_PERCENT)
     }
 
-    /// Returns the number of probes whose outcome is known.
-    pub fn probes(&self) -> u64 {
-        count(self.latencies.len()) + self.lost + self.error_replies
+    /// Returns the highest latency of the answered probes, or `None` if
+    /// none was answered.
+    pub fn slowest(&self) -> Option<Duration> {
+        self.latencies.iter().max().copied()
     }
 
     /// Returns true if at least one probe has an outcome and none of them
@@ -138,6 +155,12 @@ impl Second {
             null: self.null.median(),
             getattr: self.getattr.median(),
         })
+    }
+
+    /// Returns the layers of this second: how much latency lies between
+    /// each pair of neighboring edges of [`Second::boundaries`].
+    pub fn layers(&self) -> Layers {
+        Layers::from_boundaries(self.boundaries())
     }
 }
 
@@ -373,7 +396,7 @@ impl History {
     /// no layers.
     pub fn layers_of(&self, number: u64) -> Layers {
         match self.seconds.get(&number) {
-            Some(second) => Layers::from_boundaries(second.boundaries()),
+            Some(second) => second.layers(),
             None => Layers {
                 network: None,
                 rpc: None,
@@ -830,6 +853,27 @@ mod tests {
         assert_eq!(second.probe(ProbeKind::Handshake).probes(), 0);
         assert!(history.second(0).is_none());
         assert_eq!(history.deepest_probe(), DeepestProbe::Null);
+    }
+
+    #[test]
+    fn a_second_knows_how_many_probes_were_answered_and_how_fast() {
+        let mut history = History::new(DeepestProbe::Null);
+        history.record(&sample(ProbeKind::Null, 0, answered(200)));
+        history.record(&sample(ProbeKind::Null, 100, ProbeOutcome::Lost));
+        history.record(&sample(ProbeKind::Null, 200, answered(150)));
+        history.record(&sample(ProbeKind::Null, 300, answered(900)));
+
+        let second = history.second(0).expect("second 0 has samples");
+        let null = second.probe(ProbeKind::Null);
+        assert_eq!(null.answered(), 3);
+        assert_eq!(null.fastest(), Some(micros(150)));
+        assert_eq!(null.slowest(), Some(micros(900)));
+
+        // No handshake has an outcome in this second.
+        let handshake = second.probe(ProbeKind::Handshake);
+        assert_eq!(handshake.answered(), 0);
+        assert_eq!(handshake.fastest(), None);
+        assert_eq!(handshake.slowest(), None);
     }
 
     #[test]

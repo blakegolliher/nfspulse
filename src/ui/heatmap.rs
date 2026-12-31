@@ -147,6 +147,9 @@ struct CellCounts {
 
 /// Draws the heatmap into `area`: the row of unanswered probes at the top
 /// and the rows of `scale` below it, with the oldest column at the left.
+///
+/// Columns that do not fit in the width of the area are not drawn, so the
+/// caller passes as many as it has room for.
 pub fn render(
     area: Rect,
     buffer: &mut Buffer,
@@ -158,7 +161,10 @@ pub fn render(
         return;
     }
     let scale_rows = area.height - UNANSWERED_ROWS;
-    let counts_of_each = count_cells(columns, scale, scale_rows);
+    // The probes of a column that is not drawn must not make the cells in
+    // sight any lighter.
+    let drawn_count = columns.len().min(usize::from(area.width));
+    let counts_of_each = count_cells(&columns[..drawn_count], scale, scale_rows);
     let fullest_count = count_in_fullest_cell(&counts_of_each);
 
     for (x, counts) in (area.x..area.right()).zip(&counts_of_each) {
@@ -434,6 +440,27 @@ mod tests {
         ];
         let buffer = draw(&columns, two_powers_of_ten(), 2, 3);
         assert_eq!(rows_of(&buffer), ["  ", "  ", " █"]);
+    }
+
+    #[test]
+    fn a_column_beyond_the_width_of_the_area_is_not_drawn_and_sets_no_shade() {
+        // The area has room for the first column only. The eight probes of
+        // the second one are not in sight, so the single probe of the first
+        // is the fullest cell there is and not one of the emptiest.
+        let one = latencies(&[200]);
+        let eight = latencies(&[200; 8]);
+        let columns = [
+            HeatColumn {
+                latencies: &one,
+                unanswered: 0,
+            },
+            HeatColumn {
+                latencies: &eight,
+                unanswered: 0,
+            },
+        ];
+        let buffer = draw(&columns, two_powers_of_ten(), 1, 3);
+        assert_eq!(rows_of(&buffer), [" ", " ", "█"]);
     }
 
     #[test]

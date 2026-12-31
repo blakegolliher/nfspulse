@@ -439,7 +439,7 @@ impl History {
         let mut probes = 0;
         let mut lost = 0;
         let mut error_replies = 0;
-        for (_, second) in self.seconds.range(seconds) {
+        for second in self.recorded_seconds(&seconds) {
             for kind in ProbeKind::ALL {
                 let probe = second.probe(kind);
                 probes += probe.probes();
@@ -466,11 +466,26 @@ impl History {
     /// seconds, in ascending order.
     fn sorted_latencies(&self, seconds: &RangeInclusive<u64>, kind: ProbeKind) -> Vec<Duration> {
         let mut latencies = Vec::new();
-        for (_, second) in self.seconds.range(seconds.clone()) {
+        for second in self.recorded_seconds(seconds) {
             latencies.extend_from_slice(second.probe(kind).latencies());
         }
         latencies.sort_unstable();
         latencies
+    }
+
+    /// Returns the seconds on record whose numbers lie in `numbers`, oldest
+    /// first.
+    fn recorded_seconds(&self, numbers: &RangeInclusive<u64>) -> Vec<&Second> {
+        // A range that ends before it begins holds no second. The map would
+        // panic if it were asked for one.
+        if numbers.is_empty() {
+            return Vec::new();
+        }
+        let mut seconds = Vec::new();
+        for (_, second) in self.seconds.range(numbers.clone()) {
+            seconds.push(second);
+        }
+        seconds
     }
 }
 
@@ -760,6 +775,18 @@ mod tests {
         // One of three probes is 33.3%.
         let loss = all.loss_percent().unwrap();
         assert!((loss - 100.0 / 3.0).abs() < 1e-9, "{loss}");
+    }
+
+    #[test]
+    fn the_summary_of_a_range_that_ends_before_it_begins_is_empty() {
+        let mut history = History::new(DeepestProbe::Null);
+        history.record(&sample(ProbeKind::Null, 500, answered(micros(100))));
+
+        let first = 1;
+        let last = 0;
+        let summary = history.summarize(first..=last);
+        assert_eq!(summary.probes, 0);
+        assert_eq!(summary.median, None);
     }
 
     #[test]

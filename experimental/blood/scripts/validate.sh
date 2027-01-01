@@ -32,8 +32,13 @@ step build-reference    scripts/build-reference.sh
 # The reference's own tests, built into this directory's target so the root's is not touched.
 step rust-baseline      bash -c 'cd ../.. && cargo test --locked --offline --target-dir experimental/blood/build/reference'
 step reference-vectors  scripts/check-reference-vectors.sh
+# The ledger's size limit, searched over every placement of stalls in a small model of the loop.
+step ring-bound-search  scripts/ring-bound-search.py
 step compare-cli        scripts/compare-cli.py
+# The comparison's own timetable checks, on made-up arrival times with known defects.
+step compare-self-test  scripts/compare-probe.py --self-test
 step compare-probe      scripts/compare-probe.py --runs 3
+step experiments        bash -c 'cd experiments && blood check && blood test && cd term && blood test'
 
 if [[ $failed -eq 0 ]]; then
     echo "every step passed"

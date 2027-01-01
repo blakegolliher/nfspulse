@@ -73,15 +73,35 @@ against an independent calculation of every outcome, in about four seconds.
 ## Evidence
 
 `experiments/sim_tests.blood` (three tests) established that the substitution works before
-the product used it. `prober_tests.blood`: 25 tests. `headless_tests.blood` runs two whole
+the product used it. `prober_tests.blood`: 41 tests. `headless_tests.blood` runs two whole
 counted runs on the simulated network, with a simulated name table and captured output. The
-mutation check plants 20 defects in the loop; the validation record says how many of them a
-test catches.
+mutation check plants 32 defects in the loop; the validation records say how each is caught.
+
+Phase A0 added test layers that wrap a simulated service to make it behave like a real host
+under pressure, each a dozen lines in `prober_tests.blood`:
+
+| Layer | What it does | What it showed |
+| --- | --- | --- |
+| `Stall`, `TwoStalls`, `SleepStall` | a wait or sleep comes back late | late sends, probes too far behind to send, the size of the ring |
+| `SlowSocket` | a write and a read take time | where the clock is read: before the write, after the read |
+| `RefusedWrite` | one write is taken in part, not at all, or fails | partial writes and a full send buffer |
+| `StalledWrite` | the client is held up between two writes of one turn | the largest the ring can get: on the plain simulated host time passes only while the loop waits, and a bound derived there was too small |
+| `TimeoutFirst` | the poller reports a timeout although a reply has arrived | the other outcome of a reply at its deadline |
+| `nfspulse.watch` | counts waits that do not move the clock | a loop that spins fails its test; see [0013](0013-liveness-watchdog.md) |
+
+What a real kernel does in the cases these layers imitate was checked once on a real socket,
+in `experiments/sendfull.blood`.
 
 ## Known limitations
 
 Simulated addresses are IPv4. The simulation's own fault injection (resets, short reads,
-partitions) is not yet used; milestone 2's fault-injection tests are the place for it.
+partitions) is not yet used: it draws from the test's random tape, and the tests so far
+wanted one chosen fault at one chosen moment, which a wrapping layer gives. The
+fault-injection tests of phase A2 are the place for the random kind.
+
+The layers above say what the simulated host does. Whether the real host does the same is a
+separate question for each, answered by an experiment or by the comparison with the
+reference on real sockets, not by these tests.
 
 ## Conditions to revisit
 

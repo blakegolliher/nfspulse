@@ -1,18 +1,36 @@
-# Milestones
+# Milestones and phases
 
-The plan of the experiment, and the record of each milestone. Work stops at the end of every
-milestone for an independent review; the next one begins when the project owner says so.
+The plan of the experiment, and the record of each step. Work stops at the end of every step
+for an independent review; the next one begins when the project owner says so.
 
-| Milestone | What | State |
+The first brief planned eight milestones, M0 to M7, and M0 and M1 were done under it. The
+second brief, "Road to Beta", plans the rest as four phases towards a beta, 0.1.0-beta.1.
+The phases cover what M2 to M7 covered.
+
+| Step | What | State |
 | --- | --- | --- |
-| M0 | Research and feasibility | Done, waits for review |
-| M1 | Protocol and single-endpoint spike | Done, waits for review |
-| M2 | Timing and probe engine | Not started |
-| M3 | Full NFS metadata support | Not started |
-| M4 | Statistics and headless compatibility | Not started |
-| M5 | Native Blood terminal UI | Not started |
-| M6 | Performance and deployment | Not started |
-| M7 | Publication readiness | Not started; needs approval |
+| M0 | Research and feasibility | Done. Not yet approved by the independent review |
+| M1 | Protocol and single-endpoint spike | Done. Not yet approved by the independent review |
+| A0 | Readiness of M1 for review: the open correctness questions | Done, waits for review |
+| A1 | Multi-endpoint reactor feasibility | Not started; begins after the review of A0 |
+| A2 | The complete probe engine | Not started |
+| B1 | NFS metadata: portmapper, MOUNT, AUTH_SYS, GETATTR, reserved ports | Not started |
+| B2 | Statistics and aggregation in bounded memory | Not started |
+| B3 | JSON Lines and summaries | Not started |
+| C | The terminal UI, with Blood's own terminal packages | Not started |
+| D1 | Correctness qualification | Not started |
+| D2 | Performance qualification, on an idle machine | Not started |
+| D3 | Validation against real NFS servers | Not started; needs the owner's endpoints and authorization |
+| D4 | Linux compatibility and packaging | Not started |
+| D5 | Demonstration and publication materials | Not started; nothing is published without approval |
+
+The owner's decisions that shape the phases are in
+[decisions/0012](decisions/0012-owner-decisions-for-beta.md).
+
+Older documents, and the sentences with which the program refuses a feature it does not have
+yet, still name the milestones of the first plan ("comes with milestone 2"). They are left
+as they are: each sentence goes when its feature arrives. Milestone 2 is phases A1 and A2,
+milestone 3 is B1, milestone 4 is B2 and B3, milestone 5 is C, milestones 6 and 7 are D.
 
 ## M0: research and feasibility
 
@@ -61,7 +79,7 @@ are open (risks R4 and R5).
 | NFSv3 NULL procedure | Done | `src/nfs3.blood` |
 | TCP connection to a single endpoint | Done | `src/headless.blood` |
 | A measured NULL probe | Done | `src/prober.blood` |
-| Deterministic protocol tests | Done | `*_tests.blood`; 160 tests |
+| Deterministic protocol tests | Done | `*_tests.blood`; 160 tests (186 since phase A0) |
 | A comparison against the Rust reference | Done | `scripts/compare-cli.py`, `scripts/compare-probe.py`, `src/reference_vectors_tests.blood` |
 
 Beyond what was required, because the spike needed it to be comparable with the reference:
@@ -76,53 +94,42 @@ sufficiently precise foundation for nfspulse? The implementer's answer is yes, w
 evidence in [validation-m1.md](validation-m1.md) and the limits in
 [risk-register.md](risk-register.md). The answer that counts is the reviewer's.
 
-## M2: timing and probe engine
+## A0: readiness of M1 for independent review
 
-Scope from the brief: absolute scheduling, tracking of outstanding transactions, independent
-handshake probes, multiple endpoints, timeout and late-send behaviour, reconnection,
-cancellation, fault-injection tests, deterministic scheduler tests.
+The assignment: investigate the open review questions about the M1 code (the order of a
+reply and its deadline, shared receive timestamps, XID wrap-around, the ledger's capacity
+and collisions, partial writes, fragmented records, the changed comparison checks, the
+mutation test that hung), add focused tests for what was unresolved, replace the reliance on
+a time limit by a liveness test, and weaken nothing.
 
-What milestone 1 leaves for it:
+| Question | Result | Where |
+| --- | --- | --- |
+| Reply and deadline ordering | Same rule as the reference, both outcomes of a tie now tested; no defect | [validation-a0.md](validation-a0.md) |
+| Shared receive timestamps | One reading serves every reply of a read, and it is taken after the read; now tested, it was not before | same |
+| XID wrap-around | No defect; three more cases tested | same |
+| Ledger capacity and collisions | No collision possible. **The documented bound was wrong** (one timeout's worth; it is three, and four if the client is held up in the middle of a turn) and is corrected and tested | same; [decisions/0007](decisions/0007-flight-ledger.md) |
+| Partial writes | Handled as the reference handles them; **untested before**, now tested, and observed on a real socket | same; `experiments/sendfull.blood` |
+| Fragmented RPC records | No defect; bounded buffering now tested | same |
+| The changed comparison checks | **The change had lost sensitivity** to a timetable that slips once. Restored, with strict checks and a self-test | same; [decisions/0010](decisions/0010-differential-testing.md) |
+| The hanging mutation | A watchdog fails the test within seconds; a hung run now fails the mutation check | same; [decisions/0013](decisions/0013-liveness-watchdog.md) |
+| Found on the way | **A defect in accounting**: probes lost without a connection were never late sends, where the reference counts those the client was too far behind to send. Fixed, test first | same |
+
+## What milestone 1 leaves for phase A
+
+From the scope of the old M2, now A1 and A2:
 
 - Decide the concurrency model with a measurement ([decisions/0008](decisions/0008-concurrency-model.md)).
-- Decide `TCP_USER_TIMEOUT` ([decisions/0009](decisions/0009-tcp-user-timeout.md)).
-- Reconnecting with the reference's back-off (250 ms, doubling to 5 s), and its notes.
+- Set `TCP_USER_TIMEOUT` ([decisions/0009](decisions/0009-tcp-user-timeout.md)).
+- Reconnecting with the reference's back-off (250 ms, doubling to 5 s), and its notes. After
+  an attempt to reconnect, the reference reports the slots that came due meanwhile as lost
+  and not late, whatever their age; the rule for late sends without a connection (above)
+  applies between attempts.
+- XIDs that continue across the connections of one endpoint, as the reference's do. A new
+  ledger must start at the old one's next XID.
 - The handshake probe: a non-blocking connect once a second, capped at 900 ms.
-- Staggered offsets for several endpoints; resolving a name to all its addresses.
+- Staggered offsets for several endpoints; resolving a name to all its addresses; IPv6.
 - A scripted server inside the simulation that reacts to what it receives.
-- Use of the simulation's fault injection (resets, short reads, partitions).
+- Use of the simulation's random fault injection (resets, short reads, partitions).
 - Signals: stop on Ctrl-C and SIGTERM through the poller.
 - Samples delivered as they happen instead of collected to the end.
-- A comparison under CPU pressure, and against a real NFS server if the owner permits.
-
-## M3: full NFS metadata support
-
-Scope from the brief: port mapper, MOUNT, AUTH_SYS, GETATTR, root handle management, reserved
-ports, export failure and recovery.
-
-Known from milestone 0 and 1: AUTH_SYS is already encoded and compared with the reference;
-binding before connecting works; the set-up client can be blocking, as in the reference.
-
-## M4: statistics and headless compatibility
-
-Scope from the brief: history, histograms, percentiles, layers, slowness, the headless
-summary, JSON Lines, the complete command line.
-
-Open: the histogram (risk R7). Known: the JSON derive reproduces the line.
-
-## M5: native Blood terminal UI
-
-Scope: the display of the reference, on Blood's terminal packages. Known: a drawing loop of
-our own over the `terminal` package's grid (risk R8).
-
-## M6: performance and deployment
-
-Scope: measured comparison with the reference; packaging. The reference's release is a
-static musl binary; that is not yet shown to be possible here (risk R5), and kernels before
-5.11 need attention (risk R4). No performance claim is made before this milestone has
-reproducible evidence.
-
-## M7: publication readiness
-
-Nothing is published, released or submitted to Bloodfolio without the project owner's
-approval.
+- A run without end, with every part of its state bounded.

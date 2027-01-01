@@ -81,6 +81,15 @@ reference has the same error and reports it the same way (late sends).
 - Wake-up lateness of the three ways to wait: `experiments/timing.blood`, numbers in
   [feasibility.md](../feasibility.md).
 - The rules: `prober_tests.blood`, on the simulated clock.
+- Where the clock is read: on the simulated host a write and a read take no time, so a test
+  could not tell a reading before a system call from one after it. Since phase A0 a test
+  layer makes them take time (`SlowSocket`), and a latency must include both: the reading
+  before the write, and the reading after the read. A stepping clock shows that one reading
+  serves every reply of a read: the order of two replies within a read changes neither
+  latency.
+- A reply at its deadline: both outcomes are tested. Read first, it counts. If the poller
+  reports the timeout first, the probe is given up and the reply answers nothing. The
+  reference has the same two outcomes, for a reply read at the nanosecond of its deadline.
 - Against the reference on a real socket: `scripts/compare-probe.py`. For both programs the
   middle time between calls at the server is within 0.02 ms of the interval, there is no
   drift over half a run (within 1 ms), no latency is below the server's own delay, and the
@@ -90,7 +99,9 @@ reference has the same error and reports it the same way (late sends).
 ## Known limitations
 
 - On a kernel before 5.11, `std.sys.Poll.wait` falls back to millisecond timeouts (risk R4).
-- The tests cannot show where the clock is read relative to the system calls (0005).
+- A latency ends when the read returns, not when the reply arrived. A reply that arrived in
+  time and is read after its deadline, because the client was held up, is a lost probe. That
+  is the reference's rule and is kept; it charges a stalled client's delay to the server.
 
 ## Conditions to revisit
 

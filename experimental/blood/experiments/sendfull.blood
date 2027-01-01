@@ -1,0 +1,66 @@
+/// Experiment: what does a write report when the peer has stopped reading?
+///
+/// The prober writes each call with one write on a socket that does not block, and ends the
+/// connection when the socket takes less than the whole call. The tests show that rule on the
+/// simulated host, where a layer decides what a write reports. What the real host reports is a
+/// fact about Linux and about `std.sys.Net`, and only a real socket can show it.
+///
+/// This program listens on a loopback port, connects to it, never reads, and writes NULL calls
+/// of 44 bytes until a write is not taken whole. It prints what that write reported, and what
+/// the write after it reported: a count below 44, or a failure and whether its kind is
+/// `WouldBlock`.
+///
+///   blood run exp.sendfull.main
+namespace exp.sendfull
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Stdio } {
+    match try fill() {
+        .Ok(report) => {
+            std.sys.Stdio.eprintln(report)
+            0
+        },
+        .Err(cause) => {
+            std.sys.Stdio.eprintln("sendfull: ${cause.kind.message()}")
+            1
+        },
+    }
+}
+
+/// Writes calls to a peer that never reads, and says how the first write that was not taken
+/// whole ended.
+priv fn fill() -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let loopback = std.sys.Ipv4Addr.LOCALHOST
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(loopback, 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let client = std.sys.Net.connect(std.sys.SocketAddr.v4(loopback, port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move client)
+    let server = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move server)
+    std.sys.Net.set_nonblocking(client, true)?
+
+    let call = exp.tcp.null_call(1)
+    let whole = 0u64
+    // The buffers of a loopback connection hold a few megabytes, so this ends long before the
+    // bound.
+    for _ in 0..1_000_000u64 {
+        let first = attempt(client, call)
+        if first == "whole" {
+            whole += 1
+            continue
+        }
+        return "after $whole whole calls, a write $first; the next write ${attempt(client, call)}"
+    }
+    "a million calls were taken whole: the buffers never filled"
+}
+
+/// What one write of `call` reported, in words.
+priv fn attempt(fd: std.os.Fd, call: std.bytes.Bytes) -> str needs { std.sys.Net } {
+    match try std.sys.Net.send_from(fd, call, 0) {
+        .Ok(count) => if count == call.len() { "whole" } else { "took $count of ${call.len()} bytes" },
+        .Err(cause) => {
+            let kind = if cause.kind is .WouldBlock { "WouldBlock" } else { "not WouldBlock" }
+            "failed with \"${cause.kind.message()}\" (kind: $kind)"
+        },
+    }
+}

@@ -1,6 +1,7 @@
 # 0001. Blood 0.0.28, pinned
 
-State: accepted for milestones 0 and 1.
+State: accepted. Confirmed by the project owner for the road to a beta: 0.0.28 stays unless a
+blocker is demonstrated ([0012](0012-owner-decisions-for-beta.md), decision 6).
 
 ## Problem
 

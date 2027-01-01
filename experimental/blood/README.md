@@ -11,8 +11,10 @@ it, and nothing here is built into it.
 
 ## Status
 
-**Milestones 0 and 1 of 7 are done and wait for independent review.** That is the feasibility
-research and a first vertical slice. It is not a complete nfspulse.
+**The feasibility research and a first vertical slice are done (milestones 0 and 1). They
+have not yet passed the independent review.** Phase A0 of the road to a beta went back over
+that slice with the reviewer's questions; [docs/validation-a0.md](docs/validation-a0.md) has
+what it found. This is not a complete nfspulse, and nothing here is released.
 
 What the program built here does today:
 
@@ -62,7 +64,10 @@ scripts/build-reference.sh           # the reference -> build/reference/release/
 scripts/check-reference-vectors.sh   # the generated protocol vectors are current
 scripts/compare-cli.py               # help, version and error text, byte for byte
 scripts/compare-probe.py             # both programs against the reference's fake NFS server
-scripts/mutation-check.py            # every planted defect is caught by a test (about 20 minutes)
+scripts/compare-probe.py --strict    # the same with the sharper timing checks, for an idle machine
+scripts/compare-probe.py --self-test # the comparison's timing checks, tried on made-up defects
+scripts/ring-bound-search.py         # the ledger's size limit, searched over every placement of stalls
+scripts/mutation-check.py            # every planted defect is caught by a failing test (about 20 minutes)
 scripts/validate.sh                  # all of the above except the mutation check, with logs in build/validation/
 ```
 
@@ -102,6 +107,7 @@ build/           build output (ignored by git)
 | `headless.blood` | a counted run: resolve, connect, probe, print |
 | `main.blood` | the entry point and the exit status |
 | `reference_vectors_tests.blood` | generated: what the reference's RPC code does with 439 inputs |
+| `watch_tests.blood` | for the tests only: a watchdog that fails a test whose loop waits without the simulated clock moving |
 
 ## Documents
 
@@ -115,8 +121,10 @@ build/           build output (ignored by git)
   taught us.
 - [docs/risk-register.md](docs/risk-register.md): what may go wrong, and what would show it.
 - [docs/milestones.md](docs/milestones.md): the plan, and the record of each milestone.
-- [docs/validation-m1.md](docs/validation-m1.md): the commands that were run for this
-  milestone and what they printed.
+- [docs/validation-m1.md](docs/validation-m1.md): the commands that were run for milestones
+  0 and 1 and what they printed.
+- [docs/validation-a0.md](docs/validation-a0.md): phase A0: the review questions about the
+  first slice, what was found for each, and the commands and results.
 - [docs/decisions/](docs/decisions/): one record for each architectural decision.
 - [AGENTS.md](AGENTS.md): the rules for anyone, human or not, who changes this directory.
 
@@ -124,4 +132,4 @@ build/           build output (ignored by git)
 
 This branch is not merged into `main`, nothing is released from it, and nothing is submitted
 to a package index, without the project owner's approval. Work stops at the end of each
-milestone for an independent review.
+phase for an independent review, and the next phase begins when the owner says so.

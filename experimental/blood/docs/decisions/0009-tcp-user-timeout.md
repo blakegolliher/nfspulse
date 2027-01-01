@@ -1,7 +1,10 @@
 # 0009. `TCP_USER_TIMEOUT` through the foreign-call service
 
-State: **proposed** for milestone 2. Milestone 1 does not set the option and has no foreign
-code.
+State: the approach is **approved by the project owner**
+([0012](0012-owner-decisions-for-beta.md), decision 5): Blood's native interface to the
+operating system where possible, and a narrowly scoped, documented foreign-call permission
+where not. Nothing of it is built: the program does not set the option yet and has no
+foreign code. Phase A2 implements it.
 
 ## Problem
 

@@ -54,16 +54,46 @@ reference starts a new queue too.
 
 ## Evidence
 
-`flights_tests.blood`: 12 tests, among them wrap-around of the XID, growth while calls are
-in flight, and a model-based property test that drives the ring and a plain searched list
-with the same random operations and compares every answer. The mutation check plants 7
-defects in the file.
+`flights_tests.blood`: 20 tests, among them wrap-around of the XID (in-flight calls on both
+sides of the wrap, a stale reply from before it, growth while the calls span it), growth
+while calls are in flight, and a model-based property test that drives the ring and a plain
+searched list with the same random operations and compares every answer. The mutation check
+plants 9 defects in the file.
+
+The size of the ring is tested four ways (phase A0): two hand-calculated worst cases, two
+property tests that drive a model of the prober's turn with random stalls and replies, two
+runs of the prober's own loop on the simulated host, after which the test looks at the ring
+(`prober_tests.blood`), and an exhaustive search. `scripts/ring-bound-search.py` visits
+every state that any placement of stalls can reach in a small model of the loop, for seven
+small settings. In each it finds exactly `2q + 2 + ceil(2 * timeout / interval)` calls at
+most, which is never more than `4q + 4`, equals it in one of the seven, and is more than
+`3q + 3` in five of them.
 
 ## Known limitations
 
-One slow call holds its seat and every seat after it until it is answered or expires, so the
-ring is as large as the calls sent within one timeout: 60,000 seats at the extreme settings
-(a 1 ms interval and a 60 s timeout). That is bounded, and it is the same bound as the reference's queue.
+One slow call holds its seat and every seat after it until it is answered or expires.
+
+The ring is bounded, and the bound is larger than milestone 1 said. With
+`q = timeout / interval`:
+
+| When | Calls in the ring, at most | Defaults (2 s, 100 ms) | Extremes (60 s, 1 ms) |
+| --- | --- | --- | --- |
+| The loop keeps up | `q + 1` | 21, in 32 seats | 60,001, in 65,536 seats |
+| The client is held up while the loop waits | `3q + 3` | 63, in 64 seats | 180,003, in 262,144 seats |
+| The client is held up anywhere, also between two writes of a turn | `4q + 4` | 84, in 128 seats | 240,004, in 262,144 seats |
+
+The loop sends what is due before it gives up what is overdue (the reference's order, which
+decides the order of the outcomes), so after a stall the calls that came due leave while the
+overdue ones are still in the ring. That gives the second row. The third needs a stall in
+the middle of a turn: calls that are written long after the clock reading that chose them
+stay in the ring for a timeout from the write, while their slots are a timeout older than
+that. Phase A0 first took the second row for the whole truth; the argument in
+`flights_tests.blood` covers both. The reference's queue has the same bounds, since it does
+the same things in the same order.
+
+At the extreme settings the ring is on the order of 10 MB for one endpoint (262,144 seats of
+four 64-bit numbers and two flags each; the layout was not measured). It never shrinks: an
+endpoint that once needed a large ring keeps it for the run.
 
 ## Conditions to revisit
 

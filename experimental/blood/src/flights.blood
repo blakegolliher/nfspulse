@@ -9,9 +9,21 @@
 /// from the front instead, which costs as much as there are calls in flight.
 ///
 /// The ring holds every call from the oldest one still open to the newest. It grows when it is
-/// full and never shrinks. It stays small because every call leaves at its deadline at the
-/// latest: with the caller taking out overdue calls on every turn, the ring holds no more than
-/// the calls sent within one timeout.
+/// full and never shrinks. How large it can get follows from what the prober does on every turn
+/// of its loop: it sends the calls that are due, none of them further behind its slot than the
+/// timeout, and then takes out the calls whose deadline has come. With `q = timeout / interval`:
+///
+/// * While the loop keeps up, the ring holds the calls of one timeout: `q + 1`.
+/// * When the client is held up while the loop waits, the calls that came due meanwhile leave
+///   together, before the loop gets round to the overdue ones. Two such stalls in a row put at
+///   most `3 * q + 3` calls in the ring for a moment.
+/// * When the client is also held up in the middle of a turn, between reading the clock and
+///   writing a call, it is at most `4 * q + 4`, and nothing puts more.
+///
+/// `flights_tests.blood` has the argument and checks it against a model of the loop. With the
+/// default timeout and interval (2 s and 100 ms) that is 21 calls, 63 and 84, in 32, 64 and 128
+/// seats. With the longest timeout and the shortest interval the command line takes (60 s and
+/// 1 ms) it is 240,004 calls at most, in 262,144 seats.
 namespace nfspulse.flights
 
 /// One call that was sent: what the prober must know to report its outcome.
@@ -38,8 +50,8 @@ priv struct Seat {
 
 priv const NO_FLIGHT: Flight = Flight { slot: 0, scheduled_ns: 0, sent_ns: 0, deadline_ns: 0, sent_late: false }
 
-/// Seats in a new ring. The default interval and timeout put 20 calls in flight when the server
-/// answers nothing at all.
+/// Seats in a new ring. The default interval and timeout put 21 calls in the ring when the
+/// server answers nothing at all and the loop keeps up.
 priv const INITIAL_SEATS: u64 = 32
 
 pub struct Flights {

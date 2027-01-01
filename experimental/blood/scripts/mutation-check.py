@@ -9,12 +9,15 @@ there. The sources in this directory are never changed.
     scripts/mutation-check.py                   # every defect
     scripts/mutation-check.py flights prober    # only the defects in files whose name contains one of these
 
-Exit status 0 if every defect was caught, 1 if one survived, 2 if a defect could not be planted
-because its text is no longer in the source (then this list needs an update). A defect that the
-compiler refuses is counted apart: it is caught, but it says nothing about the tests.
+Exit status 0 if every defect was caught, 1 if one survived or hung, 2 if a defect could not be
+planted because its text is no longer in the source (then this list needs an update). A defect
+that the compiler refuses is counted apart: it is caught, but it says nothing about the tests.
 
-A run that does not end within the time limit counts as caught: a planted defect can make the
-simulated prober wait forever, and a test run that hangs is a test run that fails.
+A defect must be caught by a test that fails, not by a clock that runs out. A run that does not
+end within the time limit, or in which the test runner had to stop a test after its own limit
+of 30 seconds, gets the verdict HUNG and fails the check. On the simulated clock a wrong loop
+can wait for ever at one instant; the watchdog of src/watch_tests.blood turns that into a test
+failure within seconds, and HUNG says that some loop got past it.
 """
 
 import os
@@ -144,6 +147,10 @@ DEFECTS = [
      "let from = (f.head + index) & (old_length - 1)", "let from = index & (old_length - 1)"),
     ("flights: XID of the oldest does not advance", "src/flights.blood",
      "        f.oldest_xid = f.oldest_xid.wrapping_add(1)\n", ""),
+    ("flights: the ring grows a call too late", "src/flights.blood",
+     "    if f.count == f.seats.len() { f.grow() }\n", "    if f.count > f.seats.len() { f.grow() }\n"),
+    ("flights: the ring grows on every call", "src/flights.blood",
+     "    if f.count == f.seats.len() { f.grow() }\n", "    if f.count + 1 >= f.seats.len() / 2 { f.grow() }\n"),
     ("flights: answered seats are never given back", "src/flights.blood",
      "    f.open_count -= 1\n    f.give_back_seats()\n    .Some(flight)\n}\n\n/// The oldest open call",
      "    f.open_count -= 1\n    .Some(flight)\n}\n\n/// The oldest open call"),
@@ -178,12 +185,13 @@ DEFECTS = [
      "                samples.push(lost(flight))\n                continue\n            }\n            .Some(loss)",
      "                continue\n            }\n            .Some(loss)"),
     ("prober: probes after a lost connection vanish", "src/prober.blood",
-     "    if loss.is_some() { lose_what_is_left(mut schedule, mut samples) }\n", ""),
+     "    if loss.is_some() { lose_what_is_left(mut schedule, plan.timeout_ns, mut samples) }\n", ""),
     ("prober: probes after a lost connection are lost at once", "src/prober.blood",
      "        std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() })\n", "        let _ = wait_ns\n        schedule.skip_ahead()\n"),
     ("prober: a probe never sent counts as late", "src/prober.blood",
-     "sent_late: false, outcome: .Lost })\n            continue\n        }\n        let .Some(next)",
-     "sent_late: true, outcome: .Lost })\n            continue\n        }\n        let .Some(next)"),
+     "            let sent_late = is_too_late_to_send(slot.due_ns, now_ns, timeout_ns)\n", "            let sent_late = true\n"),
+    ("prober: without a connection, a probe far behind is not late", "src/prober.blood",
+     "            let sent_late = is_too_late_to_send(slot.due_ns, now_ns, timeout_ns)\n", "            let sent_late = false\n"),
     ("prober: the end of the stream is ignored", "src/prober.blood",
      ".Ok(count) => if count == 0 { fail LinkLoss.ServerClosed },", ".Ok(count) => if count == 0 { return },"),
     ("prober: the run ends before the last reply", "src/prober.blood",
@@ -195,6 +203,39 @@ DEFECTS = [
      "nfspulse.rpc.encode_call(mut link.request, nfspulse.rpc.Xid { raw: 0x4e46_5300 }, nfspulse.nfs3.NULL, .None, b\"\")"),
     ("prober: requests pile up in the buffer", "src/prober.blood",
      "    link.request.clear()\n", ""),
+    ("prober: the latency starts after the write", "src/prober.blood",
+     "    let sent_ns = std.sys.Clock.now()\n    // One write, so that the request leaves in one segment.\n    let written = try std.sys.Net.send_from(fd, link.request, 0)\n",
+     "    let written = try std.sys.Net.send_from(fd, link.request, 0)\n    let sent_ns = std.sys.Clock.now()\n"),
+    ("prober: the latency ends before the read", "src/prober.blood",
+     "    let received = try link.assembler.receive(fd, READ_MAX)\n    // The latency of every reply completed by this read ends here, before any decoding.\n    let received_ns = std.sys.Clock.now()\n",
+     "    let received_ns = std.sys.Clock.now()\n    let received = try link.assembler.receive(fd, READ_MAX)\n"),
+    ("prober: each reply gets a clock reading of its own", "src/prober.blood",
+     "                outcome: outcome_of(flight, reply.verdict, received_ns),\n",
+     "                outcome: outcome_of(flight, reply.verdict, std.sys.Clock.now()),\n"),
+    ("prober: a late refusal is an error reply", "src/prober.blood",
+     "    if received_ns > flight.deadline_ns { return .Lost }\n    match verdict {\n        .Refused { why } => .ErrorReply { why: .Rejected { why } },\n",
+     "    if verdict is .Refused { why } { return .ErrorReply { why: .Rejected { why } } }\n    if received_ns > flight.deadline_ns { return .Lost }\n    match verdict {\n        .Refused { why } => .ErrorReply { why: .Rejected { why } },\n"),
+    ("prober: part of a call is taken for the whole", "src/prober.blood",
+     ".Ok(count) => if count == link.request.len() { .None } else { .Some(LinkLoss.SendBufferFull) },",
+     ".Ok(count) => if count > 0 { .None } else { .Some(LinkLoss.SendBufferFull) },"),
+    ("prober: a full send buffer is reported as a failed write", "src/prober.blood",
+     ".Err(cause) => if cause.kind is .WouldBlock { .Some(LinkLoss.SendBufferFull) } else { .Some(LinkLoss.CannotSend { cause }) },",
+     ".Err(cause) => .Some(LinkLoss.CannotSend { cause }),"),
+    ("prober: a failed write is reported as a full send buffer", "src/prober.blood",
+     ".Err(cause) => if cause.kind is .WouldBlock { .Some(LinkLoss.SendBufferFull) } else { .Some(LinkLoss.CannotSend { cause }) },",
+     ".Err(cause) => { let _ = cause; .Some(LinkLoss.SendBufferFull) },"),
+    ("prober: the probe of a failed write vanishes", "src/prober.blood",
+     "        samples.push(Sample { slot: slot.number, scheduled_ns: slot.offset_ns, sent_late, outcome: .Lost })\n        fail loss\n",
+     "        fail loss\n"),
+    ("prober: the probe of a failed write is never late", "src/prober.blood",
+     "        samples.push(Sample { slot: slot.number, scheduled_ns: slot.offset_ns, sent_late, outcome: .Lost })\n        fail loss\n",
+     "        samples.push(Sample { slot: slot.number, scheduled_ns: slot.offset_ns, sent_late: false, outcome: .Lost })\n        fail loss\n"),
+    ("prober: a failed write does not end the connection", "src/prober.blood",
+     "        samples.push(Sample { slot: slot.number, scheduled_ns: slot.offset_ns, sent_late, outcome: .Lost })\n        fail loss\n",
+     "        samples.push(Sample { slot: slot.number, scheduled_ns: slot.offset_ns, sent_late, outcome: .Lost })\n        let _ = loss\n        return\n"),
+    ("prober: overdue calls are given up before the due probes are sent", "src/prober.blood",
+     "        send_due_probes(fd, mut schedule, timeout_ns, mut link, mut samples)?\n        expire_overdue_probes(mut link, mut samples)\n",
+     "        expire_overdue_probes(mut link, mut samples)\n        send_due_probes(fd, mut schedule, timeout_ns, mut link, mut samples)?\n        expire_overdue_probes(mut link, mut samples)\n"),
 
     # --- summary.blood ---
     ("summary: a late send counted only when the probe was answered", "src/summary.blood",
@@ -300,7 +341,7 @@ def stop_with_descendants(pid):
 def main():
     only = sys.argv[1:]
     blood = shutil.which("blood") or os.path.expanduser("~/.blood/bin/blood")
-    caught = refused = survived = unplanted = 0
+    caught = refused = survived = hung = unplanted = 0
     for name, path, old, new in DEFECTS:
         if only and not any(name in path for name in only):
             continue
@@ -321,6 +362,10 @@ def main():
                 tail = counts[-1].strip() if counts else "no result line"
                 if run.returncode == 0:
                     verdict = "SURVIVED"
+                elif "case timed out after" in output:
+                    stopped = sum(1 for line in output.splitlines() if "case timed out after" in line)
+                    tail = f"the runner stopped {stopped} test(s) at its time limit; {tail}"
+                    verdict = "HUNG"
                 elif " failed=0 " in tail:
                     # No test failed: the defect did not compile. It is caught, but by the
                     # compiler, and says nothing about the tests.
@@ -331,18 +376,20 @@ def main():
                 stop_with_descendants(run.pid)
                 run.communicate()
                 tail = f"no end within {TIME_LIMIT_SECONDS} s"
-                verdict = "caught"
+                verdict = "HUNG"
             if verdict == "caught":
                 caught += 1
             elif verdict == "refused":
                 refused += 1
+            elif verdict == "HUNG":
+                hung += 1
             else:
                 survived += 1
             print(f"{verdict:9}  {name}  [{tail}]", flush=True)
-    print(f"\n{caught} caught by a test, {refused} refused by the compiler, {survived} survived, {unplanted} not planted")
+    print(f"\n{caught} caught by a test, {refused} refused by the compiler, {survived} survived, {hung} hung, {unplanted} not planted")
     if unplanted:
         return 2
-    return 1 if survived else 0
+    return 1 if survived or hung else 0
 
 
 if __name__ == "__main__":

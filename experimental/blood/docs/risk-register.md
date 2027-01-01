@@ -2,7 +2,7 @@
 
 What may make this experiment fail or mislead, how likely that looks today, what is done
 about it, and what would show that the risk has come true. Reviewed at the end of each
-milestone. Last review: end of milestone 1.
+milestone or phase. Last review: end of phase A0.
 
 Likelihood and impact are each low, medium or high. Evidence is in
 [feasibility.md](feasibility.md) unless another place is named.
@@ -15,25 +15,36 @@ Blood is pre-alpha. Version 0.0.29 came out on the day milestone 1 was finished 
 
 - Likelihood high, impact medium.
 - **Done about it:** the version is pinned in `package.blood`; `scripts/build.sh` refuses
-  another; experiments lock their packages by commit and hash. An upgrade is a decision of
-  its own, made between milestones, and is accepted only when the whole suite, the mutation
+  another; experiments lock their packages by commit and hash. The project owner has
+  decided that 0.0.28 stays unless a blocker is demonstrated
+  ([decisions/0012](decisions/0012-owner-decisions-for-beta.md)). An upgrade is a change of
+  its own, made between phases, and is accepted only when the whole suite, the mutation
   check and both comparisons pass again.
 - **Would show as:** a build or a test that fails after an upgrade; a changed help page
   (the tests hold it byte for byte).
 
 ### R2. A test passes on the simulated host and the real program is wrong
 
-The simulated clock stands still while code runs. A test can therefore prove what the loop
-does with a reply that arrives at a given nanosecond, and cannot prove that the clock is read
-at the right place between two system calls, or what a real kernel does.
+The simulated clock stands still while code runs, and the simulated socket takes every write
+whole. Left alone, a test on it can prove what the loop does with a reply that arrives at a
+given nanosecond, and cannot prove that the clock is read at the right place between two
+system calls, or what the loop does when a real kernel behaves less kindly.
 
 - Likelihood medium, impact high: this is the measurement itself.
 - **Done about it:** `scripts/compare-probe.py` runs the real program against a real socket
   and compares what the server saw and what was reported with the reference, in ten server
-  behaviours. The position of the two clock readings is a review item (see the handoff).
-- **Still missing:** a comparison against a real NFS server over a real network, and a run
-  under CPU pressure. Both are planned for milestone 2, when there is a full prober to
-  compare.
+  behaviours. Since phase A0, test layers make the simulated host take time over a write and
+  a read, refuse a write in part or whole, and come back late from a wait, so the place of
+  each clock reading and the handling of a partial write are tested
+  ([decisions/0005](decisions/0005-effects-and-simulation.md)). What a real kernel does
+  with a full send buffer was observed once (`experiments/sendfull.blood`).
+- **Phase A0 showed the risk is real, twice.** Milestone 1 had no test for a partial write,
+  none for the place of the clock readings, and a wrong figure for the size of the ledger;
+  all of its tests passed. Phase A0's own first correction of that figure was wrong again,
+  with tests that agreed: on the simulated host no time passes between a clock reading and a
+  write, and the worst case needs a stall exactly there.
+- **Still missing:** a comparison against a real NFS server over a real network (phase D3,
+  with the owner's endpoints), and a run under CPU pressure (phase D2).
 - **Would show as:** latencies that differ from the reference's by more than the stated
   tolerance on the same server.
 
@@ -70,8 +81,11 @@ on an older system. The compiler has a musl target, but it needs a musl sysroot 
 machine does not have, and the files that ship with Rust's musl target were not accepted as
 one.
 
-- Likelihood medium, impact high for publication (milestone 6 and 7), none before.
-- **Done about it:** recorded with the exact error in feasibility.
+- Likelihood medium, impact medium for publication (phase D4), none before.
+- **Done about it:** recorded with the exact error in feasibility. **Accepted by the project
+  owner for the beta**: dynamic linking against glibc is acceptable, a static musl build is
+  wanted and does not block it ([decisions/0012](decisions/0012-owner-decisions-for-beta.md)).
+  Phase D4 tests the build on each distribution it claims.
 - **Would show as:** `scripts/build.sh` output failing to start on an older distribution.
 
 ### R6. `TCP_USER_TIMEOUT` needs the foreign-call service
@@ -81,8 +95,9 @@ The standard library sets no socket option that it does not already know.
 - Likelihood certain if the option is kept, impact low: one call of `std.os.set_option`
   under the `std.os.Libc` service, shown to work in `experiments/tcp.blood`. It needs
   `ffi: Ffi {}` in the manifest, and no C code of our own.
-- **Done about it:** [decisions/0009](decisions/0009-tcp-user-timeout.md), proposed for
-  milestone 2 with the conditions the brief sets for foreign code.
+- **Done about it:** [decisions/0009](decisions/0009-tcp-user-timeout.md). The project owner
+  has approved the approach: a narrowly scoped foreign-call permission is acceptable and
+  must be documented. Phase A2 implements it.
 
 ### R7. The summary's percentiles cannot match to the last digit
 
@@ -118,8 +133,14 @@ Both were written by the same implementer from the same reading of the reference
 - Likelihood medium, impact high.
 - **Done about it:** expected values come from the RFCs and from the reference's observed
   output, not from this code; 439 vectors come from the reference's own RPC functions; the
-  whole program is compared with the reference; 92 planted defects must each fail a test;
-  and the work stops for an independent review after each milestone.
+  whole program is compared with the reference; 106 planted defects must each fail a test;
+  and the work stops for an independent review after each phase.
+- **It has come true once.** Phase A0 found that a probe lost without a connection was never
+  counted as a late send, where the reference counts those the client was too far behind to
+  send. Milestone 1 had read the reference's rule for the common case and missed the other,
+  the tests repeated the misreading, and the comparison with the reference did not reach
+  the case (it needs a stalled client and a lost connection together). It was found by
+  reading the reference again, function by function, for the review questions.
 - **Would show as:** a review finding that no test catches. Each such finding gets a test
   before a fix.
 
@@ -133,11 +154,14 @@ produces (`as_the_reference_says`). A new library version can change that text.
 
 ### R12. Performance on the development machine says little
 
-It is a virtual machine with two CPUs, and during this milestone one of them was fully used
-by an unrelated process. Tail latencies and wake-up lateness are noisy.
+It is a virtual machine with two CPUs, and during milestone 1 and phase A0 one of them was
+fully used by an unrelated process. Tail latencies and wake-up lateness are noisy.
 
 - **Done about it:** no performance claim is made. Numbers are reported with the machine's
-  state. Milestone 6 needs a quiet machine with more cores.
+  state. The timing checks of the comparison come in two sets, one that holds on a busy
+  machine and a strict one for an idle machine
+  ([decisions/0010](decisions/0010-differential-testing.md)). Phase D2 needs a quiet machine
+  with more cores, and takes no timing figure from this one as evidence.
 
 ### R13. A trap ends the program
 
@@ -150,6 +174,20 @@ wrong arithmetic, and it is also a way for a rare input to stop a long-running m
   of `prober_tests` run the loop through 300 schedules of delays, stalls and hang-ups.
 - **Would show as:** exit status 101. `experiments/tcp.blood` shows one (a disposable
   program that traps on a fragmented reply); the product's assembler has tests for it.
+
+### R14. A check is loosened until it passes
+
+A timing check that fails on a busy machine invites a wider tolerance, and a wider tolerance
+can stop seeing the defect the check was written for.
+
+- Likelihood medium, impact high. **It has come true once:** milestone 1 replaced two checks
+  on single measurements by middle values, which no longer saw a timetable that slips once
+  by a whole interval.
+- **Done about it:** the comparison's timetable checks have a self-test on made-up defects
+  (`compare-probe.py --self-test`, part of `scripts/validate.sh`), so what a check can and
+  cannot see is shown and not assumed. The original checks are kept as strict checks and
+  their results are counted for each program in every run.
+- **Would show as:** a self-test case that is judged wrong after a change to a tolerance.
 
 ## Closed in milestone 0 or 1
 
@@ -164,3 +202,10 @@ wrong arithmetic, and it is also a way for a rare input to stop a long-running m
 | The JSON schema cannot be reproduced | `@derive(std.Json)` writes the reference's line byte for byte (`experiments/json_tests.blood`) |
 | The command line cannot be reproduced | 33 of 36 compared command lines are byte-identical; the other three are listed |
 | No native terminal library | `terminal` resolves offline at the pinned version (`experiments/term`) |
+
+## Closed in phase A0
+
+| Risk | How it was closed |
+| --- | --- |
+| A loop that waits without time passing never ends on the simulated clock, and the suite hangs | A watchdog in the tests' world stops the test within seconds; a run that hangs fails the mutation check ([decisions/0013](decisions/0013-liveness-watchdog.md)) |
+| The ledger's ring could grow beyond its documented size | It did: the documented size was too small, twice. The bound for a client held up anywhere is derived, documented and tested three ways ([decisions/0007](decisions/0007-flight-ledger.md)). Whether the argument is sound is a question for the review |

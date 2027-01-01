@@ -1,0 +1,70 @@
+/// A watchdog for tests on the simulated clock.
+///
+/// On the simulated clock, time moves only while the program waits: a wait ends at its deadline
+/// or at the next delivery, and a wait of zero nanoseconds ends where it began. A loop that is
+/// wrong about what it waits for can therefore wait again and again at one instant and never
+/// end. On a real clock the same loop would spin for a moment and go on, so the defect is real
+/// but small; on the simulated clock it used to cost the test runner's whole time limit, and
+/// the failure said nothing of the cause.
+///
+/// These layers sit between the program and the simulated host and count the waits and sleeps
+/// in a row during which the clock did not move. A correct loop makes a few at most: it reads
+/// what arrived, sends what is due, and then waits for a later moment. At `LIMIT` the test
+/// stops at once.
+///
+/// A test gets the watchdog by providing `WatchedPoll` and `WatchedClock` above the simulated
+/// host; see `World` in `prober_tests.blood`.
+///
+/// The failure is a trap, `requires_violation` at `the_clock_moved` below, and not an assertion
+/// with a sentence: the poller and the clock are services that parallel workers may call, and a
+/// layer of such a service cannot ask for the test's assertions. The backtrace that comes with
+/// the trap names the loop that was waiting.
+namespace nfspulse.watch
+
+/// Waits in a row that may end at the instant they began before the test fails. A read takes
+/// every reply that has arrived, so a correct loop needs two or three waits at one instant, not
+/// sixty-four.
+pub const LIMIT: u64 = 64
+
+priv struct Stillness {
+    /// Waits in a row during which the clock did not move.
+    times: u64
+}
+
+/// Notes a wait that began at `before_ns` and ended at `after_ns`, and says how many waits in a
+/// row, this one included, did not move the clock.
+priv fn Stillness.note(mut s: Stillness, before_ns: u64, after_ns: u64) -> u64 {
+    if after_ns > before_ns { s.times = 0 } else { s.times += 1 }
+    s.times
+}
+
+/// Stops the test when it is called for the `LIMIT`th wait in a row that did not move the clock:
+/// the loop under test is waiting for something that is already due, and would do so for ever.
+priv fn the_clock_moved(still_waits: u64) requires still_waits < LIMIT {}
+
+/// The poller, with a count of the waits that end where they began.
+pub layer WatchedPoll: std.sys.Poll needs { std.sys.Poll, std.sim.ClockCtrl } {
+    let still: std.sync.Shared<std.sync.Mutex<Stillness>> = std.sync.Shared.new_mutex<Stillness>(Stillness { times: 0 })
+
+    fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
+        let before_ns = std.sim.ClockCtrl.peek_ns()
+        let ready = std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+        let after_ns = std.sim.ClockCtrl.peek_ns()
+        the_clock_moved(std.sync.Shared.with_mutex<Stillness, u64>(still, |mut s: Stillness| -> u64 { s.note(before_ns, after_ns) }))
+        ready
+    }
+    ..
+}
+
+/// The clock, with a count of the sleeps that end where they began.
+pub layer WatchedClock: std.sys.Clock needs { std.sys.Clock, std.sim.ClockCtrl } {
+    let still: std.sync.Shared<std.sync.Mutex<Stillness>> = std.sync.Shared.new_mutex<Stillness>(Stillness { times: 0 })
+
+    fn sleep(d: std.time.Duration) {
+        let before_ns = std.sim.ClockCtrl.peek_ns()
+        std.sys.Clock.sleep(d)
+        let after_ns = std.sim.ClockCtrl.peek_ns()
+        the_clock_moved(std.sync.Shared.with_mutex<Stillness, u64>(still, |mut s: Stillness| -> u64 { s.note(before_ns, after_ns) }))
+    }
+    ..
+}

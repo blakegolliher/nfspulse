@@ -524,6 +524,65 @@ test "a record of exactly the maximum size is accepted" {
     assert next_owned(mut a)? == .Some(data)
 }
 
+test "empty fragments without end make no record and are not kept" {
+    // A fragment of no bytes that is not the last (RFC 5531 section 11) is legal and says
+    // nothing. A server that sends only such fragments must not fill the client's memory.
+    let a = Assembler.new()
+    let marks: Vec<u8> = Vec.filled(4 * 4096, 0)
+    for _ in 0..50 {
+        a.extend(marks)
+        assert next_owned(mut a)? == .None
+        assert a.buffered() == 0
+    }
+    // The record they belong to is still in step: its last fragment completes it.
+    a.extend(last_fragment([9]))
+    assert next_owned(mut a)? == .Some([9])
+}
+
+test "what the assembler holds stays within one record and one read, however long the stream" {
+    // Records of the largest size, each cut into fragments of unequal sizes, arrive in reads of
+    // 16,384 bytes, and the caller takes out every complete record after every read, as the
+    // prober does.
+    //
+    // After that, what is left is less than one fragment with its mark, and the fragments of
+    // the same record that came before it: together less than a record and a mark. A read
+    // adds its own size at most. Nothing else may pile up, or a long run would.
+    let read_size = 16384u64
+    let sizes: [u64; 5] = [1, 4096, 7, 30000, 0]
+    let stream = std.bytes.Bytes.new()
+    let records = 12u64
+    for _ in 0..records {
+        let left = MAX_RECORD_SIZE
+        for size in sizes {
+            let piece: Vec<u8> = Vec.filled(size, 0x5a)
+            stream.push_bytes(earlier_fragment(piece))
+            left -= size
+        }
+        let rest: Vec<u8> = Vec.filled(left, 0x5a)
+        stream.push_bytes(last_fragment(rest))
+    }
+
+    let a = Assembler.new()
+    let seen = 0u64
+    let at = 0u64
+    for _ in 0..(stream.len() / read_size + 1) {
+        let end = std.num.min(at + read_size, stream.len())
+        a.extend(stream.view_range(at, end))
+        at = end
+        assert a.buffered() < MAX_RECORD_SIZE + RECORD_MARK_SIZE + read_size
+        // One read completes two records at most here, so three calls empty the assembler.
+        for _ in 0..3 {
+            let .Some(record) = next_owned(mut a)? else { break }
+            assert record.len() == MAX_RECORD_SIZE
+            seen += 1
+        }
+        assert a.buffered() < MAX_RECORD_SIZE + RECORD_MARK_SIZE
+    }
+    assert at == stream.len()
+    assert seen == records
+    assert a.buffered() == 0
+}
+
 test "fragments that add up to an oversized record are refused" {
     let half: Vec<u8> = Vec.filled(MAX_RECORD_SIZE / 2, 0)
     let a = Assembler.new()

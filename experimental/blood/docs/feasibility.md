@@ -110,6 +110,26 @@ the summary when interrupted" can be done natively, inside the same wait as the 
 source port (40123), connected to the fake server, and the kernel reported that port. A port
 below 1024 needs root or `CAP_NET_BIND_SERVICE`, as for the reference; that part was not run.
 
+### A write to a full send buffer (`sendfull.blood`, phase A0)
+
+The prober writes each call with one write on a non-blocking socket and ends the connection
+if the socket takes less than the whole call. The tests show that on the simulated host,
+where a test layer decides what a write reports. What a real socket reports was the open
+half. The experiment listens on loopback, connects, never reads, and writes NULL calls of
+44 bytes until one is not taken whole. Three runs in a row on this machine (Linux 5.14; an
+earlier run had a write that took 32 of 44 bytes):
+
+```
+after 60231 whole calls, a write took 16 of 44 bytes; the next write failed with "Resource temporarily unavailable" (kind: WouldBlock)
+after 60476 whole calls, a write took 16 of 44 bytes; the next write failed with "Resource temporarily unavailable" (kind: WouldBlock)
+after 60627 whole calls, a write took 16 of 44 bytes; the next write failed with "Resource temporarily unavailable" (kind: WouldBlock)
+```
+
+So both cases the prober provides for do happen: a count below the length, and then a
+failure of kind `WouldBlock`. `std.sys.Net.send_from` passes both on as they are, and does
+not wait or retry on its own. About 2.6 MB of calls fit in the two buffers of a loopback
+connection first, which is why no comparison with a fake server had ever met the case.
+
 ### The terminal package (`term/`)
 
 A package of its own that depends on `terminal` with `source: .Blood`. `blood pkg lock

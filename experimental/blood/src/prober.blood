@@ -164,7 +164,7 @@ pub fn probe(move fd: std.os.Fd, plan: Plan, first_xid: u32, mut samples: Vec<Sa
     let timetable = nfspulse.schedule.Timetable { first_offset_ns: 0, interval_ns: plan.interval_ns, limit: .Some(plan.count) }
     let schedule = nfspulse.schedule.Schedule.new(timetable, plan.start_ns)
     let loss = converse(move fd, mut schedule, plan.timeout_ns, first_xid, mut samples)
-    if loss.is_some() { lose_what_is_left(mut schedule, mut samples) }
+    if loss.is_some() { lose_what_is_left(mut schedule, plan.timeout_ns, mut samples) }
     loss
 }
 
@@ -176,7 +176,7 @@ pub fn probe_without_link(plan: Plan, mut samples: Vec<Sample>)
 {
     let timetable = nfspulse.schedule.Timetable { first_offset_ns: 0, interval_ns: plan.interval_ns, limit: .Some(plan.count) }
     let schedule = nfspulse.schedule.Schedule.new(timetable, plan.start_ns)
-    lose_what_is_left(mut schedule, mut samples)
+    lose_what_is_left(mut schedule, plan.timeout_ns, mut samples)
 }
 
 /// What the prober keeps for one connection.
@@ -384,14 +384,18 @@ priv fn lost(flight: nfspulse.flights.Flight) -> Sample {
 
 /// Reports every slot left in `schedule` as a lost probe at the moment it comes due. The
 /// endpoint failed to answer at that moment, so the probe counts.
-priv fn lose_what_is_left(mut schedule: nfspulse.schedule.Schedule, mut samples: Vec<Sample>) needs { std.sys.Clock } {
+priv fn lose_what_is_left(mut schedule: nfspulse.schedule.Schedule, timeout_ns: u64, mut samples: Vec<Sample>) needs { std.sys.Clock } {
     loop {
         let now_ns = std.sys.Clock.now()
         loop {
             let .Some(slot) = schedule.take_due(now_ns) else { break }
-            // A request that was never written was not written late either. A late send says
-            // that the client is struggling, and this loss is not the client's doing.
-            samples.push(Sample { slot: slot.number, scheduled_ns: slot.offset_ns, sent_late: false, outcome: .Lost })
+            // A request that was never written was not written late either: a late send says
+            // that the client is struggling, and the loss of a probe for want of a connection is
+            // not the client's doing. It is different for a slot that the client is too far
+            // behind to serve. That probe would not have left with a connection either, which
+            // is the client's doing, so it is a late send here as it is there.
+            let sent_late = is_too_late_to_send(slot.due_ns, now_ns, timeout_ns)
+            samples.push(Sample { slot: slot.number, scheduled_ns: slot.offset_ns, sent_late, outcome: .Lost })
             continue
         }
         let .Some(next) = schedule.next_slot() else { break }

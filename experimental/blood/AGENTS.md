@@ -1,7 +1,13 @@
 # Rules for working in `experimental/blood`
 
-For anyone, human or agent, who changes this directory. The project brief is the authority;
+For anyone, human or agent, who changes this directory. The project briefs are the authority;
 this file is the short form to keep at hand.
+
+There are three roles. The implementation engineer writes the code and the tests. An
+independent reviewer reviews each phase. The project owner approves every move to the next
+phase, every departure from a recorded decision, every real server that is probed, and
+everything that is published. The owner's decisions so far are in
+[docs/decisions/0012](docs/decisions/0012-owner-decisions-for-beta.md).
 
 ## What this is
 
@@ -67,9 +73,22 @@ The program never mounts a filesystem and never sends an NFS procedure that writ
   test. When a property test fails, the runner looks for a simpler failing input and tries
   other tapes, so a generator that only stops on a lucky number never stops; and a loop that
   runs "until the schedule is finished" runs for ever when the schedule is wrong, where it
-  should fail. The runner does not stop a test that does not end.
+  should fail. The runner does not stop a property test that does not end.
+- A test that runs the program on the simulated host provides the watchdog above it
+  (`nfspulse.watch.WatchedPoll` and `WatchedClock`; see `World` in `prober_tests.blood`). A
+  loop that waits without the clock moving then fails its test in seconds.
+- To make the simulated host misbehave at one moment (a slow read, a write taken in part, a
+  late wake-up), wrap the service in a test layer. Do not add a switch to the program for
+  the test's sake.
+- On the simulated host no time passes between two clock readings unless a wait, a sleep or
+  a test layer makes it pass. A real host can hold the program up anywhere. Before you
+  conclude that something cannot happen, ask whether a stall between two particular lines
+  would make it happen, and write the layer that puts one there.
 - After a change, run `scripts/mutation-check.py` for the files you touched. A defect that
-  survives is a missing test.
+  survives is a missing test. A defect whose verdict is `HUNG` was caught by a time limit
+  and not by a test, and counts as not caught.
+- A tolerance of `scripts/compare-probe.py` is changed together with its self-test
+  (`--self-test`), which shows what the checks can still see.
 
 ## Commands
 
@@ -80,15 +99,25 @@ blood test src/prober_tests.blood  # the tests of one file
 scripts/build-reference.sh         # the Rust reference and the harness, into this directory
 scripts/check-reference-vectors.sh
 scripts/compare-cli.py
-scripts/compare-probe.py           # on an idle machine: it compares times
+scripts/compare-probe.py           # it compares times; add --strict on an idle machine
+scripts/compare-probe.py --self-test
+scripts/ring-bound-search.py       # the ledger's size limit, over every placement of stalls
 scripts/mutation-check.py [NAME]   # all planted defects, or those in files matching NAME
+scripts/validate.sh                # everything above except the mutation check
 ```
 
 `blood` must be on the path: `export PATH="$HOME/.blood/bin:$PATH"`.
 
-## At the end of a milestone
+## At the end of a phase
 
-Run all Blood tests, the Rust baseline tests, and the comparisons. Record the exact commands
-and their results in `docs/validation-mN.md`. Read the whole diff for changes that do not
-belong. Commit, push the `experimental/blood` branch, write the handoff report, and **stop**:
-the next milestone begins after the independent review, not before.
+Run all Blood tests, the Rust baseline tests, the comparisons and the whole mutation check.
+Record the exact commands and their results in `docs/validation-<phase>.md`, with what
+failed and what was not run. Bring `docs/compatibility.md`, `docs/risk-register.md` and
+`docs/milestones.md` up to date. Read the whole diff for changes that do not belong, and
+check that nothing outside this directory changed. Commit, push the `experimental/blood`
+branch, and write the handoff report with the commit and a comparison link against the
+commit of the phase before. Then **stop**: the next phase begins when the independent review
+is done and the owner says so, not before.
+
+No probe is sent to a real NFS server until the owner has named the endpoint and authorized
+it. No failure is injected into real storage without a separate approval.

@@ -167,6 +167,54 @@ what is wanted.
   their own.
 - `blood test` remembers the verdicts of unchanged code (`cached=N` in its last line).
   `BLOOD_NO_VERDICT_CACHE=1` runs everything again.
+- A test file may have a namespace of its own and export layers to the other test files.
+  `watch_tests.blood` does (`namespace nfspulse.watch`); it is compiled for tests only.
+- Tests are in the namespace of the file they test, so they can build its private structs
+  and call its private functions. The tests use that sparingly: to look at the ledger's ring
+  after a run of the loop, for one.
+
+### A test layer that wraps a service
+
+A layer can stand between the code and the layer beneath it, and change one operation:
+
+```blood
+priv layer SlowSocket(write_ns: u64, read_ns: u64): std.sys.Net needs { std.sys.Net, std.sim.ClockCtrl, std.sim.NetCtrl } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let written = std.sys.Net.send_from(fd, tx, from)?   // the layer beneath
+        std.sim.Env.advance_ns(write_ns)
+        written
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let count = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        std.sim.Env.advance_ns(read_ns)
+        count
+    }
+    ..                                                       // every other operation passes through
+}
+```
+
+`provide { SlowSocket(5 * MS, 200_000) } { ... }` around the code under test puts it in
+place (`prober_tests.blood`). This is how the tests make the simulated host misbehave at one chosen moment: a
+write that takes time, a write that is taken in part, a wait that comes back late. It is
+the most useful thing phase A0 learned about Blood, and the reason those cases need no
+change to the program.
+
+- Such a layer takes value parameters, as above.
+- It can keep state between calls: `let count: std.sync.Shared<std.sync.Mutex<T>> =
+  std.sync.Shared.new_mutex<T>(start)` in the layer, and
+  `std.sync.Shared.with_mutex<T, R>(count, |mut c: T| -> R { ... })` in an operation.
+- It can be part of a composite layer:
+  `priv layer World = { std.sim.SimClockStore, ..., nfspulse.watch.WatchedPoll }`.
+- Wrapping layers nest, also two of the same service: inside
+  `provide { Stall(a, b) } { provide { TwoStalls(c, d, e, f) } { ... } }` a wait goes through
+  `TwoStalls`, then `Stall`, then the world beneath.
+
+One caution that cost this phase a wrong conclusion. On the simulated host time passes only
+where something makes it pass: in a wait, a sleep, or a layer like the one above. Code
+between two clock readings takes no time at all, so a property that holds there may not hold
+on a real host, where the processor can be taken away anywhere. A bound on the ledger's size
+was derived and tested on that host, and was too small; the test that found the rest holds
+the client up between two writes (`StalledWrite`).
 
 ### The command line and JSON are derived
 
@@ -234,6 +282,35 @@ Each of these cost a failed build or a failed test.
   `blood pkg lock`. With the toolchain installed, `blood pkg lock --offline` resolves them
   without the network.
 
+**Layers** (phase A0)
+
+- A layer of a service that parallel workers may call (`Poll`, `Clock`, `Net`) cannot ask
+  for `std.test.Asserts` (`layer_service_mismatch`). To fail a test from inside such a
+  layer, call a function with a contract that the bad state breaks:
+  `priv fn the_clock_moved(still_waits: u64) requires still_waits < LIMIT {}`. The test ends
+  with `blood trap: requires_violation` and a backtrace.
+- A function that is not an entry point may `provide` a wrapping layer only if it holds the
+  service that the layer wraps (`service_wiring`). A test does not hold `std.sys.Poll`, so a
+  helper called from a test cannot provide a world that wraps the poller. Provide the world
+  in the test itself, and let the helper name the services in its `needs`.
+- `std.sim.ClockCtrl.set_step(ns)` makes every reading of the clock advance it by `ns`;
+  `peek_ns()` reads without advancing. With a step, two readings are never equal, which
+  shows whether code reads the clock once or twice.
+- On the simulated clock a sleep of zero and a poll with a timeout of zero end where they
+  began. A loop that is wrong about what it waits for spins there for ever; the tests'
+  watchdog is for that ([decisions/0013](decisions/0013-liveness-watchdog.md)).
+
+**Types and values, continued**
+
+- `u64` has no `abs_diff`. Compare both ways round.
+- A value used in `assert x == .Some(value)` is moved by it. Build it again to use it after.
+- `std.bytes.Bytes.consume(n)` moves what is left to the front and keeps the capacity, so a
+  buffer that is filled and consumed in turn does not grow with the length of the stream.
+  `Bytes` has no way to ask for its capacity.
+- `std.sys.IoError` has a `kind` (`.WouldBlock`, `.BrokenPipe`, `.TimedOut`, ...) whose
+  `message()` is the C library's sentence without a number: `"Broken pipe"`,
+  `"Resource temporarily unavailable"`.
+
 **The tools**
 
 - `blood build ENTRY -o PATH` prints a linker warning about `-z nopack-relative-relocs` on
@@ -241,6 +318,11 @@ Each of these cost a failed build or a failed test.
 - A property test that loops for ever was not stopped by the runner, with or without
   `BLOOD_TEST_TIMEOUT_MS=5000` (observed with a generator that never ended on a shrunk tape).
   `scripts/mutation-check.py` therefore applies a time limit of its own.
+- A native test that does not end is stopped by the runner after 30 seconds
+  (`case timed out after 30000 ms`). The message says nothing about where the test was
+  stuck, and each such test costs its 30 seconds.
+- `@budget(max_steps: N)` on a function traps after N steps (`step_budget_exceeded`). Not
+  used here: it needs a number for each test.
 - `blood test --release` runs the tests as an optimized build.
 
 ## Part 3: what we chose not to use

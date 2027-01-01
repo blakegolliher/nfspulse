@@ -1,0 +1,65 @@
+# 0012. The project owner's decisions for the road to a beta
+
+State: decided by the project owner on 2026-12-31, with the brief "Road to Beta".
+
+## Problem
+
+Milestones 0 and 1 ended with questions that were the owner's to answer: how exact the
+command line's wording must be, whether the statistics must reproduce the reference's
+histogram, how endpoints are to run side by side, whether the foreign-call service may be
+used for one socket option, which toolchain, whether real servers may be probed, and how the
+program is to be linked. The handoff of those milestones listed them. This record keeps the
+answers in one place, and says which earlier records they change.
+
+## Relevant Rust implementation
+
+Each answer refers to a behaviour of the reference that an earlier record describes:
+[0001](0001-toolchain.md), [0008](0008-concurrency-model.md),
+[0009](0009-tcp-user-timeout.md), [0011](0011-command-line.md), and the statistics section of
+[architecture.md](../architecture.md).
+
+## Blood-native alternatives
+
+They are in the earlier records. This record adds none.
+
+## Selected approach
+
+| No. | Decision | Changes |
+| --- | --- | --- |
+| 1 | Small differences in the wording of command-line errors are acceptable, if the meaning, the validation and the exit status are the same. | Closes the open question of 0011. The three known differences stay. |
+| 2 | Rust's `(os error N)` after an operating-system reason is not required. | Notes on standard error keep the reason without the number ([compatibility.md](../compatibility.md)). |
+| 3 | Whole-run statistics are kept in bounded memory: a histogram in idiomatic Blood with an accuracy that is documented and equivalent to the reference's. Percentiles over the live window stay exact. | Replaces milestone 1's list of every sample. Phase B2. The limit of 1,000,000 probes goes when this is done. |
+| 4 | One reactor for all endpoints is to be evaluated by explicit feasibility tests, and adopted only if endpoints stay independent and measurements stay accurate. | 0008 stays proposed until phase A1 has measured it at 1, 8, 32 and 100 endpoints. |
+| 5 | `TCP_USER_TIMEOUT` is to be set through Blood's native interface to the operating system where possible. A narrowly scoped foreign-call permission is acceptable and must be documented. | 0009's approach is approved. Phase A2 implements it and documents the permission. |
+| 6 | Blood stays at 0.0.28 unless a demonstrated blocker needs a newer release. An upgrade is isolated, justified and followed by the whole regression suite. | Confirms 0001. |
+| 7 | Validation against real NFS servers is part of the beta plan. The owner names the lab endpoints and authorizes the probing first. | Phase D3. Nothing is sent to a real server before that. |
+| 8 | Dynamic linking against glibc is acceptable for the experimental beta. A static musl build is wanted and does not block the beta. | Risk R5 is accepted with that limitation. |
+| 9 | Blood's own packages, effects, ownership, testing and concurrency are used where they bring a real benefit. No major part of the application is written in another language. | Confirms the direction of 0003 to 0005. |
+
+## Reasoning
+
+The owner's. Where the brief gives a reason it is in the decision itself: a condition for
+the wording (1), for the reactor (4), for the foreign-call permission (5), for an upgrade (6)
+and for real servers (7).
+
+## Tradeoffs
+
+- 1 and 2: a script that matched the reference's error text word for word would not match
+  this program's. The exit status and the meaning are the same.
+- 3: percentiles of a whole run are exact to the histogram's resolution and no further, as
+  they are in the reference.
+- 8: the beta needs a glibc at least as new as the one it was built against.
+
+## Evidence
+
+The brief "Road to Beta", section "Resolved architectural decisions". The brief is the
+owner's and is not in the repository.
+
+## Known limitations
+
+None of these decisions is implemented by this record. Each names the phase that does it.
+
+## Conditions to revisit
+
+Each decision is the owner's to change. Decision 4 is revisited by design at the end of
+phase A1, and decision 6 whenever a blocker in 0.0.28 is demonstrated.

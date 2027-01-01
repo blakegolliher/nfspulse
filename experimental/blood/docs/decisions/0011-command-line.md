@@ -1,6 +1,6 @@
 # 0011. The command line with Blood's `cli`, made to print the reference's words
 
-State: accepted. One question is open for the project owner (the last section).
+State: accepted. The question that was open is closed (the last section).
 
 ## Problem
 
@@ -79,10 +79,8 @@ added to the script.
 
 ## Conditions to revisit
 
-**Open question for the project owner:** are these three to be made identical? Each can be,
-with more text editing of the kind described above (and for the first, a check before
-parsing). The implementer's recommendation is to leave them: the exit status is the same,
-the messages are correct and arguably clearer, and each fix adds fragile code. If scripts
-are known to match on these texts, that changes the answer.
+**Closed by the project owner** ([0012](0012-owner-decisions-for-beta.md), decision 1): small
+differences in the wording of errors are acceptable if the meaning, the validation and the
+exit status are the same. The three stay as they are.
 
 Also revisit when the toolchain is upgraded, since the library's wording may change.

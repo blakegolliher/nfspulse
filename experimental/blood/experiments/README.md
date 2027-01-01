@@ -1,7 +1,8 @@
-# Feasibility experiments (milestone 0)
+# Feasibility experiments
 
-Disposable programs and tests. Each answers one question about Blood 0.0.28 that the design
-of the product depended on. Nothing here is part of the product, and nothing in the product
+Disposable programs and tests. Each answers one question about Blood 0.0.28, or about what
+Linux does through it, that the design of the product depended on. Most are from milestone
+0; `sendfull.blood` is from phase A0. Nothing here is part of the product, and nothing in the product
 depends on anything here. What they showed is written up in
 [../docs/feasibility.md](../docs/feasibility.md).
 
@@ -22,6 +23,7 @@ All commands run from this directory, with `blood` on the path
 | `json_tests.blood` | Does `@derive(std.Json)` write the reference's JSON line, with a key that is absent in one case and `null` in another? | `blood test json_tests.blood` |
 | `signals.blood` | Can Ctrl-C and SIGTERM arrive as events in the same wait as the sockets? | `blood build exp.signals.main -o build/signals`, run it, and send the signal |
 | `bind.blood` | Can a client socket be bound to a chosen source port before it connects? | `blood run exp.bind.main -- SERVER_PORT SOURCE_PORT` |
+| `sendfull.blood` | What does a write report when the peer has stopped reading and the send buffer is full? | `blood run exp.sendfull.main` |
 | `term/` | Does the native terminal package resolve at the pinned version, and can a graph be drawn cell by cell and read back without a terminal? | `cd term && blood test` |
 
 ## Known rough edges

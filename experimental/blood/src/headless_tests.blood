@@ -74,8 +74,13 @@ test "a name that does not resolve fails with the reference's advice" {
 }
 
 /// A simulated clock, network and poller, a name table and a process of the test's own, with
-/// what the run prints kept for the test to read.
-priv layer World = { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Stdio.Capture }
+/// what the run prints kept for the test to read, and the watchdog of `nfspulse.watch`, which
+/// fails a test whose run waits without the clock moving.
+priv layer World = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+    std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Stdio.Capture,
+    nfspulse.watch.WatchedPoll, nfspulse.watch.WatchedClock,
+}
 
 test "a run against a port where nothing listens loses every probe, says why, and still prints its summary" {
     provide { World } {

@@ -54,9 +54,28 @@ Tolerances are constants at the top of `compare-probe.py`, each with its reason:
 | Counts (probes, lost, errors, calls at the server) | exact | they do not depend on timing in these scenarios |
 | Middle time between calls at the server | 0.5 ms around the interval | several times what either program needs; far below what waiting for replies would add |
 | Middle time between calls half a run apart | 1 ms around half the count × the interval | an absolute schedule does not drift; a middle value, because one late send moves a single span by milliseconds |
+| Calls that arrive within 3 ms of their slot in the timetable, measured from the most punctual call | at least 85 % | a timetable that slipped puts every later call a whole interval behind, which a middle value does not see |
+| The most punctual of the first five calls, and of the last five | within 3 ms of its slot | the share above does not see a slip within the last 15 % of a run, nor a jump ahead within the first 15 % |
 | Middle latency, one program against the other | 0.3 ms | both on loopback |
 | A latency against the server's own delay (lowest, middle, or 90th percentile; never the highest alone) | from the delay to the delay + 0.8 ms | two trips over loopback and two wake-ups; never below the delay |
 | Probes lost to a 400 ms stall with a 200 ms timeout | 20 ± 2 | where the run's 10 ms grid falls against the stall |
+
+**Ordinary and strict checks.** The checks in the table use statistics that one delayed
+wake-up cannot move, so a correct program passes them on a machine that is doing other work.
+Three sharper checks use single measurements: the one span from the first call to the last
+(3 ms around its ideal), the latest call (at most 3 ms behind its slot), and the highest
+latency of a slow reply. A correct program fails them whenever the machine held it up once.
+Without `--strict` they are run, shown as notes and counted apart for each program; with
+`--strict` they count. They are for an idle machine.
+
+**The checks are themselves checked.** `compare-probe.py --self-test` runs the timetable
+checks on thirteen made-up series of arrival times, each with a known property: calls on
+time, late sends under a timetable that holds, a burst after a stall, a drifting interval, a
+client that waits for each reply, a slot left out at four places of the run, a timetable
+that jumps ahead, an interval counted from the send before, a call sent early, a call
+missing. Each must be judged as it should be. One case is on record as the limit of the
+ordinary checks: a slot left out within the last four calls of a run passes them, and only
+the strict checks see it.
 
 A scenario where the two are known to differ in milestone 1 (the server closes the
 connection; the reference reconnects) is run too, under its own heading, and holds the Blood
@@ -80,7 +99,13 @@ not part of `blood test` for that reason.
 The validation record of milestone 1 has the output of all of it, and the account of two
 checks that were first written on single measurements (a maximum, a span between two sends),
 failed for the reference as often as for the Blood build on a busy machine, and were replaced
-by the statistics in the table above.
+by statistics.
+
+Phase A0 went back over that replacement, because a check changed after it failed deserves
+suspicion. It found that the replacement had lost something: the middle values do not see a
+timetable that slips once by a whole interval. The on-time share in the table above was
+added for that, the two original checks came back as strict checks, and the self-test was
+written. [validation-a0.md](../validation-a0.md) has the account and the counts.
 
 ## Known limitations
 

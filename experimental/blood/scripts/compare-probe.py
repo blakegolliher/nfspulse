@@ -13,10 +13,24 @@ Counts must agree exactly. Times are compared within the tolerances below, which
 down with their reasons. A scenario under "expected to differ" shows a gap of milestone 1 that
 docs/compatibility.md lists; there the Blood build is held to what it documents.
 
-    scripts/compare-probe.py [--runs N] [REFERENCE [BLOOD [FAKENFS]]]
+    scripts/compare-probe.py [--runs N] [--strict] [REFERENCE [BLOOD [FAKENFS]]]
+    scripts/compare-probe.py --self-test
 
-Exit status 0 if every check passed, 1 if not. Run it on a machine that is otherwise idle: the
-times are those of a loopback connection, and a busy CPU shows in them.
+Exit status 0 if every check passed, 1 if not.
+
+There are two sets of timing checks. The ordinary ones use statistics that one delayed wake-up
+cannot move (a median, a share of the calls), so they hold on a machine that is doing other
+work, for a correct program. The strict ones use single measurements (the one span from the
+first call to the last, the highest latency, the latest call): they are sharper, and they fail
+for a correct program whenever the machine held it up once. Without --strict the strict checks
+are run and shown as notes, and counted apart for each program; with --strict they count. Use
+--strict on a machine that is otherwise idle.
+
+--self-test runs the timetable checks on made-up arrival times with known defects (a slot left
+out, a drifting interval, a client that waits for each reply) and says whether each was judged
+as it should be. It needs none of the programs. One of its cases is a defect that the ordinary
+checks are known not to see, a slot left out within the last four calls of a run, so that the
+limit is on record.
 """
 
 import json
@@ -45,6 +59,23 @@ ARRIVAL_MEDIAN_TOLERANCE_MS = 0.5
 # because that one moves by milliseconds when a single send is late, and on a busy machine one
 # is (the reference failed that check as often as the Blood build did).
 DRIFT_TOLERANCE_MS = 1.0
+# How far behind its slot of the timetable a call may arrive and still be "on time", and the
+# share of the calls that must be. A call is measured against the most punctual call of its
+# run, since a program can send late but not early. A timetable that slipped (a slot left out,
+# a restart of the grid) puts every later call a whole interval behind, which this catches
+# unless the slip is within the last few calls; the median checks above do not see a slip at
+# all. On the loaded machine of the development runs, both programs had up to 11 % of their
+# sends more than 1 ms late, and a few per cent more than 3 ms.
+ON_TIME_MS = 3.0
+ON_TIME_SHARE = 0.85
+# The share does not see a slip within the last 15 % of a run, nor a jump ahead within the
+# first 15 %. So the most punctual of the first few calls, and of the last few, must be on time
+# as well. That leaves a slip within the last four calls unseen, and only a stall of more than
+# 40 ms at the very start or end of a run fails it for a correct program.
+# docs/validation-a0.md has how late the latest call was on the development machine.
+EDGE_CALLS = 5
+# Strict: time from the first call to the last, against (count - 1) x interval.
+SPAN_TOLERANCE_MS = 3.0
 # The middle latency of one program against the other's on loopback.
 MEDIAN_DIFFERENCE_TOLERANCE_MS = 0.3
 # What a latency may exceed the server's own delay by: two trips over loopback, two wake-ups.
@@ -88,6 +119,47 @@ def half_span(arrivals):
     if lag < 2:
         return None
     return statistics.median(arrivals[i + lag] - arrivals[i] for i in range(len(arrivals) - lag))
+
+
+def lateness(arrivals):
+    """How far behind its slot each call arrived, in ms, with the most punctual call as zero."""
+    offsets = [at - index * INTERVAL_MS for index, at in enumerate(arrivals)]
+    base = min(offsets)
+    return [offset - base for offset in offsets]
+
+
+def timetable_verdicts(arrivals, count):
+    """Judges the arrival times of one run against the timetable of `count` calls.
+
+    Returns two lists of (passed, sentence): the ordinary checks and the strict ones.
+    """
+    def near(what, value, target, tolerance):
+        passed = value is not None and abs(value - target) <= tolerance
+        shown = "none" if value is None else f"{value:.3f}"
+        return passed, f"{what}: {shown} ms, expected {target:.3f} +/- {tolerance} ms"
+
+    gaps = [b - a for a, b in zip(arrivals, arrivals[1:])]
+    ordinary = [
+        near("middle time between calls at the server", statistics.median(gaps) if gaps else None, INTERVAL_MS, ARRIVAL_MEDIAN_TOLERANCE_MS),
+        near("middle time between calls half a run apart (no drift)", half_span(arrivals), (count // 2) * INTERVAL_MS, DRIFT_TOLERANCE_MS),
+    ]
+    strict = [
+        near("time from the first call to the last", arrivals[-1] - arrivals[0] if len(arrivals) > 1 else None, (count - 1) * INTERVAL_MS, SPAN_TOLERANCE_MS),
+    ]
+    if arrivals:
+        late = lateness(arrivals)
+        on_time = sum(1 for l in late if l <= ON_TIME_MS)
+        share = on_time / len(late)
+        ordinary.append((len(arrivals) == count and share >= ON_TIME_SHARE,
+                         f"{on_time} of {len(late)} calls arrived within {ON_TIME_MS} ms of their slot in the timetable; {count} calls and at least {ON_TIME_SHARE:.0%} of them expected"))
+        first, last = min(late[:EDGE_CALLS]), min(late[-EDGE_CALLS:])
+        ordinary.append((first <= ON_TIME_MS and last <= ON_TIME_MS,
+                         f"the most punctual of the first {EDGE_CALLS} calls arrived {first:.3f} ms behind its slot, and of the last {EDGE_CALLS} {last:.3f} ms; at most {ON_TIME_MS} ms allowed for each"))
+        strict.append((len(arrivals) == count and max(late) <= ON_TIME_MS,
+                       f"the latest of {len(late)} calls arrived {max(late):.3f} ms behind its slot; {count} calls and at most {ON_TIME_MS} ms allowed"))
+    else:
+        ordinary.append((False, "no calls arrived"))
+    return ordinary, strict
 
 
 def one_run(program, fakenfs, server_arguments, client_arguments):
@@ -138,20 +210,35 @@ def one_run(program, fakenfs, server_arguments, client_arguments):
         "gap_off_p99": percentile([abs(g - INTERVAL_MS) for g in gaps], 99) if gaps else None,
         "gap_off_max": max(abs(g - INTERVAL_MS) for g in gaps) if gaps else None,
         "span": arrivals[-1] - arrivals[0] if len(arrivals) > 1 else None,
-        "half_span": half_span(arrivals),
+        "arrivals": arrivals,
+        "late_max": max(lateness(arrivals)) if arrivals else None,
     }
 
 
 class Report:
-    def __init__(self):
+    def __init__(self, strict):
+        self.strict = strict
         self.failures = 0
         self.checks = 0
+        # Strict checks that were run as notes, and how many of them did not hold, by program.
+        self.notes = {"reference": 0, "Blood": 0}
+        self.notes_not_held = {"reference": 0, "Blood": 0}
 
     def check(self, passed, text):
         self.checks += 1
         if not passed:
             self.failures += 1
         print(f"    {'ok  ' if passed else 'FAIL'}  {text}")
+
+    def strict_check(self, passed, text, who):
+        """A check on a single measurement: counted with --strict, shown as a note without."""
+        if self.strict:
+            self.check(passed, f"{who} {text} (strict)")
+            return
+        self.notes[who] += 1
+        if not passed:
+            self.notes_not_held[who] += 1
+        print(f"    note  {who} {text} (strict: {'holds' if passed else 'does not hold'})")
 
     def same(self, what, reference, blood):
         self.check(reference == blood, f"{what}: reference {reference}, Blood {blood}")
@@ -185,8 +272,11 @@ def counts_agree(report, r, count, lost):
 
 def schedule_holds(report, r, count):
     for who in ("reference", "Blood"):
-        report.near("middle time between calls at the server", r[who]["gap_median"], INTERVAL_MS, ARRIVAL_MEDIAN_TOLERANCE_MS, who)
-        report.near("middle time between calls half a run apart (no drift)", r[who]["half_span"], (count // 2) * INTERVAL_MS, DRIFT_TOLERANCE_MS, who)
+        ordinary, strict = timetable_verdicts(r[who]["arrivals"], count)
+        for passed, text in ordinary:
+            report.check(passed, f"{who} {text}")
+        for passed, text in strict:
+            report.strict_check(passed, text, who)
 
 
 def scenario_fast(report, r):
@@ -218,6 +308,9 @@ def scenario_overtaking(report, r):
         # delayed most (by 2 to 11 ms in the runs that led to this note, for both programs).
         report.within("90th percentile (a slow reply)", r[who]["p90"], 25.0, 25.0 * (1 + HISTOGRAM_WIDTH) + OVERHEAD_TOLERANCE_MS, who)
         report.check(r[who]["max"] is not None and r[who]["max"] >= 25.0, f"{who} highest latency {r[who]['max']} ms is not below the server's delay of 25 ms")
+        highest = 25.0 * (1 + HISTOGRAM_WIDTH) + OVERHEAD_TOLERANCE_MS
+        report.strict_check(r[who]["max"] is not None and r[who]["max"] <= highest,
+                            f"highest latency (a slow reply): {r[who]['max']} ms, at most {highest:.3f} ms allowed", who)
 
 
 def scenario_all_lost(report, r):
@@ -294,12 +387,101 @@ EXPECTED_TO_DIFFER = [
 ]
 
 
+def self_test():
+    """Runs the timetable checks on made-up arrival times. True if each case was judged right."""
+    count = 200
+
+    def jitter(index):
+        # Repeatable, between 0 and 0.06 ms: what a loopback connection adds.
+        return ((index * 7919) % 61) / 1000
+
+    def on_time():
+        return [index * INTERVAL_MS + jitter(index) for index in range(count)]
+
+    def with_late_sends():
+        # One send in twenty is 2 to 9 ms late, and the timetable does not bend for it.
+        return [at + (2 + index % 8 if index % 20 == 7 else 0) for index, at in enumerate(on_time())]
+
+    def after_a_stall():
+        # The client is held up for 100 ms: ten calls leave together, the rest on time.
+        return [max(at, 600.0) if 500 <= at < 600 else at for at in on_time()]
+
+    def drifting():
+        # Every interval is 0.03 ms too long.
+        return [index * (INTERVAL_MS + 0.03) + jitter(index) for index in range(count)]
+
+    def waiting_for_replies():
+        # The next call leaves an interval after the reply to the one before, which took 5 ms.
+        return [index * (INTERVAL_MS + 5.0) + jitter(index) for index in range(count)]
+
+    def slot_left_out(at_index):
+        # One slot is skipped, and every call after it is an interval behind.
+        return [at + (INTERVAL_MS if index >= at_index else 0) for index, at in enumerate(on_time())]
+
+    def interval_from_the_send_before():
+        # Each call leaves an interval after the call before it was sent, so that every late
+        # send moves all the later ones.
+        arrivals, at = [], 0.0
+        for index in range(count):
+            arrivals.append(at + jitter(index))
+            at += INTERVAL_MS + (5.0 if index % 20 == 7 else 0.0)
+        return arrivals
+
+    def one_send_early():
+        return [at - (5.0 if index == 50 else 0.0) for index, at in enumerate(on_time())]
+
+    def jump_ahead(at_index):
+        # Two calls leave together, and every call after them is an interval ahead.
+        return [at - (INTERVAL_MS if index >= at_index else 0) for index, at in enumerate(on_time())]
+
+    # (name, arrivals, the ordinary checks must hold, the strict checks must hold)
+    cases = [
+        ("every call on time", on_time(), True, True),
+        ("one send in twenty is late, the timetable holds", with_late_sends(), True, False),
+        ("ten calls leave together after a stall of 100 ms", after_a_stall(), True, False),
+        ("every interval is 0.03 ms too long", drifting(), False, False),
+        ("the client waits for each reply", waiting_for_replies(), False, False),
+        ("a slot is left out a third of the way through", slot_left_out(count // 3), False, False),
+        ("a slot is left out a tenth of the way through", slot_left_out(count // 10), False, False),
+        ("a slot is left out five calls before the end", slot_left_out(count - 5), False, False),
+        # The limit of the ordinary checks: only the strict ones see this.
+        ("a slot is left out two calls before the end", slot_left_out(count - 2), True, False),
+        ("the timetable jumps an interval ahead after ten calls", jump_ahead(10), False, False),
+        ("each interval counts from the send before", interval_from_the_send_before(), False, False),
+        ("one call is sent 5 ms early", one_send_early(), False, False),
+        ("a call is missing", on_time()[:-1], False, False),
+    ]
+    right = True
+    for name, arrivals, ordinary_holds, strict_holds in cases:
+        ordinary, strict = timetable_verdicts(arrivals, count)
+        got_ordinary = all(passed for passed, _ in ordinary)
+        got_strict = all(passed for passed, _ in strict)
+        judged_right = (got_ordinary, got_strict) == (ordinary_holds, strict_holds)
+        right = right and judged_right
+
+        def words(holds):
+            return "hold" if holds else "fail"
+        print(f"{'ok  ' if judged_right else 'WRONG'}  {name}: ordinary checks {words(got_ordinary)} (expected to {words(ordinary_holds)}),"
+              f" strict checks {words(got_strict)} (expected to {words(strict_holds)})")
+        for passed, text in ordinary + strict:
+            if not passed:
+                print(f"          not held: {text}")
+    return right
+
+
 def main():
     arguments = sys.argv[1:]
+    if arguments == ["--self-test"]:
+        return 0 if self_test() else 1
     runs = 1
-    if arguments[:1] == ["--runs"]:
-        runs = int(arguments[1])
-        arguments = arguments[2:]
+    strict = False
+    while arguments[:1] in (["--runs"], ["--strict"]):
+        if arguments[0] == "--strict":
+            strict = True
+            arguments = arguments[1:]
+        else:
+            runs = int(arguments[1])
+            arguments = arguments[2:]
     programs = {
         "reference": arguments[0] if len(arguments) > 0 else os.path.join(HERE, "build/reference/release/nfspulse"),
         "Blood": arguments[1] if len(arguments) > 1 else os.path.join(HERE, "build/nfspulse"),
@@ -310,7 +492,7 @@ def main():
             print(f"{program} is not there; build it first (see README.md)", file=sys.stderr)
             return 1
 
-    report = Report()
+    report = Report(strict)
     for run in range(runs):
         if runs > 1:
             print(f"===== run {run + 1} of {runs} =====")
@@ -324,10 +506,13 @@ def main():
                         return "n/a" if v is None else f"{v:.3f}"
                     print(f"    {who:9} probes {x['probes']} lost {x['lost']} errors {x['errors']} late {x['late']}"
                           f" | ms: min {f(x['min'])} p50 {f(x['p50'])} p90 {f(x['p90'])} p99 {f(x['p99'])} max {f(x['max'])}"
-                          f" | server: {x['null_calls']} NULL calls, gap {f(x['gap_median'])} (off by p99 {f(x['gap_off_p99'])}, max {f(x['gap_off_max'])}), span {f(x['span'])}, {x['connections']} connections")
+                          f" | server: {x['null_calls']} NULL calls, gap {f(x['gap_median'])} (off by p99 {f(x['gap_off_p99'])}, max {f(x['gap_off_max'])}), latest {f(x['late_max'])} behind, span {f(x['span'])}, {x['connections']} connections")
                 check(report, results)
 
     print(f"\n{report.checks} checks, {report.failures} failed")
+    if not strict:
+        print("strict checks, run as notes: "
+              + "; ".join(f"{who}: {report.notes_not_held[who]} of {report.notes[who]} did not hold" for who in ("reference", "Blood")))
     return 1 if report.failures else 0
 
 

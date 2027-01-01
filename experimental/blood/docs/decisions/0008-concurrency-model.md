@@ -1,7 +1,10 @@
 # 0008. One reactor for all endpoints
 
-State: **proposed** for milestone 2. Nothing of it is built. The decision is the project
-owner's, after the review of milestone 1.
+State: **proposed**. Nothing of it is built. The project owner has decided how it is to be
+decided ([0012](0012-owner-decisions-for-beta.md), decision 4): phase A1 builds a narrow
+reactor, measures it at 1, 8, 32 and 100 simulated endpoints, and compares it with
+structured tasks if endpoints do not stay independent. This record is rewritten with those
+measurements.
 
 ## Problem
 

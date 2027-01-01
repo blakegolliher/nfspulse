@@ -12,7 +12,9 @@ State of each feature:
 - **Refused**: the option is parsed as in the reference, and the run then ends with status 1
   and a sentence that names the milestone the feature comes with. Nothing is left out
   silently.
-- **M2** to **M7**: not implemented; comes with that milestone.
+- **M2** to **M7**: not implemented; comes with that milestone of the first plan. The plan
+  since then has phases in their place ([milestones.md](milestones.md)): M2 is phases A1 and
+  A2, M3 is B1, M4 is B2 and B3, M5 is C, M6 and M7 are D.
 
 ## Command line
 
@@ -48,8 +50,9 @@ Blood's `cli` library reads a command line, and `compare-cli.py` lists them as k
 | `--mount-port 5 y` | `the following required arguments were not provided: --export <PATH>`, with a usage line that repeats what was typed | `the argument '--mount-port <PORT>' requires '--export <PATH>'` |
 | `--count 3` (no target) | usage line `nfspulse --count <N> <TARGET>...` | usage line `nfspulse <TARGET>...` |
 
-Whether these three are to be made identical is an open decision; see
-[decisions/0011](decisions/0011-command-line.md).
+The project owner has decided that these three stay: small differences in the wording of
+errors are acceptable when the meaning, the validation and the exit status are the same
+([decisions/0012](decisions/0012-owner-decisions-for-beta.md)).
 
 ## Protocol
 
@@ -73,13 +76,18 @@ Whether these three are to be made identical is an open decision; see
 
 | Rule | State | Evidence |
 | --- | --- | --- |
-| A probe is due at start + n × interval; the schedule never waits for a reply | Same | `schedule_tests`; `compare-probe.py` (time between calls and span of the run, as the server saw them) |
+| A probe is due at start + n × interval; the schedule never waits for a reply | Same | `schedule_tests`; `compare-probe.py` (time between calls, drift over half a run, and the share of calls on their slot, as the server saw them) |
 | Calls overlap when the server is slower than the interval | Same | `prober_tests`; `compare-probe.py` (30 ms replies at a 10 ms interval) |
-| Latency from just before the write to just after the read, monotonic clock | Same | `prober_tests` (exact, simulated); `compare-probe.py` (within 0.3 ms of the reference) |
+| Latency from just before the write to just after the read, monotonic clock | Same | `prober_tests` (exact, simulated, with a write and a read that take time); `compare-probe.py` (within 0.3 ms of the reference) |
+| One clock reading, taken after the read, ends the latency of every reply that the read completed | Same | `prober_tests` (the order of replies within a read changes no latency) |
 | Replies matched by XID; out of order; several in one read; one split over reads | Same | `prober_tests`; `compare-probe.py` |
-| Lost at send time + timeout; a later reply changes nothing; a reply at exactly the deadline counts | Same | `prober_tests` |
+| Lost at send time + timeout; a later reply changes nothing, whether it is an answer or a refusal | Same | `prober_tests` |
+| A reply read at the nanosecond of its deadline counts if it is read before the deadline is looked at, and not otherwise | Same, with the same race | `prober_tests` (both outcomes) |
+| A reply that arrived in time and is read after its deadline is a loss | Same | `prober_tests` |
 | A loss has no latency (`n/a`), never zero | Same | `summary_tests`; `compare-probe.py` |
 | Late send above 1 ms behind schedule; not sent when further behind than the timeout (lost and late) | Same | `prober_tests` |
+| Without a connection a probe is lost and not late, unless the client is further behind than the timeout (lost and late) | Same since phase A0; milestone 1 never counted such a probe as late | `prober_tests` |
+| A call that the socket takes only in part, or not at all, ends the connection; the probe is lost | Same | `prober_tests`; `experiments/sendfull.blood` (a real socket) |
 | Unknown or repeated XID ignored | Same | `prober_tests` |
 | A refused call is an error reply, not an answer | Same | `prober_tests` |
 | Connection lost: calls in flight are lost at once | Same | `prober_tests` |

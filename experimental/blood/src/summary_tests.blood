@@ -125,7 +125,7 @@ test "a count too long for its column is printed in full" {
 }
 
 test "the summary names the run, the endpoint and what this build leaves out" {
-    let text = render("nfs1 (192.0.2.7)", 10, 2000, tally_of_ms([1, 2, 3]))
+    let text = render(10, 2000, [Part { label: "nfs1 (192.0.2.7)", null: tally_of_ms([1, 2, 3]) }])
     let lines = text.split("\n")
     assert lines[0] == "nfspulse summary: NFSv3 over TCP, interval 10 ms, timeout 2000 ms"
     assert lines[1].contains("Experimental Blood build")
@@ -133,6 +133,62 @@ test "the summary names the run, the endpoint and what this build leaves out" {
     assert lines[3] == "nfs1 (192.0.2.7)"
     assert lines[4] == heading()
     assert lines[5] == "  null             3       0       0       0     1.000     2.000     3.000     3.000       n/a     3.000"
+    assert lines[6] == ""
+    assert lines[7] == "Latencies are in milliseconds and cover answered probes only."
     assert text.contains("no handshake probe yet")
     assert text.ends_with("histogram.\n")
+}
+
+test "every endpoint has its table, in the order given, with a blank line before each" {
+    // The shape of the reference's summary: a title, and for each endpoint a blank line, its
+    // label, the heading and its rows. Then a blank line and the explanation.
+    let text = render(100, 2000, [
+        Part { label: "192.0.2.7", null: tally_of_ms([1, 2, 3]) },
+        Part { label: "nfs2.example (192.0.2.8)", null: tally_of_ms([]) },
+        Part { label: "2001:db8::7", null: tally_of_ms([5]) },
+    ])
+    let lines = text.split("\n")
+    assert lines[2] == ""
+    assert lines[3] == "192.0.2.7"
+    assert lines[4] == heading()
+    assert lines[5].starts_with("  null             3       0")
+    assert lines[6] == ""
+    assert lines[7] == "nfs2.example (192.0.2.8)"
+    assert lines[8] == heading()
+    assert lines[9] == "  null             0       0       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
+    assert lines[10] == ""
+    assert lines[11] == "2001:db8::7"
+    assert lines[12] == heading()
+    assert lines[13].starts_with("  null             1       0")
+    assert lines[14] == ""
+    assert lines[15].starts_with("Latencies are in milliseconds")
+    // Six lines of explanation, and the text ends with the end of the last one.
+    assert lines.len() == 22
+    assert lines[21] == ""
+}
+
+test "no line of the explanation is longer than 80 columns" {
+    let text = render(100, 2000, [])
+    let lines = text.split("\n")
+    for position in 3..lines.len() { assert lines[position].len() <= 80 }
+}
+
+test "samples counted one by one come to the same as samples counted together, whatever their order" {
+    let counting = Counting.new()
+    let samples: Vec<nfspulse.prober.Sample> = []
+    for latency_ms in [9u64, 2, 7, 2, 5] {
+        counting.record(answered(latency_ms * MS))
+        samples.push(answered(latency_ms * MS))
+    }
+    let lost = nfspulse.prober.Sample { slot: 5, scheduled_ns: 0, sent_late: true, outcome: .Lost }
+    counting.record(lost)
+    samples.push(lost)
+    assert counting.probes() == 6
+    let one_by_one = counting.tally()
+    assert row("null", one_by_one) == row("null", Tally.of(samples))
+    assert one_by_one.fastest() == .Some(2 * MS)
+    assert one_by_one.percentile(500) == .Some(5 * MS)
+    assert one_by_one.slowest() == .Some(9 * MS)
+    assert one_by_one.lost == 1
+    assert one_by_one.late_sends == 1
 }

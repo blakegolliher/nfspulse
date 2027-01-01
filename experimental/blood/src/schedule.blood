@@ -91,3 +91,20 @@ pub fn Schedule.take_due(mut s: Schedule, now_ns: u64) -> Option<Slot> {
 pub fn Schedule.is_finished(s: Schedule) -> bool {
     s.remaining == .Some(0)
 }
+
+/// Time from the start of a run to the first NULL probe of the endpoint at `position` among
+/// `endpoints`, counted from zero.
+///
+/// If every endpoint's probes were due at the same instants, the client would write all its
+/// requests in one burst, and the later ones would wait for the earlier ones on the client's
+/// own processor and network card. The run would then measure the client. So the first half
+/// of the interval is cut into one part for each endpoint, and each endpoint's probes are due
+/// at the start of its part. The second half is for the GETATTR probes of a later phase, half
+/// an interval after the NULL probes. The reference does the same (`stagger` in
+/// `src/schedule.rs`), in whole nanoseconds.
+pub fn stagger(position: u64, endpoints: u64, interval_ns: u64) -> u64
+    requires endpoints > 0
+    requires position < endpoints
+{
+    interval_ns / 2 / endpoints * position
+}

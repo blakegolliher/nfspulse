@@ -1,7 +1,6 @@
-/// One endpoint's prober: NULL calls on a fixed timetable over one TCP connection.
+/// What a probe measures and how its outcome is decided, and the run of a single endpoint.
 ///
-/// This is the prober of milestone 1: one endpoint, one kind of probe, one connection that is
-/// not reopened. It already keeps the rules that make the numbers worth having:
+/// The rules that make the numbers worth having are these, and the whole program keeps them:
 ///
 /// * A probe leaves at its scheduled time whatever became of the probes before it, so calls
 ///   overlap when the server is slower than the interval; see `nfspulse.schedule`.
@@ -11,10 +10,15 @@
 /// * Every slot of the timetable ends as exactly one `Sample`. A loss is never a latency of
 ///   zero, and no probe disappears.
 ///
-/// Everything here asks for the clock, the network and the poller as services
-/// (`std.sys.Clock`, `std.sys.Net`, `std.sys.Poll`). The program provides the machine's and
-/// the tests provide simulated ones, so the same loop is tested with exact latencies and
-/// without a socket or a sleep; see `prober_tests.blood`.
+/// The loop that carries them out is the reactor (`nfspulse.reactor`) with one state machine
+/// for each endpoint (`nfspulse.endpoint`). `probe` here runs it for one endpoint on a
+/// connection that is not reopened, which is the prober of milestone 1 and what most of the
+/// tests of the rules above drive; see `prober_tests.blood`.
+///
+/// Everything asks for the clock, the network and the poller as services (`std.sys.Clock`,
+/// `std.sys.Net`, `std.sys.Poll`). The program provides the machine's and the tests provide
+/// simulated ones, so the same loop is tested with exact latencies and without a socket or a
+/// sleep.
 namespace nfspulse.prober
 
 /// How long after its scheduled time a probe may be sent before it counts as a late send.
@@ -23,13 +27,6 @@ namespace nfspulse.prober
 /// millisecond means the client itself is short of CPU, and its measurements deserve less
 /// trust.
 pub const LATE_SEND_THRESHOLD_NS: u64 = 1_000_000
-
-/// Most bytes taken from the socket in one read. A reply to a probe is under 200 bytes, so
-/// this holds every reply that can be waiting.
-priv const READ_MAX: u64 = 16384
-
-/// The poller's name for the socket. There is only one.
-priv const SOCKET: std.sys.Token = std.sys.Token { raw: 1 }
 
 /// Why a reply does not count as an answer.
 @derive(Copy, Eq, Show)
@@ -152,218 +149,92 @@ pub fn LinkLoss.message(l: LinkLoss) -> str {
 /// the last probe has its outcome, and says why the connection was lost if it was.
 ///
 /// The connection is closed when it is lost or when the run is over, whichever comes first.
-/// This milestone does not reopen it. Without it no probe can be sent, so each remaining probe
-/// is lost at the moment it comes due, which is what the reference reports for as long as a
-/// server stays down.
+/// It is not reopened: this endpoint has no address to connect to. Without a connection no
+/// probe can be sent, so each remaining probe is lost at the moment it comes due, which is
+/// what the reference reports for as long as a server stays down.
 ///
 /// The XIDs of the calls count up from `first_xid`.
 pub fn probe(move fd: std.os.Fd, plan: Plan, first_xid: u32, mut samples: Vec<Sample>) -> Option<LinkLoss>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     requires plan.interval_ns > 0
 {
-    let timetable = nfspulse.schedule.Timetable { first_offset_ns: 0, interval_ns: plan.interval_ns, limit: .Some(plan.count) }
-    let schedule = nfspulse.schedule.Schedule.new(timetable, plan.start_ns)
-    let loss = converse(move fd, mut schedule, plan.timeout_ns, first_xid, mut samples)
-    if loss.is_some() { lose_what_is_left(mut schedule, plan.timeout_ns, mut samples) }
-    loss
+    run_alone(.Some(move fd), plan, first_xid, mut samples)
 }
 
 /// Reports every probe of `plan` as lost at the moment it comes due, without sending anything.
-/// A run whose connection could not be opened does this.
 pub fn probe_without_link(plan: Plan, mut samples: Vec<Sample>)
-    needs { std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    requires plan.interval_ns > 0
+{
+    let _ = run_alone(.None, plan, 0, mut samples)
+}
+
+/// A run of one endpoint that cannot connect by itself: it has the connection `fd`, or none.
+priv fn run_alone(move fd: Option<std.os.Fd>, plan: Plan, first_xid: u32, mut samples: Vec<Sample>) -> Option<LinkLoss>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     requires plan.interval_ns > 0
 {
     let timetable = nfspulse.schedule.Timetable { first_offset_ns: 0, interval_ns: plan.interval_ns, limit: .Some(plan.count) }
-    let schedule = nfspulse.schedule.Schedule.new(timetable, plan.start_ns)
-    lose_what_is_left(mut schedule, plan.timeout_ns, mut samples)
-}
-
-/// What the prober keeps for one connection.
-priv struct Link {
-    /// The calls that were sent and are neither answered nor given up.
-    flights: nfspulse.flights.Flights
-    /// Puts the records of the reply stream back together.
-    assembler: nfspulse.rpc.Assembler
-    /// Every request is encoded into this buffer, so sending allocates nothing.
-    request: std.bytes.Bytes
-    /// What the poller found ready. Only its length is used: there is one socket.
-    events: Vec<std.sys.PollEvent>
-}
-
-/// Probes for as long as the connection lasts, then closes it. `None` means the timetable was
-/// served to its end. Otherwise the connection was lost, every call in flight is reported as
-/// lost, and the slots not yet due are still in `schedule`.
-priv fn converse(move fd: std.os.Fd, mut schedule: nfspulse.schedule.Schedule, timeout_ns: u64, first_xid: u32, mut samples: Vec<Sample>) -> Option<LinkLoss>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
-{
-    defer std.sys.Net.close_quiet(move fd)
-    let link = Link {
-        flights: nfspulse.flights.Flights.starting_at(first_xid),
-        assembler: nfspulse.rpc.Assembler.new(),
-        request: std.bytes.Bytes.with_capacity(64),
-        events: [],
-    }
-    match try exchange(fd, mut schedule, timeout_ns, mut link, mut samples) {
-        .Ok(_) => .None,
-        .Err(loss) => {
-            // Every call in flight is lost with the connection.
-            loop {
-                let .Some(flight) = link.flights.take_oldest() else { break }
-                samples.push(lost(flight))
-                continue
+    let opened = try nfspulse.reactor.Reactor.open()
+    let reactor = match move opened {
+        .Ok(reactor) => reactor,
+        .Err(cause) => {
+            // Without a poller there is no waiting for replies, so there is no probing.
+            match move fd {
+                .Some(socket) => std.sys.Net.close_quiet(move socket),
+                .None => {},
             }
-            .Some(loss)
+            lose_every_slot(timetable, plan, mut samples)
+            return .Some(LinkLoss.CannotWait { cause })
         },
     }
-}
-
-/// The loop of a connection: send what is due, give up what is overdue, wait, read. It ends
-/// when every probe has its outcome, or fails when the connection does.
-priv fn exchange(fd: std.os.Fd, mut schedule: nfspulse.schedule.Schedule, timeout_ns: u64, mut link: Link, mut samples: Vec<Sample>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
-    fails { LinkLoss }
-{
-    // The socket must not block: a read that waits for bytes, or a write that waits for room,
-    // would hold up the timetable.
-    std.sys.Net.set_nonblocking(fd, true) catch { cause => fail LinkLoss.Failed { cause } }
-    let poller = std.sys.Poll.open() catch { cause => fail LinkLoss.CannotWait { cause } }
-    defer { let _ = try std.sys.Poll.close(mut poller) }
-    std.sys.Poll.register_fd(mut poller, fd.borrow(), SOCKET, std.sys.Interest.of(.Readable)) catch { cause => fail LinkLoss.CannotWait { cause } }
+    let events: Vec<nfspulse.endpoint.Event> = []
+    reactor.add(nfspulse.endpoint.Endpoint.new(0, .None, plan.timeout_ns, first_xid))
+    reactor.begin(0, timetable, plan.start_ns)
+    match move fd {
+        .Some(socket) => reactor.adopt(0, move socket, mut events),
+        .None => {},
+    }
+    let loss: Option<LinkLoss> = .None
     loop {
-        send_due_probes(fd, mut schedule, timeout_ns, mut link, mut samples)?
-        expire_overdue_probes(mut link, mut samples)
-        // Nothing may use up a slot between this check and the wait below: the wait counts on
-        // something still being due.
-        if schedule.is_finished() && link.flights.open() == 0 { return }
-        if wait_for_replies(mut poller, schedule, mut link)? {
-            read_replies(fd, mut link, mut samples)?
+        for event in move events {
+            match move event.what {
+                .Probe { sample } => samples.push(sample),
+                .Disconnected { why, .. } => if loss.is_none() { loss = .Some(move why) },
+                .Connected => {},
+                .CannotConnect { .. } => {},
+            }
         }
+        events = []
+        if reactor.is_finished() { break }
+        reactor.turn(mut events)
         continue
     }
+    reactor.close()
+    loss
 }
 
-/// Sends a probe for every slot that has come due. A slot that the prober is too far behind to
-/// serve is reported as lost instead; see `is_too_late_to_send`.
-priv fn send_due_probes(fd: std.os.Fd, mut schedule: nfspulse.schedule.Schedule, timeout_ns: u64, mut link: Link, mut samples: Vec<Sample>)
-    needs { std.sys.Net, std.sys.Clock }
-    fails { LinkLoss }
-{
-    let now_ns = std.sys.Clock.now()
+/// Reports every slot as a lost probe at the moment it comes due, by sleeping from one to the
+/// next. Only a machine that cannot give the program a poller comes here.
+priv fn lose_every_slot(timetable: nfspulse.schedule.Timetable, plan: Plan, mut samples: Vec<Sample>) needs { std.sys.Clock } {
+    let schedule = nfspulse.schedule.Schedule.new(timetable, plan.start_ns)
     loop {
-        let .Some(slot) = schedule.take_due(now_ns) else { break }
-        if is_too_late_to_send(slot.due_ns, now_ns, timeout_ns) {
-            // That it did not leave on time is the client's doing, so it is a late send too.
-            samples.push(Sample { slot: slot.number, scheduled_ns: slot.offset_ns, sent_late: true, outcome: .Lost })
-        } else {
-            send_probe(fd, slot, timeout_ns, mut link, mut samples)?
+        let now_ns = std.sys.Clock.now()
+        loop {
+            let .Some(slot) = schedule.take_due(now_ns) else { break }
+            let sent_late = is_too_late_to_send(slot.due_ns, now_ns, plan.timeout_ns)
+            samples.push(Sample { slot: slot.number, scheduled_ns: slot.offset_ns, sent_late, outcome: .Lost })
+            continue
         }
-        continue
-    }
-}
-
-/// Sends the probe of one slot and keeps it as a call in flight.
-priv fn send_probe(fd: std.os.Fd, slot: nfspulse.schedule.Slot, timeout_ns: u64, mut link: Link, mut samples: Vec<Sample>)
-    needs { std.sys.Net, std.sys.Clock }
-    fails { LinkLoss }
-{
-    link.request.clear()
-    nfspulse.rpc.encode_call(mut link.request, link.flights.next_xid(), nfspulse.nfs3.NULL, .None, b"")
-
-    // The latency counts from here, just before the request is written.
-    let sent_ns = std.sys.Clock.now()
-    // One write, so that the request leaves in one segment.
-    let written = try std.sys.Net.send_from(fd, link.request, 0)
-    let sent_late = is_late_send(slot.due_ns, sent_ns)
-
-    // A request is 44 bytes, so the write only falls short when the send buffer is full, which
-    // means the server has stopped reading. Waiting for room would stall the timetable, and a
-    // partly written request would garble the stream, so either case ends the connection. The
-    // probe is lost with it.
-    let failure: Option<LinkLoss> = match written {
-        .Ok(count) => if count == link.request.len() { .None } else { .Some(LinkLoss.SendBufferFull) },
-        .Err(cause) => if cause.kind is .WouldBlock { .Some(LinkLoss.SendBufferFull) } else { .Some(LinkLoss.CannotSend { cause }) },
-    }
-    if failure is .Some(loss) {
-        samples.push(Sample { slot: slot.number, scheduled_ns: slot.offset_ns, sent_late, outcome: .Lost })
-        fail loss
-    }
-    link.flights.launch(nfspulse.flights.Flight {
-        slot: slot.number,
-        scheduled_ns: slot.offset_ns,
-        sent_ns,
-        deadline_ns: sent_ns + timeout_ns,
-        sent_late,
-    })
-}
-
-/// Reports every call whose deadline has come as lost.
-priv fn expire_overdue_probes(mut link: Link, mut samples: Vec<Sample>) needs { std.sys.Clock } {
-    let now_ns = std.sys.Clock.now()
-    loop {
-        let .Some(flight) = link.flights.take_overdue(now_ns) else { break }
-        samples.push(lost(flight))
-        continue
-    }
-}
-
-/// Waits until the socket has something to read or the next thing is due. True if there is
-/// something to read, which includes the end of the stream and a pending socket error.
-priv fn wait_for_replies(mut poller: std.sys.Poller, schedule: nfspulse.schedule.Schedule, mut link: Link) -> bool
-    needs { std.sys.Poll, std.sys.Clock }
-    fails { LinkLoss }
-{
-    // The earliest moment at which the loop has something to do without a reply arriving: a
-    // probe to send or a probe to give up. The loop only waits while unfinished, and then one
-    // of the two exists.
-    let next_send = match schedule.next_slot() {
-        .Some(slot) => slot.due_ns,
-        .None => std.u64.MAX,
-    }
-    let next_expiry = link.flights.next_deadline() ?? std.u64.MAX
-    let wake_ns = if next_send < next_expiry { next_send } else { next_expiry }
-    let remaining_ns = wake_ns.saturating_sub(std.sys.Clock.now())
-    // A signal can cut the wait short. It then reports nothing ready, and the loop checks its
-    // timetable and comes back here.
-    let ready = std.sys.Poll.wait(mut poller, mut link.events, .Some(remaining_ns)) catch { cause => fail LinkLoss.CannotWait { cause } }
-    ready > 0
-}
-
-/// Reads what the socket holds and handles every reply it completes.
-priv fn read_replies(fd: std.os.Fd, mut link: Link, mut samples: Vec<Sample>)
-    needs { std.sys.Net, std.sys.Clock }
-    fails { LinkLoss }
-{
-    let received = try link.assembler.receive(fd, READ_MAX)
-    // The latency of every reply completed by this read ends here, before any decoding.
-    let received_ns = std.sys.Clock.now()
-    match received {
-        .Ok(count) => if count == 0 { fail LinkLoss.ServerClosed },
-        // Nothing to read after all, or a signal interrupted the read.
-        .Err(cause) => if cause.kind is .WouldBlock || cause.is_interrupted() { return } else { fail LinkLoss.Failed { cause } },
-    }
-    loop {
-        // After a bad record mark the position of the next message is unknown, so the connection
-        // cannot be used any further.
-        let next = link.assembler.next() catch { cause => fail LinkLoss.OversizedRecord { cause } }
-        let .Some(record) = next else { break }
-        let reply = nfspulse.rpc.decode_reply(record) catch { cause => fail LinkLoss.MalformedReply { cause } }
-        // Without a call in flight for it, the reply is for a probe that has timed out and been
-        // reported as lost. It came too late to count, and the loss stands.
-        if link.flights.land(reply.xid) is .Some(flight) {
-            samples.push(Sample {
-                slot: flight.slot,
-                scheduled_ns: flight.scheduled_ns,
-                sent_late: flight.sent_late,
-                outcome: outcome_of(flight, reply.verdict, received_ns),
-            })
-        }
+        let .Some(next) = schedule.next_slot() else { break }
+        let wait_ns = next.due_ns.saturating_sub(std.sys.Clock.now())
+        std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() })
         continue
     }
 }
 
 /// Decides what a reply makes of its probe.
-priv fn outcome_of(flight: nfspulse.flights.Flight, verdict: nfspulse.rpc.Verdict, received_ns: u64) -> Outcome {
+pub fn outcome_of(flight: nfspulse.flights.Flight, verdict: nfspulse.rpc.Verdict, received_ns: u64) -> Outcome {
     // The reply came after the probe's deadline, and the loop read it before it got round to
     // expiring the probe. Which of the two the loop notices first is chance, and the outcome
     // must not depend on it: a late reply is a lost probe either way.
@@ -374,34 +245,5 @@ priv fn outcome_of(flight: nfspulse.flights.Flight, verdict: nfspulse.rpc.Verdic
             .Ok(_) => .Answered { latency_ns: received_ns - flight.sent_ns },
             .Err(why) => .ErrorReply { why: .BadResults { why } },
         },
-    }
-}
-
-/// The sample of a call that was sent and got no answer in time.
-priv fn lost(flight: nfspulse.flights.Flight) -> Sample {
-    Sample { slot: flight.slot, scheduled_ns: flight.scheduled_ns, sent_late: flight.sent_late, outcome: .Lost }
-}
-
-/// Reports every slot left in `schedule` as a lost probe at the moment it comes due. The
-/// endpoint failed to answer at that moment, so the probe counts.
-priv fn lose_what_is_left(mut schedule: nfspulse.schedule.Schedule, timeout_ns: u64, mut samples: Vec<Sample>) needs { std.sys.Clock } {
-    loop {
-        let now_ns = std.sys.Clock.now()
-        loop {
-            let .Some(slot) = schedule.take_due(now_ns) else { break }
-            // A request that was never written was not written late either: a late send says
-            // that the client is struggling, and the loss of a probe for want of a connection is
-            // not the client's doing. It is different for a slot that the client is too far
-            // behind to serve. That probe would not have left with a connection either, which
-            // is the client's doing, so it is a late send here as it is there.
-            let sent_late = is_too_late_to_send(slot.due_ns, now_ns, timeout_ns)
-            samples.push(Sample { slot: slot.number, scheduled_ns: slot.offset_ns, sent_late, outcome: .Lost })
-            continue
-        }
-        let .Some(next) = schedule.next_slot() else { break }
-        // Nothing is measured here, so the precision of this sleep does not matter.
-        let wait_ns = next.due_ns.saturating_sub(std.sys.Clock.now())
-        std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() })
-        continue
     }
 }

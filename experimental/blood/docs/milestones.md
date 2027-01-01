@@ -11,8 +11,8 @@ The phases cover what M2 to M7 covered.
 | --- | --- | --- |
 | M0 | Research and feasibility | Done. Not yet approved by the independent review |
 | M1 | Protocol and single-endpoint spike | Done. Not yet approved by the independent review |
-| A0 | Readiness of M1 for review: the open correctness questions | Done, waits for review |
-| A1 | Multi-endpoint reactor feasibility | Not started; begins after the review of A0 |
+| A0 | Readiness of M1 for review: the open correctness questions | Done. Accepted by the independent review for progression to A1, with four follow-ups |
+| A1 | A working multi-endpoint reactor | Done, waits for review |
 | A2 | The complete probe engine | Not started |
 | B1 | NFS metadata: portmapper, MOUNT, AUTH_SYS, GETATTR, reserved ports | Not started |
 | B2 | Statistics and aggregation in bounded memory | Not started |
@@ -27,10 +27,10 @@ The phases cover what M2 to M7 covered.
 The owner's decisions that shape the phases are in
 [decisions/0012](decisions/0012-owner-decisions-for-beta.md).
 
-Older documents, and the sentences with which the program refuses a feature it does not have
-yet, still name the milestones of the first plan ("comes with milestone 2"). They are left
-as they are: each sentence goes when its feature arrives. Milestone 2 is phases A1 and A2,
-milestone 3 is B1, milestone 4 is B2 and B3, milestone 5 is C, milestones 6 and 7 are D.
+The records of milestones 0 and 1 and of phase A0 still name the milestones of the first
+plan. Milestone 2 is phases A1 and A2, milestone 3 is B1, milestone 4 is B2 and B3,
+milestone 5 is C, milestones 6 and 7 are D. Since phase A1 the program names the phase when
+it refuses a feature it does not have yet.
 
 ## M0: research and feasibility
 
@@ -79,7 +79,7 @@ are open (risks R4 and R5).
 | NFSv3 NULL procedure | Done | `src/nfs3.blood` |
 | TCP connection to a single endpoint | Done | `src/headless.blood` |
 | A measured NULL probe | Done | `src/prober.blood` |
-| Deterministic protocol tests | Done | `*_tests.blood`; 160 tests (186 since phase A0) |
+| Deterministic protocol tests | Done | `*_tests.blood`; 160 tests (186 since phase A0, 259 since phase A1) |
 | A comparison against the Rust reference | Done | `scripts/compare-cli.py`, `scripts/compare-probe.py`, `src/reference_vectors_tests.blood` |
 
 Beyond what was required, because the spike needed it to be comparable with the reference:
@@ -114,22 +114,101 @@ a time limit by a liveness test, and weaken nothing.
 | The hanging mutation | A watchdog fails the test within seconds; a hung run now fails the mutation check | same; [decisions/0013](decisions/0013-liveness-watchdog.md) |
 | Found on the way | **A defect in accounting**: probes lost without a connection were never late sends, where the reference counts those the client was too far behind to send. Fixed, test first | same |
 
-## What milestone 1 leaves for phase A
+## A1: a working multi-endpoint reactor
 
-From the scope of the old M2, now A1 and A2:
+The assignment: a working NULL probe of several endpoints, with an architecture that is
+shown to keep endpoints independent and to be fair, a resource model that can be defended,
+measurements against the reference on loopback, and the four follow-ups of the review of
+phase A0. Not another plan.
 
-- Decide the concurrency model with a measurement ([decisions/0008](decisions/0008-concurrency-model.md)).
-- Set `TCP_USER_TIMEOUT` ([decisions/0009](decisions/0009-tcp-user-timeout.md)).
-- Reconnecting with the reference's back-off (250 ms, doubling to 5 s), and its notes. After
-  an attempt to reconnect, the reference reports the slots that came due meanwhile as lost
-  and not late, whatever their age; the rule for late sends without a connection (above)
-  applies between attempts.
-- XIDs that continue across the connections of one endpoint, as the reference's do. A new
-  ledger must start at the old one's next XID.
-- The handshake probe: a non-blocking connect once a second, capped at 900 ms.
-- Staggered offsets for several endpoints; resolving a name to all its addresses; IPv6.
-- A scripted server inside the simulation that reacts to what it receives.
-- Use of the simulation's random fault injection (resets, short reads, partitions).
-- Signals: stop on Ctrl-C and SIGTERM through the poller.
-- Samples delivered as they happen instead of collected to the end.
-- A run without end, with every part of its state bounded.
+What was built: `endpoint.blood` (the state machine of one endpoint), `reactor.blood` (one
+poller and one thread for all of them), `capacity.blood` (what a run can need), and a
+command line that takes several targets. [architecture.md](architecture.md) describes
+them; [decisions/0008](decisions/0008-concurrency-model.md) has the decision and its
+evidence; [validation-a1.md](validation-a1.md) has the commands and what they printed.
+
+The scenarios the brief names, each a test in `reactor_tests.blood` on the simulated host,
+with exact times and one outcome for every slot:
+
+| Scenario | Test |
+| --- | --- |
+| 1. Two healthy endpoints with independent schedules | "two healthy endpoints keep their own timetables and get their own latencies" |
+| 2. A healthy endpoint and a stalled one | "a server that answers nothing loses its own probes and leaves its neighbour's samples as they were"; "a server that has stopped reading loses its connection at each call, and no XID is used twice" |
+| 3. A healthy endpoint and an unreachable one | "an address where nothing listens loses its probes, is tried again ever more slowly, and leaves its neighbour alone"; "an address that does not answer a connection attempt is given up after the timeout, and its neighbour is not held up" |
+| 4. A healthy endpoint beside a server that keeps disconnecting | "a server that keeps hanging up is reconnected each time, and its neighbour's samples stay as they were" |
+| 5. Several endpoints with replies out of order | "replies out of order on several endpoints are each matched to their own call" |
+| 6. Deadlines at the same moment on several endpoints | "four endpoints whose deadlines fall at the same moments each lose their own probes, and a fifth is answered"; "replies that reach three endpoints at their deadlines exactly all count" |
+| 7. Several fragmented streams | "replies that arrive in pieces on several connections each end at the read that completes them" |
+| 8. Malformed records stay with their endpoint | "a record that is no reply ends its own connection only" |
+| 9. Long stalls and recovery | "after a stall of half a second every endpoint accounts for each slot and goes on as before"; "a hundred thousand overdue slots are each reported once, a few hundred to a turn" |
+| 10. Cleanup and stale poller events | "events for a connection that is gone, or for no endpoint at all, are dropped and change nothing"; "an event under the token of the connection before does not touch the connection that replaced it" |
+| 11. Sustained operation without accumulating state | "thirty seconds of probing three servers leave no more behind than the first second" |
+
+Fairness, each with a test there: one endpoint with a thousand replies at once; the bound
+on one endpoint's work in a turn (four writes, 256 slots); a backlog on every endpoint
+after a stall, worked off four calls to an endpoint a turn with no reply waiting for
+another endpoint's backlog; connections before the run opened together.
+
+The follow-ups of the review of phase A0:
+
+| Follow-up | Result | Where |
+| --- | --- | --- |
+| 1. Accounting after a failed write | **The difference from the reference was real and is removed.** A batch of due slots has one clock reading, kept when a write fails in the middle and when the batch takes several turns. Two tests, each of which fails when the engine takes a fresh reading for each slot. Slots lost during an attempt to reconnect are lost and not late, as in the reference | `prober_tests`: "after a write fails in the middle of a batch...", "a batch that takes several turns..."; `reactor_tests`: "a connection that takes 30 ms to open..." |
+| 2. The ledger's capacity | Established anew for the reactor by an exhaustive search and a test that drives the worst case: `3q + 3 + 4` calls for one timetable, `6q + 6 + 4` for two. A capacity model for 1 to 256 endpoints with measured allocation and resident memory. An explicit budget of 1 GiB, checked before a run starts, that refuses and never truncates | [decisions/0014](decisions/0014-resource-policy.md); [capacity.md](capacity.md); `capacity_tests`; `scripts/ring-bound-search.py` |
+| 3. The life of an XID | XIDs go on across reconnection, and the XID of a request that could not be written is not used again. Tested together with a wrap. The rest is for phase A2 (below) | `reactor_tests`: "the XIDs go on across a reconnect that falls on their wrap", "a server that has stopped reading..." |
+| 4. Deadlines and receive times | The rules of milestone 1 are kept, and every test of them now runs through the reactor: the send time just before the write, the receive time just after the read, one receive time for every record of a read, the reference's rule for a tie | `prober_tests`; `reactor_tests` |
+
+The watchdog of phase A0 counted waits at one instant, which a reactor with many endpoints
+makes rightly and in numbers. For the reactor's tests it now asks whether a turn has done
+anything ([decisions/0013](decisions/0013-liveness-watchdog.md)); its limit was not raised.
+
+What the measurements say, all of it provisional since the development machine has two
+processors that the client shares with the servers ([validation-a1.md](validation-a1.md),
+section 4; [risk-register.md](risk-register.md), R3 and R12):
+
+- The two programs report the same totals beside silent, closing and unreachable servers,
+  and neither loses a probe of a healthy endpoint there.
+- The Blood build used less processor time and less memory than the reference in each of
+  the 52 settings.
+- At 10,000 probes a second or fewer neither program missed or delayed a slot in any run.
+- At 32,000 probes a second the reactor fell behind its timetables in five of six runs
+  where the reference did in two. With a processor to itself it kept up. This is the
+  reason the decision for one reactor is recorded as provisional.
+
+## What phase A1 leaves for phase A2
+
+Recommended scope for the complete probe engine:
+
+- **The handshake probe**: a non-blocking connect once a second for each endpoint, capped
+  at 900 ms, placed in the middle of the endpoint's part of the interval. It is the one part
+  of the reference's load that the comparisons of this phase lack.
+- **`TCP_USER_TIMEOUT`** on every RPC connection
+  ([decisions/0009](decisions/0009-tcp-user-timeout.md)). Without it a peer that vanishes
+  is not reconnected to until the kernel gives up.
+- **The rest of follow-up 3**: tests of a wrap of the XIDs together with reconnection and
+  duplicate replies, of a reply to a call of the connection before that arrives on the new
+  connection's numbers (it cannot by TCP, and the test should say why), and of the ledger's
+  growth across reconnections.
+- **Output that cannot hold up the reactor** ([risk-register.md](risk-register.md), R15):
+  notes, and later JSON lines, through a bounded buffer written when the descriptor is
+  ready, with a count of what had to wait.
+- **Signals**: stop on Ctrl-C and SIGTERM through the poller, with a summary.
+- **A run without end**, with every part of its state bounded: the counts and the events
+  are already; the latencies are not until phase B2.
+- **A server inside the simulation that reacts** to what it receives. The tests of phase A1
+  write each reply ahead of time, which cannot express a server that answers only what
+  reaches it after a reconnection.
+- **The simulation's random fault injection** (resets, short reads, partitions) over many
+  endpoints, with the one invariant that every slot gets one outcome.
+- **The second timetable on a connection** is phase B1's, and the resource check must then
+  count two ([decisions/0014](decisions/0014-resource-policy.md)).
+- **Scoped IPv6 link-local addresses** as targets.
+- **The measurements still needed** on a machine that does nothing else, with four or more
+  processors and the servers on another machine: the matrix of
+  `scripts/measure-reactor.py`, above all 32 endpoints at 1 ms without a processor set
+  aside, which is where the reactor fell behind here, and the settings that this machine
+  cannot carry at all (a hundred endpoints at 1 ms). The servers for it should not be the
+  reference's test server, whose cost grows with the calls it has not answered.
+- **The batch's clock reading when the reactor is starved**: whether a batch that has been
+  spread over many turns should be judged again ([validation-a1.md](validation-a1.md),
+  question 2).

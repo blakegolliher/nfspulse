@@ -1,0 +1,76 @@
+/// How much memory a run can need for its calls in flight, and the most it may.
+///
+/// Every endpoint has a ledger of the calls it has sent and not yet seen answered or given up
+/// (`nfspulse.flights`). A server that answers keeps it nearly empty. A server that answers
+/// nothing fills it with the calls of one timeout, and a client that is held up at the worst
+/// moments fills it further, up to a limit that depends on the settings alone:
+///
+///     3 * (timeout / interval + 1) + SENDS_PER_TURN         with one timetable
+///     6 * (timeout / interval + 1) + SENDS_PER_TURN         with two on one connection
+///
+/// No probe is ever dropped to keep a ledger small. So the limit is applied before the run
+/// starts: `Need.of` works out what the settings could come to over all endpoints in the worst
+/// case, and a run that could need more than `LEDGER_BUDGET_BYTES` is refused, in a sentence
+/// that says so and names what to change. Within the budget the ledgers may grow as far as
+/// the limit above, and each goes back to its first size when it is empty.
+///
+/// `docs/capacity.md` has the figures for 1 to 256 endpoints and what was measured.
+namespace nfspulse.capacity
+
+/// The most memory that the ledgers of a run may need in the worst case, over all endpoints:
+/// one gibibyte. The default settings need 6 KiB for an endpoint, and the shortest interval
+/// with the default timeout 384 KiB. Only a run that combines the shortest intervals with the
+/// longest timeouts and many endpoints comes near the budget.
+pub const LEDGER_BUDGET_BYTES: u64 = 1_073_741_824
+
+/// The most calls that the ledger of one endpoint can hold at the same time, whenever and for
+/// however long the client is held up. `timetables` is 1 for NULL probes alone, and 2 once
+/// the GETATTR probes share the connection.
+pub fn most_calls(interval_ns: u64, timeout_ns: u64, timetables: u64) -> u64
+    requires interval_ns > 0
+    requires timetables == 1 || timetables == 2
+{
+    3 * timetables * (timeout_ns / interval_ns + 1) + nfspulse.endpoint.SENDS_PER_TURN
+}
+
+/// The calls in one endpoint's ledger when its server answers nothing and the client is never
+/// held up: those of one timeout.
+pub fn calls_in_step(interval_ns: u64, timeout_ns: u64, timetables: u64) -> u64
+    requires interval_ns > 0
+{
+    timetables * (timeout_ns / interval_ns + 1)
+}
+
+/// What the ledgers of a run can come to.
+@derive(Copy, Eq, Show)
+pub struct Need {
+    endpoints: u64
+    /// The most calls in one endpoint's ledger.
+    calls: u64
+    /// Seats of one ledger once it has held that many.
+    seats: u64
+    /// Bytes of one ledger with that many seats.
+    bytes_each: u64
+    /// Bytes of all the ledgers together.
+    bytes: u64
+}
+
+pub fn Need.of(endpoints: u64, interval_ns: u64, timeout_ns: u64, timetables: u64) -> Need
+    requires interval_ns > 0
+    requires timetables == 1 || timetables == 2
+{
+    let calls = most_calls(interval_ns, timeout_ns, timetables)
+    let seats = nfspulse.flights.seats_for(calls)
+    let bytes_each = seats * nfspulse.flights.seat_bytes()
+    Need { endpoints, calls, seats, bytes_each, bytes: endpoints * bytes_each }
+}
+
+/// Whether a run with this need may start.
+pub fn Need.fits(n: Need) -> bool {
+    n.bytes <= LEDGER_BUDGET_BYTES
+}
+
+/// The most endpoints that a run with these settings may have.
+pub fn Need.most_endpoints(n: Need) -> u64 {
+    LEDGER_BUDGET_BYTES / n.bytes_each
+}

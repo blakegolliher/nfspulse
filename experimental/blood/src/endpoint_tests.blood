@@ -1,0 +1,63 @@
+/// Tests of what `nfspulse.endpoint` decides without a socket. The state machine itself is
+/// tested through the reactor, in `reactor_tests.blood`, and through the run of a single
+/// endpoint, in `prober_tests.blood`.
+namespace nfspulse.endpoint
+
+/// A simulated network, for the one thing these tests need of one: an endpoint owns a socket
+/// when it has a connection, so giving an endpoint up asks for the network, also when it has
+/// none.
+priv layer World = { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv }
+
+test "a token names its endpoint and its connection number, and gives both back" {
+    assert token_of(0, 0).raw == 0
+    assert token_of(0, 1).raw == 1
+    assert token_of(1, 0).raw == 0x1_0000_0000
+    let token = token_of(255, 0xffff_ffff)
+    assert index_of(token) == 255
+    assert generation_of(token) == 0xffff_ffff
+    let last = token_of(0x7fff_ffff, 12)
+    assert index_of(last) == 0x7fff_ffff
+    assert generation_of(last) == 12
+}
+
+test "two connections of one endpoint, and the same connection number of two endpoints, have different tokens" {
+    assert token_of(3, 4) != token_of(3, 5)
+    assert token_of(3, 4) != token_of(4, 4)
+    assert token_of(3, 4) == token_of(3, 4)
+}
+
+test "no token of an endpoint is one of the tokens the poller keeps for itself" {
+    // The poller's own tokens are the highest numbers there are, and an endpoint's position
+    // stays below 2^31.
+    let highest = token_of(0x7fff_ffff, 0xffff_ffff)
+    assert highest.raw < std.sys.WAKE_CHANNEL_TOKEN.raw
+    assert highest.raw < std.sys.WAKE_TOKEN.raw
+}
+
+test "a new endpoint is down, has begun nothing and waits for nothing" {
+    let endpoint = Endpoint.new(7, .None, 2_000_000_000, 0x1234_5678)
+    assert endpoint.index() == 7
+    assert endpoint.state() == .Down
+    assert endpoint.generation() == 0
+    assert !endpoint.is_finished()
+    assert !endpoint.is_retired()
+    assert endpoint.wake_ns() == .None
+    assert endpoint.in_flight() == 0
+    assert endpoint.next_xid().raw == 0x1234_5678
+    assert endpoint.counters().sent == 0
+    provide { World } { endpoint.close() }
+}
+
+test "an endpoint with a timetable wakes for its first slot, and one with an address also to connect at once" {
+    let timetable = nfspulse.schedule.Timetable { first_offset_ns: 25, interval_ns: 100, limit: .Some(3) }
+    let without = Endpoint.new(0, .None, 1_000, 0)
+    without.begin(timetable, 5_000)
+    assert without.wake_ns() == .Some(5_025)
+    let with_address = Endpoint.new(1, .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xc000_0201), 2049)), 1_000, 0)
+    with_address.begin(timetable, 5_000)
+    assert with_address.wake_ns() == .Some(0)
+    provide { World } {
+        without.close()
+        with_address.close()
+    }
+}

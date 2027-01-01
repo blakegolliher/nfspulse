@@ -261,180 +261,172 @@ test "the ring answers like a searched list, whatever is done to it" (seed: u64,
 // How large the ring can get
 // ---------------------------------------------------------------------------------------------
 //
-// The prober's loop does the same on every turn. It reads the clock, and sends a call for every
-// slot that has come due by that reading, unless the slot is further behind than the timeout.
-// Then it reads the clock again and takes out every call whose deadline has come. From that
-// alone follows how many seats can be in use, whatever the server does and whenever the client
-// is held up.
+// What the reactor does for an endpoint in one turn, as far as the ring sees it
+// (`nfspulse.endpoint`):
 //
-// Let W be the timeout, I the interval and q = W / I in whole numbers. Take the turn on which
-// the ring is fullest, just after its sends, and let E be the moment at which the turn before
-// it took out its overdue calls.
+//  1. If no batch is unfinished, it reads the clock. The slots due by that reading are the
+//     batch.
+//  2. It goes through the batch in the order of the slots. A slot further behind the batch's
+//     reading than the timeout is not sent. For each of the others it writes a call, until
+//     it has written `SENDS_PER_TURN` of them. What is left of the batch waits for the next
+//     turn, which follows at once and keeps the reading.
+//  3. It reads the clock again and takes out every call whose deadline has come.
 //
-//  * This turn's own calls are for slots at most W behind its clock reading: at most q + 1.
-//  * Everything else in the ring was written after E - W, or it would have been taken out at E.
-//    Let the oldest of it belong to turn J. The calls of turn J itself are at most q + 1, for
-//    the same reason as this turn's.
-//  * Every turn between J and this one read its clock after turn J's writes, so after E - W,
-//    and sent only slots at most W behind that reading: slots due after E - 2W and no later
-//    than E. That is at most 2q + 2 slots, for all those turns together.
-//
-// In all: 4q + 4.
-//
-// The last step is where a stall matters. If every call of a turn is written at the turn's
-// clock reading, turn J read its clock after E - W too, its calls are among the 2q + 2, and
-// the figure is 3q + 3. That is so on the simulated host, where time passes only while the
-// loop waits. On a real host the client can be held up between the reading and a write, and
-// then the calls of turn J are for slots older than E - 2W: a fourth timeout's worth.
-//
-// The tests below check both figures against a model of the turn, with a case that comes
-// within two of the first and one that comes within four of the second. `prober_tests.blood`
-// runs both cases through the loop itself.
+// The client can be held up before any of these. `scripts/ring-bound-search.py` visits every
+// placement of stalls on a model of this turn and finds that the ring never holds more than
+// `3 * q + 3 + SENDS_PER_TURN` calls, with `q = timeout / interval` in whole numbers, which is
+// what `nfspulse.capacity.most_calls` says. The tests below put a ring through the same turn:
+// the steady state, a backlog, the worst case that the search finds, and stalls at random.
+// `prober_tests.blood` drives the worst case through the reactor itself.
 
-/// The most seats the prober's loop can have in use, whenever the client is held up.
-priv fn most_in_use(interval_ns: u64, timeout_ns: u64) -> u64 {
-    4 * (timeout_ns / interval_ns) + 4
+/// The part of an endpoint that decides what goes into the ring. Slot `n` is due at
+/// `n * interval_ns`.
+priv struct Turns {
+    interval_ns: u64
+    timeout_ns: u64
+    /// The first slot that has not been handled.
+    next_slot: u64
+    /// The clock reading of the batch, and the slot after its last. A batch is unfinished
+    /// while `next_slot` is before `batch_end`.
+    batch_read_ns: u64
+    batch_end: u64
 }
 
-/// The most seats in use if the client is only ever held up while the loop waits, so that every
-/// call of a turn is written at the turn's clock reading.
-priv fn most_in_use_if_held_up_between_turns(interval_ns: u64, timeout_ns: u64) -> u64 {
-    3 * (timeout_ns / interval_ns) + 3
+priv fn Turns.new(interval_ns: u64, timeout_ns: u64) -> Turns {
+    Turns { interval_ns, timeout_ns, next_slot: 0, batch_read_ns: 0, batch_end: 0 }
 }
 
-/// One turn of the prober's loop, as far as the ring sees it. Slot `n` is due at
-/// `n * interval_ns`, and `next_slot` is the first slot not yet handled.
-///
-/// The turn reads the clock at `read_ns` and sends the slots that are due by that reading. It
-/// writes the first `prompt` calls then. After those the client is held up, and the rest are
-/// written at `late_ns`, which is also when the turn takes out the overdue calls. Returns the
-/// seats in use after the sends and before the overdue calls are taken out, which is the most
-/// of the turn.
-priv fn held_turn(mut f: Flights, mut next_slot: u64, read_ns: u64, prompt: u64, late_ns: u64, interval_ns: u64, timeout_ns: u64) -> u64 {
-    let due_slots = read_ns / interval_ns + 1
+priv fn Turns.has_batch(t: Turns) -> bool {
+    t.next_slot < t.batch_end
+}
+
+/// One turn. The clock is read at `read_ns` if a new batch begins. The calls of the turn are
+/// written at `write_ns`, and the overdue calls are taken out at `expire_ns`; the client was
+/// held up for the time between. Returns the seats in use after the writes and before the
+/// overdue calls are taken out, which is the most of the turn.
+priv fn Turns.turn(mut t: Turns, mut f: Flights, read_ns: u64, write_ns: u64, expire_ns: u64) -> u64
+    requires write_ns >= read_ns
+    requires expire_ns >= write_ns
+{
+    if !t.has_batch() {
+        t.batch_read_ns = read_ns
+        t.batch_end = std.num.max(t.next_slot, read_ns / t.interval_ns + 1)
+    }
     let written = 0u64
-    if next_slot < due_slots {
-        for slot in next_slot..due_slots {
-            let due_ns = slot * interval_ns
-            if read_ns - due_ns <= timeout_ns {
-                let sent_ns = if written < prompt { read_ns } else { late_ns }
-                f.launch(Flight { slot, scheduled_ns: due_ns, sent_ns, deadline_ns: sent_ns + timeout_ns, sent_late: false })
-                written += 1
-            }
+    loop {
+        if !t.has_batch() || written == nfspulse.endpoint.SENDS_PER_TURN { break }
+        let due_ns = t.next_slot * t.interval_ns
+        if t.batch_read_ns - due_ns <= t.timeout_ns {
+            f.launch(Flight { slot: t.next_slot, scheduled_ns: due_ns, sent_ns: write_ns, deadline_ns: write_ns + t.timeout_ns, sent_late: false })
+            written += 1
         }
-        next_slot = due_slots
+        t.next_slot += 1
+        continue
     }
     let in_use = f.count
     for _ in 0..in_use {
-        if f.take_overdue(late_ns).is_none() { break }
+        if f.take_overdue(expire_ns).is_none() { break }
     }
     in_use
 }
 
-/// A turn on which the client is not held up: every call is written at the clock reading.
-priv fn turn(mut f: Flights, mut next_slot: u64, now_ns: u64, interval_ns: u64, timeout_ns: u64) -> u64 {
-    held_turn(mut f, mut next_slot, now_ns, 0, now_ns, interval_ns, timeout_ns)
+/// A turn on which the client is not held up.
+priv fn Turns.prompt_turn(mut t: Turns, mut f: Flights, now_ns: u64) -> u64 {
+    t.turn(mut f, now_ns, now_ns, now_ns)
 }
 
-test "two stalls in a row put three timeouts' worth of calls in the ring, and no more" {
+test "a steady client against a silent server keeps one timeout's worth of calls in the ring" {
     // A probe every 10 ns with 100 ns to be answered, and a server that answers nothing.
     let f = Flights.starting_at(0)
-    let next_slot = 0u64
-    // The client is held up from the start until 100: the eleven slots due by then leave at
-    // once, with their deadlines at 200.
-    assert turn(mut f, mut next_slot, 100, 10, 100) == 11
-    // Nine probes on time, at 110 to 190, and a turn at 199 on which nothing is due. The calls
-    // of the burst are not overdue yet.
-    for n in 0..9 { assert turn(mut f, mut next_slot, 110 + n * 10, 10, 100) == 12 + n }
-    assert turn(mut f, mut next_slot, 199, 10, 100) == 20
-    // Held up again, until 300: the eleven slots due from 200 to 300 leave before the loop gets
-    // round to the 20 calls that have become overdue meanwhile.
-    assert turn(mut f, mut next_slot, 300, 10, 100) == 31
-    assert most_in_use_if_held_up_between_turns(10, 100) == 33
-    // What is left is the last burst, and the ring has not grown: 31 calls fit in 32 seats.
-    assert f.open() == 11
-    assert f.seats() == 32
-}
-
-test "a stall between the clock reading of a turn and its writes lets a fourth timeout's worth of calls into the ring" {
-    // A probe every 10 ns with 100 ns to be answered, and a server that answers nothing.
-    let f = Flights.starting_at(0)
-    let next_slot = 0u64
-    // The client is held up from the start until 100, and the loop reads the clock: eleven
-    // slots are due. Before it writes the first of them the client is held up again, until
-    // 199. The eleven calls leave then, with their deadlines at 299, for slots that were due
-    // at 100 at the latest.
-    assert held_turn(mut f, mut next_slot, 100, 0, 199, 10, 100) == 11
-    // The next turn follows at once: the nine slots due from 110 to 190 leave at 199.
-    assert turn(mut f, mut next_slot, 199, 10, 100) == 20
-    // Held up until 298: the ten slots due from 200 to 290 leave. Nothing is overdue yet.
-    assert turn(mut f, mut next_slot, 298, 10, 100) == 30
-    // Held up until 398: the ten slots due from 300 to 390 leave before the loop gets round to
-    // the 30 calls that have become overdue meanwhile.
-    assert turn(mut f, mut next_slot, 398, 10, 100) == 40
-    // More than three timeouts' worth, and within the limit for a client held up anywhere.
-    assert most_in_use_if_held_up_between_turns(10, 100) == 33
-    assert most_in_use(10, 100) == 44
-    // What is left is the last burst. The ring had to double: 40 calls do not fit in 32 seats.
-    assert f.open() == 10
-    assert f.seats() == 64
-}
-
-test "a steady loop against a silent server keeps one timeout's worth of calls in the ring" {
-    let f = Flights.starting_at(0)
-    let next_slot = 0u64
+    let turns = Turns.new(10, 100)
     let most = 0u64
-    for n in 0..1000 {
-        let in_use = turn(mut f, mut next_slot, n * 10, 10, 100)
+    for n in 0..1000u64 {
+        let in_use = turns.prompt_turn(mut f, n * 10)
         if in_use > most { most = in_use }
     }
     // Calls sent at t - 100 to t are in the ring when the call of t has just been sent: the
     // one sent at t - 100 is overdue, and is taken out in the same turn.
     assert most == 11
+    assert most == nfspulse.capacity.calls_in_step(10, 100, 1)
     assert f.open() == 10
     assert f.seats() == 32
 }
 
-test "the ring never holds more than three timeouts' worth of calls while the client is held up between turns only, whatever the replies" (seed: u64, mut random: std.Tape) {
+test "a backlog adds no more than one turn's writes to the calls that were in flight before it" {
+    // A probe every 10 ns with 100 ns to be answered, and a server that answers nothing.
+    let f = Flights.starting_at(0)
+    let turns = Turns.new(10, 100)
+    // The client is held up from the start until 100: the eleven slots due by then leave in
+    // three turns, four, four and three, with their deadlines at 200.
+    assert turns.prompt_turn(mut f, 100) == 4
+    assert turns.prompt_turn(mut f, 100) == 8
+    assert turns.prompt_turn(mut f, 100) == 11
+    // Nine probes on time, at 110 to 190, and a turn at 199 on which nothing is due. None of
+    // the twenty calls is overdue yet.
+    for n in 0..9u64 { assert turns.prompt_turn(mut f, 110 + n * 10) == 12 + n }
+    assert turns.prompt_turn(mut f, 199) == 20
+    // Held up again, until 300. Eleven slots are due, from 200 to 300, and all twenty calls in
+    // the ring are overdue. The turn writes four calls and then takes the twenty out: 24 in
+    // the ring at the most, and not 31, which is what a turn that wrote its whole batch first
+    // would come to.
+    assert turns.prompt_turn(mut f, 300) == 24
+    assert turns.prompt_turn(mut f, 300) == 8
+    assert turns.prompt_turn(mut f, 300) == 11
+    assert f.open() == 11
+    assert f.seats() == 32
+}
+
+test "the stalls that fill the ring most leave 3q + 3 calls and one turn's writes in it" {
+    // A probe every 10 ns with 59 ns to be answered, and no answers: q = 5. This is the way
+    // to the most calls that `scripts/ring-bound-search.py` finds for such settings.
+    let f = Flights.starting_at(0)
+    let turns = Turns.new(10, 59)
+    // Held up until 59, the client reads the clock: the six slots from 0 to 50 are due, none
+    // more than 59 behind. Held up again before the first write, until 117. The six calls
+    // leave then, four in one turn and two in the next, with their deadlines at 176.
+    assert turns.turn(mut f, 59, 117, 117) == 4
+    assert turns.turn(mut f, 117, 117, 117) == 6
+    // The next batch is read at 117: the six slots from 60 to 110, none more than 59 behind.
+    assert turns.prompt_turn(mut f, 117) == 10
+    assert turns.prompt_turn(mut f, 117) == 12
+    // The slots from 120 to 170 are served on time: eighteen calls, none overdue yet.
+    for n in 0..6u64 { assert turns.prompt_turn(mut f, 120 + n * 10) == 13 + n }
+    // Held up from before 176 until 210: the four slots from 180 to 210 are due, and the turn
+    // writes their calls before it looks for overdue ones.
+    assert turns.prompt_turn(mut f, 210) == 22
+    assert nfspulse.capacity.most_calls(10, 59, 1) == 22
+    // The turn then took out the twelve with their deadline at 176 and the four that were
+    // sent from 120 to 150. The ring never had to grow: 22 calls fit in 32 seats.
+    assert f.open() == 6
+    assert f.seats() == 32
+}
+
+test "the ring never holds more than 3q + 3 calls and one turn's writes, wherever the client is held up and whatever the replies" (seed: u64, mut random: std.Tape) {
     let interval_ns = 1 + random.pick(20)
     let timeout_ns = 1 + random.pick(200)
-    let limit = most_in_use_if_held_up_between_turns(interval_ns, timeout_ns)
+    let limit = nfspulse.capacity.most_calls(interval_ns, timeout_ns, 1)
     let f = Flights.starting_at(random.pick(0x1_0000_0000).to_u32())
-    let next_slot = 0u64
+    let turns = Turns.new(interval_ns, timeout_ns)
     let now_ns = 0u64
-    for _ in 0..300 {
-        // Mostly the next turn comes within an interval or two. Now and then the client is held
-        // up for as long as three timeouts.
-        now_ns += if random.pick(8) == 0 { random.pick(3 * timeout_ns + 1) } else { random.pick(2 * interval_ns + 1) }
+    for _ in 0..400 {
+        // The next turn follows at once when a batch is unfinished, and otherwise within an
+        // interval or two. Now and then the client is held up before it: for as long as three
+        // timeouts.
+        if !turns.has_batch() { now_ns += random.pick(2 * interval_ns + 1) }
+        if random.pick(8) == 0 { now_ns += random.pick(3 * timeout_ns + 1) }
         answer_some(mut f, mut random)
-        let in_use = turn(mut f, mut next_slot, now_ns, interval_ns, timeout_ns)
+        // Now and then it is held up after the clock reading and before the writes, and now
+        // and then after the writes and before it looks for overdue calls, each time for as
+        // long as two timeouts.
+        let read_ns = now_ns
+        if random.pick(4) == 0 { now_ns += random.pick(2 * timeout_ns + 1) }
+        let write_ns = now_ns
+        if random.pick(4) == 0 { now_ns += random.pick(2 * timeout_ns + 1) }
+        let in_use = turns.turn(mut f, read_ns, write_ns, now_ns)
         assert in_use <= limit
         // The ring doubles from 32 seats, so it is never twice as large as what it had to hold.
         assert f.seats() <= std.num.max(32, 2 * limit)
         // After the turn nothing overdue is left.
-        if f.next_deadline() is .Some(deadline_ns) { assert deadline_ns > now_ns }
-    }
-}
-
-test "the ring never holds more than four timeouts' worth of calls, wherever the client is held up and whatever the replies" (seed: u64, mut random: std.Tape) {
-    let interval_ns = 1 + random.pick(20)
-    let timeout_ns = 1 + random.pick(200)
-    let limit = most_in_use(interval_ns, timeout_ns)
-    let f = Flights.starting_at(random.pick(0x1_0000_0000).to_u32())
-    let next_slot = 0u64
-    let now_ns = 0u64
-    for _ in 0..300 {
-        // Held up while the loop waits, as above.
-        now_ns += if random.pick(6) == 0 { random.pick(3 * timeout_ns + 1) } else { random.pick(2 * interval_ns + 1) }
-        answer_some(mut f, mut random)
-        // And now and then held up after the clock reading of the turn, before some of its
-        // writes, for as long as two timeouts.
-        let read_ns = now_ns
-        let prompt = random.pick(4)
-        if random.pick(4) == 0 { now_ns += random.pick(2 * timeout_ns + 1) }
-        let in_use = held_turn(mut f, mut next_slot, read_ns, prompt, now_ns, interval_ns, timeout_ns)
-        assert in_use <= limit
-        assert f.seats() <= std.num.max(32, 2 * limit)
         if f.next_deadline() is .Some(deadline_ns) { assert deadline_ns > now_ns }
     }
 }

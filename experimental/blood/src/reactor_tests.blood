@@ -1,0 +1,1717 @@
+/// Tests of the reactor with several endpoints, on a simulated clock and network.
+///
+/// The loop under test is the program's. Each endpoint has a simulated server of its own, which
+/// listens at an address of its own and answers in its own manner: promptly, never, out of
+/// order, in pieces, with a record that is no reply, or by hanging up. The servers act between
+/// the two halves of each turn of the reactor, at the very instant the requests were written,
+/// so a server that answers after 3 ms is measured as exactly 3,000,000 ns.
+///
+/// Time is virtual and moves only while the reactor waits. A healthy endpoint must therefore
+/// show exactly the same samples whatever its neighbours do, and most tests here compare the
+/// two: the run of an endpoint next to a faulty one, and the run it would have had next to a
+/// healthy one.
+///
+/// Every run here is turned by `run`, which fails a test whose reactor makes `IDLE_TURNS` turns
+/// in a row without doing anything; see `nfspulse.watch`.
+namespace nfspulse.reactor
+
+priv const MS: u64 = 1_000_000
+
+/// The moment every run of these tests starts. `play` moves the clock to 50 ms before it,
+/// so that a time since the start cannot pass for a reading of the clock.
+priv const START: u64 = 1_050 * MS
+
+/// The first XID of endpoint 0. Endpoint `n` starts `n * XID_STEP` further on.
+priv const FIRST_XID: u32 = 0x4e46_5300
+priv const XID_STEP: u32 = 0x0100_0000
+
+/// A simulated clock, network and poller in place of the machine's. The watchdog of these
+/// tests is in `run`.
+priv layer World = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+    nfspulse.watch.WatchedClock,
+}
+
+/// A network on which a connection to server `n` takes `delay_ns` to come about. Without it a
+/// simulated connection is there at once, as on the loopback interface.
+priv layer SlowDial(n: u64, delay_ns: u64): std.sys.Net needs { std.sys.Net, std.sim.NetCtrl } {
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        if addr != address(n) { return std.sys.Net.connect_start(addr)? }
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: delay_ns })
+        let started = try std.sys.Net.connect_start(addr)
+        std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+        match move started {
+            .Ok(start) => start,
+            .Err(cause) => fail cause,
+        }
+    }
+    ..
+}
+
+/// A network whose sockets take nothing of a message that starts with an XID from `from_xid`
+/// up to, and not including, `until_xid`: the send buffer is full, as it is when a server has
+/// stopped reading.
+priv layer Clogged(from_xid: u32, until_xid: u32): std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let reader = std.bytes.Reader.new(tx.view_range(from + 4, from + 8))
+        let xid = reader.u32_be() ?? 0
+        if xid >= from_xid && xid < until_xid { fail std.sys.io(.WouldBlock, "") }
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    ..
+}
+
+/// A poller that adds two events of its own to what every wait reports, under the tokens
+/// `first` and `second`, each claiming that its socket is readable, writable, hung up and in
+/// error.
+priv layer Ghosts(first: u64, second: u64): std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
+        let ready = std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+        out.push(std.sys.PollEvent { token: std.sys.Token { raw: first }, readable: true, writable: true, hangup: true, error: true })
+        out.push(std.sys.PollEvent { token: std.sys.Token { raw: second }, readable: true, writable: true, hangup: true, error: true })
+        ready + 2
+    }
+    ..
+}
+
+/// A poller that, from `from_ns` on, adds an event under `token` to what every wait reports,
+/// claiming that its socket is readable, writable, hung up and in error.
+priv layer GhostFrom(from_ns: u64, token: u64): std.sys.Poll needs { std.sys.Poll, std.sim.ClockCtrl } {
+    fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
+        let ready = std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+        if std.sim.ClockCtrl.peek_ns() < from_ns { return ready }
+        out.push(std.sys.PollEvent { token: std.sys.Token { raw: token }, readable: true, writable: true, hangup: true, error: true })
+        ready + 1
+    }
+    ..
+}
+
+/// A network on which every write of a call takes the client `write_ns`. The servers' writes
+/// take no time, so what is measured is the client's own work getting in its own way.
+priv layer CostlyCalls(write_ns: u64): std.sys.Net needs { std.sys.Net, std.sim.ClockCtrl, std.sim.NetCtrl } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        // The word after the XID is 0 in a call and 1 in a reply.
+        let reader = std.bytes.Reader.new(tx.view_range(from + 8, from + 12))
+        let is_call = (reader.u32_be() ?? 1) == 0
+        let written = std.sys.Net.send_from(fd, tx, from)?
+        if is_call { std.sim.Env.advance_ns(write_ns) }
+        written
+    }
+    ..
+}
+
+/// A poller that fails every wait that begins at `from_ns` or later.
+priv layer BrokenPoller(from_ns: u64): std.sys.Poll needs { std.sys.Poll, std.sim.ClockCtrl } {
+    fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
+        if std.sim.ClockCtrl.peek_ns() >= from_ns { fail std.sys.io(.Invalid, "") }
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+/// A host on which every read takes `read_ns`: the clock is that much further on when a read
+/// returns. `run` provides it around the reactor alone, so the servers' reads take no time.
+priv layer SlowReads(read_ns: u64): std.sys.Net needs { std.sys.Net, std.sim.ClockCtrl, std.sim.NetCtrl } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let count = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        std.sim.Env.advance_ns(read_ns)
+        count
+    }
+    ..
+}
+
+/// A poller whose wait comes back late once: a wait that is under way at `from_ns` returns at
+/// `until_ns`. A client does this when it is stopped and continued, or gets no CPU.
+priv layer Stall(from_ns: u64, until_ns: u64): std.sys.Poll needs { std.sys.Poll, std.sim.ClockCtrl, std.sim.NetCtrl } {
+    fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
+        let ready = std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+        let now_ns = std.sim.Env.now_ns()
+        if now_ns < from_ns || now_ns >= until_ns { return ready }
+        std.sim.Env.advance_ns(until_ns - now_ns)
+        // What arrived meanwhile is ready when the wait returns, as it is after a real stall.
+        std.sys.Poll.wait(mut p, mut out, .Some(0))?
+    }
+    ..
+}
+
+// ---------------------------------------------------------------------------------------------
+// Simulated servers
+// ---------------------------------------------------------------------------------------------
+
+/// How a simulated server treats the calls it receives.
+@derive(Copy, Eq, Show)
+priv enum Manner {
+    /// Answers every call after `latency_ns`.
+    Prompt { latency_ns: u64 }
+    /// Takes the calls and answers none.
+    Silent
+    /// Answers the calls in pairs, the second of a pair first: `second_ns` after it arrives.
+    /// The answer to the first follows, `first_ns` after that call arrived. The bytes of a
+    /// stream arrive in the order they were written, so the server has to write the answers
+    /// in this order, and `first_ns` must leave room for it.
+    Swapped { first_ns: u64, second_ns: u64 }
+    /// Answers every call after `latency_ns`, except that it hangs up instead of answering call
+    /// number `every` of each connection, counted from one. The client sees the end of the
+    /// stream `latency_ns` after that call.
+    HangsUp { latency_ns: u64, every: u64 }
+    /// As `HangsUp`, but the first `bytes` bytes of the answer it does not finish reach the
+    /// client just before the end of the stream.
+    CutsOff { latency_ns: u64, every: u64, bytes: u64 }
+    /// Answers every call after `latency_ns`, in pieces of `piece` bytes that arrive `gap_ns`
+    /// apart.
+    Pieces { latency_ns: u64, piece: u64, gap_ns: u64 }
+    /// Answers every call after `latency_ns`, but the answer to call number `at` of each
+    /// connection, counted from zero, is a record that is no RPC reply.
+    Garbles { latency_ns: u64, at: u64 }
+    /// Holds its answers back and sends them together, `latency_ns` after every `every`th call.
+    AllAtOnce { latency_ns: u64, every: u64 }
+    /// Is not there: nothing listens at the address.
+    Absent
+}
+
+/// The connection a server has.
+priv enum Line {
+    Closed
+    Open { fd: std.os.Fd }
+}
+
+/// A simulated server: one address, one connection at a time.
+priv struct Server {
+    manner: Manner
+    /// The listening socket, unless the server is `Absent`.
+    door: Line
+    line: Line
+    /// Bytes received that are not a whole call yet.
+    inbox: std.bytes.Bytes
+    /// Connections accepted.
+    accepted: u64
+    /// Calls received on the connection that is open.
+    on_this_line: u64
+    /// The XID of every call received, in the order of arrival.
+    xids: Vec<u32>
+    /// When each of those calls was received.
+    arrivals: Vec<u64>
+    /// XIDs of the calls whose answers are held back (`AllAtOnce`, `Swapped`).
+    held: Vec<u32>
+    /// When the call whose answer `Swapped` holds back arrived.
+    held_since_ns: u64
+    /// When the server last saw the end of the stream from its client.
+    left_ns: Option<u64>
+}
+
+/// The servers of a test. Server `n` is endpoint `n`'s.
+priv struct Farm {
+    servers: Vec<Server>
+}
+
+/// The address of server `n`: one of the addresses that RFC 5737 sets aside for examples.
+priv fn address(n: u64) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xc000_0201 + n.to_u32()), 2049)
+}
+
+priv fn first_xid(n: u64) -> u32 {
+    FIRST_XID.wrapping_add(n.to_u32().wrapping_mul(XID_STEP))
+}
+
+priv fn Farm.new() -> Farm {
+    Farm { servers: Vec.new_linear<Server>() }
+}
+
+/// Adds a server that listens at the next address.
+priv fn Farm.add(mut f: Farm, manner: Manner) needs { std.sys.Net } fails { std.sys.IoError } {
+    let door = if manner == .Absent { Line.Closed } else { Line.Open { fd: std.sys.Net.listen(address(f.servers.len()), std.sys.ListenOptions {})? } }
+    f.servers.push_linear(Server {
+        manner,
+        door: move door,
+        line: .Closed,
+        inbox: std.bytes.Bytes.new(),
+        accepted: 0,
+        on_this_line: 0,
+        xids: [],
+        arrivals: [],
+        held: [],
+        held_since_ns: 0,
+        left_ns: .None,
+    })
+}
+
+priv fn Farm.close(move f: Farm) needs { std.sys.Net } {
+    let Farm { servers } = move f
+    Vec.drain_with(move servers) { move server => {
+        let Server { door, line, .. } = move server
+        match move door {
+            .Closed => {},
+            .Open { fd } => std.sys.Net.close_quiet(move fd),
+        }
+        match move line {
+            .Closed => {},
+            .Open { fd } => std.sys.Net.close_quiet(move fd),
+        }
+    } }
+}
+
+/// Lets every server take the connections and the calls that have reached it, and act on them.
+priv fn Farm.serve(mut f: Farm) needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl } {
+    for n in 0..f.servers.len() { f.servers[n].serve() }
+}
+
+/// The next connection that is waiting at the door, if there is one.
+priv fn Server.next_caller(s: Server) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let .Open { fd } = s.door else { return .None }
+    let accepted = try std.sys.Net.accept_nonblocking(fd)
+    match move accepted {
+        .Ok(caller) => .Some(move caller),
+        .Err(_) => .None,
+    }
+}
+
+priv fn Server.hang_up(mut s: Server) needs { std.sys.Net } {
+    let old = std.mem.replace(mut s.line, Line.Closed)
+    match move old {
+        .Closed => {},
+        .Open { fd } => std.sys.Net.close_quiet(move fd),
+    }
+}
+
+priv fn Server.serve(mut s: Server) needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl } {
+    // A new connection takes the place of the one before it.
+    loop {
+        let .Some(fd) = s.next_caller() else { break }
+        s.hang_up()
+        let gone = std.mem.replace(mut s.line, Line.Open { fd: move fd })
+        match move gone {
+            .Closed => {},
+            .Open { fd } => std.sys.Net.close_quiet(move fd),
+        }
+        s.accepted += 1
+        s.on_this_line = 0
+        s.inbox.clear()
+        s.held = []
+        continue
+    }
+    let client_left = false
+    if s.line is .Open { fd } {
+        loop {
+            let count = try std.sys.Net.recv_upto(fd, mut s.inbox, 65536)
+            match move count {
+                .Ok(number) => {
+                    if number == 0 {
+                        client_left = true
+                        break
+                    }
+                },
+                .Err(_) => break,
+            }
+            continue
+        }
+    }
+    // A call is 44 bytes: the record mark and ten words, the first of which is the XID.
+    loop {
+        if s.inbox.len() < 44 { break }
+        let reader = std.bytes.Reader.new(s.inbox.view_range(4, 8))
+        let xid = reader.u32_be() ?? 0
+        s.inbox.consume(44)
+        s.take_call(xid)
+        continue
+    }
+    if client_left {
+        s.left_ns = .Some(std.sys.Clock.now())
+        s.hang_up()
+    }
+}
+
+/// Acts on one call.
+priv fn Server.take_call(mut s: Server, xid: u32) needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl } {
+    let number = s.on_this_line
+    s.on_this_line += 1
+    s.xids.push(xid)
+    s.arrivals.push(std.sys.Clock.now())
+    match s.manner {
+        .Prompt { latency_ns } => s.say(null_reply(xid), latency_ns),
+        .Silent => {},
+        .Swapped { first_ns, second_ns } => {
+            if number % 2 == 0 {
+                s.held.push(xid)
+                s.held_since_ns = std.sys.Clock.now()
+            } else {
+                s.say(null_reply(xid), second_ns)
+                let first = s.held[0]
+                s.held = []
+                s.say(null_reply(first), (s.held_since_ns + first_ns).saturating_sub(std.sys.Clock.now()))
+            }
+        },
+        .HangsUp { latency_ns, every } => {
+            if number + 1 == every { s.say_goodbye(latency_ns) } else { s.say(null_reply(xid), latency_ns) }
+        },
+        .CutsOff { latency_ns, every, bytes } => {
+            if number + 1 == every {
+                let reply = null_reply(xid)
+                let part = std.bytes.Bytes.with_capacity(bytes)
+                part.push_bytes(reply.view_range(0, bytes))
+                s.say(part, latency_ns)
+                s.say_goodbye(latency_ns)
+            } else {
+                s.say(null_reply(xid), latency_ns)
+            }
+        },
+        .Pieces { latency_ns, piece, gap_ns } => {
+            let reply = null_reply(xid)
+            let from = 0u64
+            let delay_ns = latency_ns
+            loop {
+                if from >= reply.len() { break }
+                let to = std.num.min(from + piece, reply.len())
+                let part = std.bytes.Bytes.with_capacity(to - from)
+                part.push_bytes(reply.view_range(from, to))
+                // The last piece completes the reply, so it is the one that arrives on time.
+                let before_the_end = (reply.len() - to + piece - 1) / piece
+                s.say(part, delay_ns.saturating_sub(before_the_end * gap_ns))
+                from = to
+                continue
+            }
+        },
+        .Garbles { latency_ns, at } => {
+            // A call where a reply should be: message type 0.
+            if number == at { s.say(record([xid, 0, 2, 100003, 3, 0, 0, 0, 0, 0]), latency_ns) } else { s.say(null_reply(xid), latency_ns) }
+        },
+        .AllAtOnce { latency_ns, every } => {
+            s.held.push(xid)
+            if s.held.len() == every {
+                let all = std.bytes.Bytes.new()
+                for held in s.held { all.push_bytes(null_reply(held)) }
+                s.held = []
+                s.say(all, latency_ns)
+            }
+        },
+        .Absent => {},
+    }
+}
+
+/// Writes `bytes` so that they reach the client `delay_ns` from now.
+priv fn Server.say(s: Server, bytes: std.bytes.Bytes, delay_ns: u64) needs { std.sys.Net, std.sim.NetCtrl } {
+    let .Open { fd } = s.line else { return }
+    std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: delay_ns })
+    let _ = try std.sys.Net.send_from(fd, bytes, 0)
+    std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+}
+
+/// Closes the sending side so that the client sees the end of the stream `delay_ns` from now.
+priv fn Server.say_goodbye(s: Server, delay_ns: u64) needs { std.sys.Net, std.sim.NetCtrl } {
+    let .Open { fd } = s.line else { return }
+    std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: delay_ns })
+    let _ = try std.sys.Net.shutdown_write(fd)
+    std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+}
+
+/// One RPC record in one fragment that holds `words`.
+priv fn record(words: [u32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(4 + 4 * words.len())
+    b.push_u32_be(0x8000_0000 | (4 * words.len()).to_u32())
+    for word in words { b.push_u32_be(word) }
+    b
+}
+
+/// A successful NULL reply (RFC 5531 section 9): xid, REPLY, MSG_ACCEPTED, an empty AUTH_NONE
+/// verifier, SUCCESS.
+priv fn null_reply(xid: u32) -> std.bytes.Bytes {
+    record([xid, 1, 0, 0, 0, 0])
+}
+
+// ---------------------------------------------------------------------------------------------
+// A run
+// ---------------------------------------------------------------------------------------------
+
+/// What every endpoint of a run is asked to do.
+@derive(Copy, Eq, Show)
+priv struct Order {
+    interval_ns: u64
+    timeout_ns: u64
+    count: u64
+}
+
+priv fn order(interval_ms: u64, timeout_ms: u64, count: u64) -> Order {
+    Order { interval_ns: interval_ms * MS, timeout_ns: timeout_ms * MS, count }
+}
+
+/// When the first probe of endpoint `n` of `of` is due, as time since the start of the run:
+/// the endpoints share the first half of the interval evenly, as in the reference.
+priv fn offset(n: u64, of: u64, interval_ns: u64) -> u64 {
+    interval_ns / 2 / of * n
+}
+
+/// How a run is set up.
+@derive(Copy, Eq, Show)
+priv struct Setup {
+    order: Order
+    /// Whether the endpoints are connected before the run, as the program does it, or left to
+    /// connect in their first turn.
+    prepared: bool
+    /// Whether the endpoints share the first half of the interval, as in the program, or are
+    /// all due at the same moments.
+    staggered: bool
+    /// The first XID of endpoint 0.
+    first_xid: u32
+    /// The most turns in a row that the run may make without the clock moving. A run that
+    /// makes more is stopped where it is, and its test then finds slots without an outcome.
+    /// A test that says how many turns a backlog takes sets this, so that a reactor which
+    /// takes a hundred times as many fails the test and does not keep it busy for minutes.
+    most_turns_at_once: u64
+    /// What every read of the reactor costs in time.
+    read_ns: u64
+}
+
+priv fn setup(interval_ms: u64, timeout_ms: u64, count: u64) -> Setup {
+    Setup {
+        order: order(interval_ms, timeout_ms, count),
+        prepared: true,
+        staggered: true,
+        first_xid: FIRST_XID,
+        most_turns_at_once: std.u64.MAX,
+        read_ns: 0,
+    }
+}
+
+/// A reactor with one endpoint for every server of `farm`, each with its timetable.
+priv fn reactor_for(mut farm: Farm, setup: Setup, mut out: Vec<nfspulse.endpoint.Event>) -> Reactor
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl }
+    fails { std.sys.IoError }
+{
+    let reactor = Reactor.open()?
+    let of = farm.servers.len()
+    for n in 0..of {
+        let xid = setup.first_xid.wrapping_add(n.to_u32().wrapping_mul(XID_STEP))
+        reactor.add(nfspulse.endpoint.Endpoint.new(n, .Some(address(n)), setup.order.timeout_ns, xid))
+    }
+    if setup.prepared {
+        reactor.connect_all(mut out)
+        farm.serve()
+    }
+    for n in 0..of {
+        let first_offset_ns = if setup.staggered { offset(n, of, setup.order.interval_ns) } else { 0 }
+        let timetable = nfspulse.schedule.Timetable { first_offset_ns, interval_ns: setup.order.interval_ns, limit: .Some(setup.order.count) }
+        reactor.begin(n, timetable, START)
+    }
+    reactor
+}
+
+priv fn mark(traffic: std.sync.Shared<std.sync.Mutex<nfspulse.watch.Traffic>>, outcomes: u64) -> nfspulse.watch.Mark
+    needs { std.sim.ClockCtrl }
+{
+    nfspulse.watch.Mark { clock_ns: std.sim.ClockCtrl.peek_ns(), outcomes, effort: nfspulse.watch.Traffic.so_far(traffic) }
+}
+
+/// How many of the events from position `from` on are outcomes of probes.
+priv fn outcomes_from(events: Vec<nfspulse.endpoint.Event>, from: u64) -> u64 {
+    let found = 0u64
+    for position in from..events.len() {
+        if events[position].what is .Probe { .. } { found += 1 }
+    }
+    found
+}
+
+/// Bytes that the reactor may move for one slot before a run is taken to have run away.
+priv const TRAFFIC_FOR_A_SLOT: u64 = 128
+
+/// Turns the reactor until every endpoint is finished. The servers act between the two halves
+/// of each turn. Fails the test if the reactor turns without doing anything.
+///
+/// The run is also stopped where it is, so that its test finds slots without an outcome, when
+/// the reactor has moved more than `most_traffic` bytes, or made more than
+/// `setup.most_turns_at_once` turns in a row without the clock moving. Such a reactor is not stuck, and the watchdog
+/// rightly leaves it alone; it would keep the simulated network busy for minutes.
+priv fn run(mut reactor: Reactor, mut farm: Farm, setup: Setup, most_traffic: u64, mut out: Vec<nfspulse.endpoint.Event>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl }
+{
+    // What the reactor moves over the network is counted around it, and not by it. The
+    // servers act outside the count.
+    let traffic = nfspulse.watch.Traffic.shared()
+    defer std.sync.Shared.release_mutex(move traffic)
+    // Outcomes of probes count as something done, and what happens to a connection does not:
+    // an endpoint that dials again and again at one instant reports a failed attempt in every
+    // turn, and is stuck all the same.
+    let outcomes = outcomes_from(out, 0)
+    let looked_at = out.len()
+    let idleness = nfspulse.watch.Idleness.since(mark(traffic, outcomes))
+    let turns_at_once = 0u64
+    loop {
+        if reactor.is_finished() { break }
+        let before_ns = std.sim.ClockCtrl.peek_ns()
+        provide { nfspulse.watch.CountedNet(traffic) } { reactor.work(mut out) }
+        farm.serve()
+        provide { SlowReads(setup.read_ns) } {
+            provide { nfspulse.watch.CountedNet(traffic) } { reactor.attend(mut out) }
+        }
+        outcomes += outcomes_from(out, looked_at)
+        looked_at = out.len()
+        idleness.check(mark(traffic, outcomes))
+        if std.sim.ClockCtrl.peek_ns() > before_ns { turns_at_once = 0 } else { turns_at_once += 1 }
+        if turns_at_once > setup.most_turns_at_once { break }
+        if nfspulse.watch.Traffic.so_far(traffic) > most_traffic { break }
+        continue
+    }
+}
+
+/// The samples of endpoint `n`, in the order their outcomes became known.
+priv fn samples_of(events: Vec<nfspulse.endpoint.Event>, n: u64) -> Vec<nfspulse.prober.Sample> {
+    let samples: Vec<nfspulse.prober.Sample> = []
+    for event in events {
+        if event.endpoint == n {
+            if event.what is .Probe { sample } { samples.push(sample) }
+        }
+    }
+    samples
+}
+
+priv fn answered(slot: u64, scheduled_ns: u64, latency_ns: u64) -> nfspulse.prober.Sample {
+    nfspulse.prober.Sample { slot, scheduled_ns, sent_late: false, outcome: .Answered { latency_ns } }
+}
+
+priv fn lost_on_time(slot: u64, scheduled_ns: u64) -> nfspulse.prober.Sample {
+    nfspulse.prober.Sample { slot, scheduled_ns, sent_late: false, outcome: .Lost }
+}
+
+/// What a run left behind.
+priv struct Played {
+    events: Vec<nfspulse.endpoint.Event>
+    /// For each server, when each call reached it.
+    arrivals: Vec<Vec<u64>>
+    /// For each server, the XID of each call that reached it.
+    xids: Vec<Vec<u32>>
+    /// For each server, the connections it accepted.
+    accepted: Vec<u64>
+    /// For each server, when it last saw its client close the connection, before the reactor
+    /// as a whole was closed.
+    left: Vec<Option<u64>>
+    counters: Vec<nfspulse.endpoint.Counters>
+    most_in_flight: Vec<u64>
+    /// For each endpoint, the XID its next call would have carried.
+    next_xids: Vec<u32>
+    /// For each endpoint, the seats its ledger has when the run is over.
+    seats: Vec<u64>
+    stats: Stats
+    /// The clock when the last outcome was known.
+    end_ns: u64
+    /// Sockets of the simulated network that are still open when everything is closed.
+    sockets_left: u64
+}
+
+/// Runs one endpoint against each of `manners` and returns what the run left behind. The clock
+/// must be at the beginning of the simulation.
+priv fn play(manners: [Manner], setup: Setup) -> Played
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl }
+    fails { std.sys.IoError }
+{
+    let farm = Farm.new()
+    let played = try play_on(mut farm, manners, setup)
+    farm.close()
+    match move played {
+        .Ok(result) => {
+            result.sockets_left = std.sim.NetCtrl.open_socket_count()
+            result
+        },
+        .Err(cause) => fail cause,
+    }
+}
+
+priv fn play_on(mut farm: Farm, manners: [Manner], setup: Setup) -> Played
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl }
+    fails { std.sys.IoError }
+{
+    for manner in manners { farm.add(manner)? }
+    // To 50 ms before `START`.
+    std.sim.Env.advance_ns(1_000 * MS)
+    let events: Vec<nfspulse.endpoint.Event> = []
+    let reactor = reactor_for(mut farm, setup, mut events)?
+    // A probe is one call of 44 bytes and at most one reply of 28, or one record of a server
+    // that garbles. A reactor that moves more than 128 bytes for each slot is writing calls
+    // that no slot asked for, or bytes that are no call.
+    let most_traffic = manners.len() * setup.order.count * TRAFFIC_FOR_A_SLOT
+    run(mut reactor, mut farm, setup, most_traffic, mut events)
+    let played = Played {
+        events: [],
+        arrivals: [],
+        xids: [],
+        accepted: [],
+        left: [],
+        counters: [],
+        most_in_flight: [],
+        next_xids: [],
+        seats: [],
+        stats: reactor.stats(),
+        end_ns: std.sys.Clock.now(),
+        sockets_left: 0,
+    }
+    for n in 0..farm.servers.len() {
+        played.arrivals.push(farm.servers[n].arrivals.clone())
+        played.xids.push(farm.servers[n].xids.clone())
+        played.accepted.push(farm.servers[n].accepted)
+        played.left.push(farm.servers[n].left_ns)
+        played.counters.push(reactor.counters(n))
+        played.most_in_flight.push(reactor.most_in_flight(n))
+        played.next_xids.push(reactor.next_xid(n).raw)
+        played.seats.push(reactor.ledger_seats(n))
+    }
+    reactor.close()
+    played.events = move events
+    played
+}
+
+/// The sample of slot `slot` of endpoint `n`. Fails the test if there is not exactly one.
+priv fn sample_of(events: Vec<nfspulse.endpoint.Event>, n: u64, slot: u64) -> nfspulse.prober.Sample needs { std.test.Asserts } {
+    let found: Vec<nfspulse.prober.Sample> = []
+    for sample in samples_of(events, n) {
+        if sample.slot == slot { found.push(sample) }
+    }
+    if found.len() != 1 { std.test.fail_msg("endpoint $n has ${found.len()} samples for slot $slot, expected one") }
+    found[0]
+}
+
+/// Fails the test unless endpoint `n` has exactly one sample for each of its `count` slots.
+priv fn one_outcome_each(events: Vec<nfspulse.endpoint.Event>, n: u64, count: u64) needs { std.test.Asserts } {
+    let seen: Vec<u64> = Vec.filled(count, 0)
+    for sample in samples_of(events, n) {
+        if sample.slot >= count { std.test.fail_msg("endpoint $n has a sample for slot ${sample.slot}, which its timetable does not have") }
+        seen[sample.slot] += 1
+    }
+    for slot in 0..count {
+        if seen[slot] != 1 { std.test.fail_msg("endpoint $n has ${seen[slot]} samples for slot $slot, expected one") }
+    }
+}
+
+/// The events of endpoint `n` that are not samples.
+priv fn link_events_of(events: Vec<nfspulse.endpoint.Event>, n: u64) -> Vec<nfspulse.endpoint.What> {
+    let found: Vec<nfspulse.endpoint.What> = []
+    for event in events {
+        if event.endpoint == n {
+            if !(event.what is .Probe { .. }) { found.push(event.what.clone()) }
+        }
+    }
+    found
+}
+
+/// The waits before the next attempt that the link events of endpoint `n` announce, in order.
+priv fn retries_of(events: Vec<nfspulse.endpoint.Event>, n: u64) -> Vec<Option<u64>> {
+    let found: Vec<Option<u64>> = []
+    for event in events {
+        if event.endpoint == n {
+            match event.what {
+                .Disconnected { retry_in_ns, .. } => found.push(retry_in_ns),
+                .CannotConnect { retry_in_ns, .. } => found.push(retry_in_ns),
+                _ => {},
+            }
+        }
+    }
+    found
+}
+
+/// How many samples of each kind an endpoint has.
+@derive(Copy, Eq, Show)
+priv struct Count {
+    answered: u64
+    answered_late: u64
+    lost: u64
+    lost_late: u64
+    errors: u64
+}
+
+priv fn count_of(events: Vec<nfspulse.endpoint.Event>, n: u64) -> Count {
+    let count = Count { answered: 0, answered_late: 0, lost: 0, lost_late: 0, errors: 0 }
+    for event in events {
+        if event.endpoint == n {
+            if event.what is .Probe { sample } {
+                match sample.outcome {
+                    .Answered { .. } => if sample.sent_late { count.answered_late += 1 } else { count.answered += 1 },
+                    .Lost => if sample.sent_late { count.lost_late += 1 } else { count.lost += 1 },
+                    .ErrorReply { .. } => count.errors += 1,
+                }
+            }
+        }
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------------------------
+// Healthy endpoints
+// ---------------------------------------------------------------------------------------------
+
+test "two healthy endpoints keep their own timetables and get their own latencies" {
+    provide { World } {
+        let played = play([.Prompt { latency_ns: 3 * MS }, .Prompt { latency_ns: 7 * MS }], setup(100, 2_000, 5))?
+
+        // The second endpoint's probes are due a quarter of an interval after the first's.
+        for slot in 0..5u64 {
+            assert samples_of(played.events, 0)[slot] == answered(slot, slot * 100 * MS, 3 * MS)
+            assert samples_of(played.events, 1)[slot] == answered(slot, 25 * MS + slot * 100 * MS, 7 * MS)
+            // Each call left at its scheduled moment, with the XIDs of its own endpoint.
+            assert played.arrivals[0][slot] == START + slot * 100 * MS
+            assert played.arrivals[1][slot] == START + 25 * MS + slot * 100 * MS
+            assert played.xids[0][slot] == first_xid(0) + slot.to_u32()
+            assert played.xids[1][slot] == first_xid(1) + slot.to_u32()
+        }
+        one_outcome_each(played.events, 0, 5)
+        one_outcome_each(played.events, 1, 5)
+        assert link_events_of(played.events, 0) == [.Connected]
+        assert link_events_of(played.events, 1) == [.Connected]
+        // The run is over when the last reply is read, and not a moment later.
+        assert played.end_ns == START + 425 * MS + 7 * MS
+        assert played.sockets_left == 0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A healthy endpoint beside a faulty one
+// ---------------------------------------------------------------------------------------------
+
+test "a server that answers nothing loses its own probes and leaves its neighbour's samples as they were" {
+    // A probe every 10 ms with 200 ms to be answered. The second endpoint's slots are a quarter
+    // of an interval after the first's.
+    let beside_healthy = provide { World } { play([.Prompt { latency_ns: 3 * MS }, .Prompt { latency_ns: 3 * MS }], setup(10, 200, 30))? }
+    let beside_silent = provide { World } { play([.Prompt { latency_ns: 3 * MS }, .Silent], setup(10, 200, 30))? }
+
+    assert samples_of(beside_silent.events, 0) == samples_of(beside_healthy.events, 0)
+    assert beside_silent.arrivals[0] == beside_healthy.arrivals[0]
+    for slot in 0..30u64 {
+        assert samples_of(beside_silent.events, 0)[slot] == answered(slot, slot * 10 * MS, 3 * MS)
+        // Every probe of the silent server left on time and was given up at its deadline.
+        assert samples_of(beside_silent.events, 1)[slot] == lost_on_time(slot, 2_500_000 + slot * 10 * MS)
+        assert beside_silent.arrivals[1][slot] == START + 2_500_000 + slot * 10 * MS
+    }
+    one_outcome_each(beside_silent.events, 0, 30)
+    one_outcome_each(beside_silent.events, 1, 30)
+    // The last probe of the silent server is given up 200 ms after it left.
+    assert beside_silent.end_ns == START + 2_500_000 + 290 * MS + 200 * MS
+    // One timeout's worth of calls in flight, and one more for the moment before the oldest is
+    // given up.
+    assert beside_silent.most_in_flight[1] == 21
+    assert beside_silent.sockets_left == 0
+}
+
+test "an address where nothing listens loses its probes, is tried again ever more slowly, and leaves its neighbour alone" {
+    // A probe every 100 ms for three seconds. Nothing listens at the second address, so every
+    // attempt is refused at once: the one before the run, the one at its start, and those 250,
+    // 500 and 1000 ms after the one before. The attempt 2000 ms after that would be past the
+    // end of the run.
+    let beside_healthy = provide { World } { play([.Prompt { latency_ns: 3 * MS }, .Prompt { latency_ns: 3 * MS }], setup(100, 2_000, 30))? }
+    let beside_absent = provide { World } { play([.Prompt { latency_ns: 3 * MS }, .Absent], setup(100, 2_000, 30))? }
+
+    assert samples_of(beside_absent.events, 0) == samples_of(beside_healthy.events, 0)
+    assert beside_absent.arrivals[0] == beside_healthy.arrivals[0]
+    for slot in 0..30u64 {
+        assert samples_of(beside_absent.events, 0)[slot] == answered(slot, slot * 100 * MS, 3 * MS)
+        // Lost when it came due, and not a late send: there was no connection to send it on.
+        assert samples_of(beside_absent.events, 1)[slot] == lost_on_time(slot, 25 * MS + slot * 100 * MS)
+    }
+    one_outcome_each(beside_absent.events, 1, 30)
+    assert retries_of(beside_absent.events, 1) == [.None, .Some(250 * MS), .Some(500 * MS), .Some(1_000 * MS), .Some(2_000 * MS)]
+    assert beside_absent.counters[1].failed_attempts == 5
+    assert beside_absent.counters[1].connections == 0
+    assert beside_absent.counters[1].sent == 0
+    assert beside_absent.end_ns == START + 2_925 * MS
+    assert beside_absent.sockets_left == 0
+}
+
+test "an address that does not answer a connection attempt is given up after the timeout, and its neighbour is not held up" {
+    // A probe every 10 ms for one second, with a timeout of 200 ms. The second server never
+    // completes a connection. The endpoint starts its first attempt 50 ms before the run and
+    // gives it up 200 ms later, waits 250 ms, tries for another 200 ms, and would wait 500 ms.
+    // Nothing in the reactor waits for the attempt: the first endpoint is probed throughout.
+    let mine = Setup { prepared: false, ..setup(10, 200, 100) }
+    let beside_healthy = provide { World } { play([.Prompt { latency_ns: 3 * MS }, .Prompt { latency_ns: 3 * MS }], mine)? }
+    let beside_dead = provide { World } {
+        provide { SlowDial(1, 3_600_000 * MS) } { play([.Prompt { latency_ns: 3 * MS }, .Silent], mine)? }
+    }
+
+    assert samples_of(beside_dead.events, 0) == samples_of(beside_healthy.events, 0)
+    assert beside_dead.arrivals[0] == beside_healthy.arrivals[0]
+    for slot in 0..100u64 {
+        assert samples_of(beside_dead.events, 0)[slot] == answered(slot, slot * 10 * MS, 3 * MS)
+        // A slot that comes due during an attempt, or between two, is lost and is not a late
+        // send.
+        assert samples_of(beside_dead.events, 1)[slot] == lost_on_time(slot, 2_500_000 + slot * 10 * MS)
+    }
+    one_outcome_each(beside_dead.events, 1, 100)
+    assert retries_of(beside_dead.events, 1) == [.Some(250 * MS), .Some(500 * MS)]
+    assert beside_dead.counters[1].failed_attempts == 2
+    assert beside_dead.accepted[1] == 0
+    // Every socket of an attempt that was given up is closed.
+    assert beside_dead.sockets_left == 0
+}
+
+test "a server that keeps hanging up is reconnected each time, and its neighbour's samples stay as they were" {
+    // A probe every 100 ms. The second server hangs up instead of answering the third call of
+    // each connection. Its endpoint's slots are at 25, 125, 225 ms and so on:
+    //
+    //   25, 125       answered after 2 ms
+    //   225           the end of the stream comes at 227 ms: lost at once, not at its deadline
+    //   325, 425      no connection: lost when due. The reconnect is at 227 + 250 = 477 ms.
+    //   525, 625      answered on the second connection
+    //   725           lost at 727 ms; reconnect at 977 ms (an answer made the wait short again)
+    //   825, 925      lost
+    //   1025, 1125    answered on the third connection
+    let beside_healthy = provide { World } { play([.Prompt { latency_ns: 3 * MS }, .Prompt { latency_ns: 2 * MS }], setup(100, 2_000, 12))? }
+    let beside_flaky = provide { World } { play([.Prompt { latency_ns: 3 * MS }, .HangsUp { latency_ns: 2 * MS, every: 3 }], setup(100, 2_000, 12))? }
+
+    assert samples_of(beside_flaky.events, 0) == samples_of(beside_healthy.events, 0)
+    assert beside_flaky.arrivals[0] == beside_healthy.arrivals[0]
+    for slot in 0..12u64 { assert samples_of(beside_flaky.events, 0)[slot] == answered(slot, slot * 100 * MS, 3 * MS) }
+
+    let expected: Vec<nfspulse.prober.Sample> = []
+    for slot in 0..12u64 {
+        let scheduled_ns = 25 * MS + slot * 100 * MS
+        let is_answered = slot % 5 < 2
+        expected.push(if is_answered { answered(slot, scheduled_ns, 2 * MS) } else { lost_on_time(slot, scheduled_ns) })
+    }
+    assert samples_of(beside_flaky.events, 1) == expected
+    assert link_events_of(beside_flaky.events, 1) == [
+        .Connected,
+        .Disconnected { why: .ServerClosed, retry_in_ns: .Some(250 * MS) },
+        .Connected,
+        .Disconnected { why: .ServerClosed, retry_in_ns: .Some(250 * MS) },
+        .Connected,
+    ]
+    assert beside_flaky.counters[1].connections == 3
+    assert beside_flaky.counters[1].lost_links == 2
+    assert beside_flaky.accepted[1] == 3
+    // The XIDs go on where they were on each new connection: eight calls, eight XIDs in a row.
+    assert beside_flaky.xids[1].len() == 8
+    for n in 0..8u64 { assert beside_flaky.xids[1][n] == first_xid(1) + n.to_u32() }
+    assert beside_flaky.end_ns == START + 1_127 * MS
+    assert beside_flaky.sockets_left == 0
+}
+
+test "the XIDs go on across a reconnect that falls on their wrap" {
+    // As above, with the second endpoint's XIDs starting three before the highest.
+    let mine = Setup { first_xid: 0xffff_fffdu32.wrapping_sub(XID_STEP), ..setup(100, 2_000, 12) }
+    let played = provide { World } { play([.Prompt { latency_ns: 3 * MS }, .HangsUp { latency_ns: 2 * MS, every: 3 }], mine)? }
+
+    assert played.xids[1] == [0xffff_fffd, 0xffff_fffe, 0xffff_ffff, 0, 1, 2, 3, 4]
+    assert count_of(played.events, 1) == Count { answered: 6, answered_late: 0, lost: 6, lost_late: 0, errors: 0 }
+    for slot in 0..12u64 {
+        let is_answered = slot % 5 < 2
+        assert sample_of(played.events, 1, slot).outcome == (if is_answered { nfspulse.prober.Outcome.Answered { latency_ns: 2 * MS } } else { nfspulse.prober.Outcome.Lost })
+    }
+}
+
+test "a connection that takes 30 ms to open loses exactly the probes that came due meanwhile, none of them a late send" {
+    // A probe every 10 ms. The second server hangs up instead of answering the third call of a
+    // connection, and a connection to it takes 30 ms. Its slots are at 2.5, 12.5, 22.5 ms and
+    // so on:
+    //
+    //   2.5, 12.5          answered after 2 ms (the first connection was opened before the run)
+    //   22.5               the end of the stream at 24.5 ms: lost at once
+    //   32.5 to 272.5      no connection: lost when due. The attempt starts at 274.5 ms.
+    //   282.5 to 302.5     due during the attempt, which succeeds at 304.5 ms: lost when due
+    //   312.5, 322.5       answered on the second connection
+    //   332.5              lost at 334.5 ms; the next attempt starts at 584.5 ms
+    //   342.5 to 582.5     lost when due
+    //   592.5              due during the attempt: lost, and the run is over
+    let mine = Setup { prepared: false, ..setup(10, 200, 60) }
+    let played = provide { World } {
+        provide { SlowDial(1, 30 * MS) } { play([.Prompt { latency_ns: 3 * MS }, .HangsUp { latency_ns: 2 * MS, every: 3 }], mine)? }
+    }
+
+    for slot in 0..60u64 {
+        assert samples_of(played.events, 0)[slot] == answered(slot, slot * 10 * MS, 3 * MS)
+        let scheduled_ns = 2_500_000 + slot * 10 * MS
+        let is_answered = slot == 0 || slot == 1 || slot == 31 || slot == 32
+        assert samples_of(played.events, 1)[slot] == (if is_answered { answered(slot, scheduled_ns, 2 * MS) } else { lost_on_time(slot, scheduled_ns) })
+    }
+    one_outcome_each(played.events, 1, 60)
+    assert played.counters[1].connections == 2
+    assert played.counters[1].lost_links == 2
+    assert played.counters[1].failed_attempts == 0
+    // The third attempt was under way when the run ended, and never reached the server.
+    assert played.accepted[1] == 2
+    assert played.xids[1].len() == 6
+    assert played.end_ns == START + 593 * MS
+    assert played.sockets_left == 0
+}
+
+test "what a server had sent of a reply when it hung up does not reach into the next connection" {
+    // The run of the server that hangs up instead of answering every third call, and the same
+    // run with a server that sends the first ten bytes of that answer before it hangs up: the
+    // record mark, the XID and half a word. Those bytes belong to a connection that is over.
+    // Kept, they would be read as the beginning of the first reply on the next connection,
+    // which would then be no reply at all.
+    let neighbour = Manner.Prompt { latency_ns: 3 * MS }
+    let hangs_up = provide { World } { play([neighbour, .HangsUp { latency_ns: 2 * MS, every: 3 }], setup(100, 2_000, 12))? }
+    let cuts_off = provide { World } { play([neighbour, .CutsOff { latency_ns: 2 * MS, every: 3, bytes: 10 }], setup(100, 2_000, 12))? }
+
+    assert samples_of(cuts_off.events, 1) == samples_of(hangs_up.events, 1)
+    assert link_events_of(cuts_off.events, 1) == link_events_of(hangs_up.events, 1)
+    assert cuts_off.arrivals == hangs_up.arrivals
+    assert cuts_off.xids == hangs_up.xids
+    assert cuts_off.counters[1].connections == 3
+    assert cuts_off.counters[1].lost_links == 2
+    assert cuts_off.counters[1].stray_replies == 0
+    // The healthy neighbour is as it was.
+    assert samples_of(cuts_off.events, 0) == samples_of(hangs_up.events, 0)
+    assert cuts_off.end_ns == hangs_up.end_ns
+    assert cuts_off.sockets_left == 0
+}
+
+test "slots that are overdue when an attempt to connect begins are lost with it, and are not late sends" {
+    // One server that hangs up at the third call of each connection, a probe every 10 ms with
+    // 200 ms to be answered, and a connection that takes 30 ms to open. The client is held up
+    // from 100 ms until 580 ms, across the moment at which it would have connected again.
+    //
+    //   0, 10              answered after 2 ms
+    //   20                 the end of the stream at 22 ms: lost at once. Next attempt at 272 ms
+    //   30 to 90           no connection: lost when due
+    //   100 to 580         the client wakes at 580 ms and starts the attempt that was due. The
+    //                      slots that came due meanwhile are lost with that attempt, and none
+    //                      is a late send, although those up to 370 ms are more than the
+    //                      timeout behind. The reference tries to connect first and then
+    //                      reports every slot that is due as lost without a connection.
+    //   590, 600           due during the attempt: lost when due
+    //   610                due at the moment the connection is there: lost with the attempt
+    //   620, 630           answered on the second connection
+    //   640                the end of the stream at 642 ms: lost at once
+    //   650 to 690         no connection: lost when due
+    let mine = Setup { prepared: false, ..setup(10, 200, 70) }
+    let played = provide { World } {
+        provide { Stall(START + 100 * MS, START + 580 * MS) } {
+            provide { SlowDial(0, 30 * MS) } { play([.HangsUp { latency_ns: 2 * MS, every: 3 }], mine)? }
+        }
+    }
+
+    for slot in 0..70u64 {
+        let is_answered = slot == 0 || slot == 1 || slot == 62 || slot == 63
+        assert samples_of(played.events, 0)[slot] == (if is_answered { answered(slot, slot * 10 * MS, 2 * MS) } else { lost_on_time(slot, slot * 10 * MS) })
+    }
+    one_outcome_each(played.events, 0, 70)
+    assert played.counters[0].connections == 2
+    assert played.counters[0].lost_links == 2
+    assert played.counters[0].failed_attempts == 0
+    assert played.accepted[0] == 2
+    assert played.arrivals[0] == [START, START + 10 * MS, START + 20 * MS, START + 620 * MS, START + 630 * MS, START + 640 * MS]
+    assert played.end_ns == START + 690 * MS
+    assert played.sockets_left == 0
+}
+
+test "slots that are overdue when an attempt to connect fails are lost with it, and are not late sends" {
+    // Nothing listens at the address. A probe every 10 ms with 200 ms to be answered. The
+    // attempts are at 50 ms before the start, and at 200 ms, 700 ms and 1,700 ms after it. The
+    // client is held up from 300 ms until 900 ms, so the attempt of 700 ms is made at 900 ms.
+    // The slots from 310 ms to 900 ms are lost with it, and none is a late send, although
+    // those up to 690 ms are more than the timeout behind.
+    let mine = Setup { prepared: false, ..setup(10, 200, 100) }
+    let played = provide { World } {
+        provide { Stall(START + 300 * MS, START + 900 * MS) } { play([.Absent], mine)? }
+    }
+
+    for slot in 0..100u64 {
+        assert samples_of(played.events, 0)[slot] == lost_on_time(slot, slot * 10 * MS)
+    }
+    one_outcome_each(played.events, 0, 100)
+    assert played.counters[0].failed_attempts == 3
+    assert played.counters[0].connections == 0
+    assert played.end_ns == START + 990 * MS
+    assert played.sockets_left == 0
+}
+
+test "a record that is no reply ends its own connection only" {
+    // As the test of the server that hangs up, with a server that answers the third call of
+    // each connection with a call.
+    let beside_healthy = provide { World } { play([.Prompt { latency_ns: 3 * MS }, .Prompt { latency_ns: 2 * MS }], setup(100, 2_000, 12))? }
+    let beside_garbler = provide { World } { play([.Prompt { latency_ns: 3 * MS }, .Garbles { latency_ns: 2 * MS, at: 2 }], setup(100, 2_000, 12))? }
+
+    assert samples_of(beside_garbler.events, 0) == samples_of(beside_healthy.events, 0)
+    assert beside_garbler.arrivals[0] == beside_healthy.arrivals[0]
+    let expected: Vec<nfspulse.prober.Sample> = []
+    for slot in 0..12u64 {
+        let scheduled_ns = 25 * MS + slot * 100 * MS
+        let is_answered = slot % 5 < 2
+        expected.push(if is_answered { answered(slot, scheduled_ns, 2 * MS) } else { lost_on_time(slot, scheduled_ns) })
+    }
+    assert samples_of(beside_garbler.events, 1) == expected
+    let malformed = nfspulse.prober.LinkLoss.MalformedReply { cause: .NotAReply { message_type: 0 } }
+    assert link_events_of(beside_garbler.events, 1) == [
+        .Connected,
+        .Disconnected { why: malformed.clone(), retry_in_ns: .Some(250 * MS) },
+        .Connected,
+        .Disconnected { why: malformed.clone(), retry_in_ns: .Some(250 * MS) },
+        .Connected,
+    ]
+    assert link_events_of(beside_garbler.events, 0) == [.Connected]
+    assert beside_garbler.sockets_left == 0
+}
+
+test "a server that has stopped reading loses its connection at each call, and no XID is used twice" {
+    // A probe every 100 ms. The socket of the second endpoint takes nothing of its third and
+    // fourth call. Its slots are at 25, 125, 225 ms and so on:
+    //
+    //   25, 125       answered after 2 ms
+    //   225           not taken: lost, and the connection is given up; reconnect at 475 ms
+    //   325, 425      lost when due
+    //   525           not taken: lost; no call was answered since, so the wait is 500 ms now
+    //   625 to 925    lost when due
+    //   1025          the reconnect is due at this very moment, and the slot came due while
+    //                 the connection was being opened: lost
+    //   1125          answered on the third connection
+    //
+    // The two calls that were not taken may have reached the server all the same, so their
+    // XIDs are used up: the server sees the first, the second and the fifth.
+    let from = first_xid(1) + 2
+    let played = provide { World } {
+        provide { Clogged(from, from + 2) } { play([.Prompt { latency_ns: 3 * MS }, .Prompt { latency_ns: 2 * MS }], setup(100, 2_000, 12))? }
+    }
+
+    for slot in 0..12u64 {
+        assert samples_of(played.events, 0)[slot] == answered(slot, slot * 100 * MS, 3 * MS)
+        let scheduled_ns = 25 * MS + slot * 100 * MS
+        let is_answered = slot == 0 || slot == 1 || slot == 11
+        assert samples_of(played.events, 1)[slot] == (if is_answered { answered(slot, scheduled_ns, 2 * MS) } else { lost_on_time(slot, scheduled_ns) })
+    }
+    one_outcome_each(played.events, 1, 12)
+    assert link_events_of(played.events, 1) == [
+        .Connected,
+        .Disconnected { why: .SendBufferFull, retry_in_ns: .Some(250 * MS) },
+        .Connected,
+        .Disconnected { why: .SendBufferFull, retry_in_ns: .Some(500 * MS) },
+        .Connected,
+    ]
+    assert played.xids[1] == [first_xid(1), first_xid(1) + 1, first_xid(1) + 4]
+    assert played.next_xids[1] == first_xid(1) + 5
+    assert played.accepted[1] == 3
+    assert played.end_ns == START + 1_127 * MS
+    assert played.sockets_left == 0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replies out of order, in pieces, and many at once
+// ---------------------------------------------------------------------------------------------
+
+test "replies out of order on several endpoints are each matched to their own call" {
+    // A probe every 10 ms. The first two servers answer the second call of every pair before
+    // the first, each with latencies of its own.
+    let played = provide { World } {
+        play([.Swapped { first_ns: 25 * MS, second_ns: 2 * MS }, .Swapped { first_ns: 31 * MS, second_ns: 4 * MS }, .Prompt { latency_ns: 1 * MS }], setup(10, 200, 8))?
+    }
+
+    // The three endpoints share the first half of the interval: a third of 5 ms apart.
+    let third = 1_666_666u64
+    for slot in 0..8u64 {
+        let even = slot % 2 == 0
+        assert sample_of(played.events, 0, slot) == answered(slot, slot * 10 * MS, if even { 25 * MS } else { 2 * MS })
+        assert sample_of(played.events, 1, slot) == answered(slot, third + slot * 10 * MS, if even { 31 * MS } else { 4 * MS })
+        assert sample_of(played.events, 2, slot) == answered(slot, 2 * third + slot * 10 * MS, 1 * MS)
+    }
+    for n in 0..3u64 { one_outcome_each(played.events, n, 8) }
+    // The replies did come out of order: the first outcome of each of the two endpoints is that
+    // of its second probe.
+    assert samples_of(played.events, 0)[0].slot == 1
+    assert samples_of(played.events, 0)[1].slot == 0
+    assert samples_of(played.events, 1)[0].slot == 1
+    assert samples_of(played.events, 1)[1].slot == 0
+    assert played.sockets_left == 0
+}
+
+test "replies that arrive in pieces on several connections each end at the read that completes them" {
+    // A reply is 28 bytes. The first server sends it in six pieces 0.3 ms apart, the second in
+    // 28 pieces of one byte 0.1 ms apart, and the last piece is the one that is on time.
+    let played = provide { World } {
+        play([
+            .Pieces { latency_ns: 5 * MS, piece: 5, gap_ns: 300_000 },
+            .Pieces { latency_ns: 9 * MS, piece: 1, gap_ns: 100_000 },
+            .Prompt { latency_ns: 2 * MS },
+        ], setup(10, 200, 6))?
+    }
+
+    let third = 1_666_666u64
+    for slot in 0..6u64 {
+        assert samples_of(played.events, 0)[slot] == answered(slot, slot * 10 * MS, 5 * MS)
+        assert samples_of(played.events, 1)[slot] == answered(slot, third + slot * 10 * MS, 9 * MS)
+        assert samples_of(played.events, 2)[slot] == answered(slot, 2 * third + slot * 10 * MS, 2 * MS)
+    }
+    // Every piece was a read of its own.
+    assert played.counters[0].reads == 6 * 6
+    assert played.counters[1].reads == 6 * 28
+    assert played.counters[2].reads == 6
+    assert played.sockets_left == 0
+}
+
+test "a reply's latency ends at the read that took it, not when it is decoded after the reads of the other endpoints" {
+    // Three servers that answer after 3 ms, probed at the same moments, on a host where every
+    // read takes 100 microseconds. The three replies of a slot are there together. The reactor
+    // reads the three sockets one after another and decodes afterwards, so the reads end
+    // 100, 200 and 300 microseconds after the replies arrived, and each reply's latency ends
+    // at its own read. Were a reply timed when it is decoded, all three would end at the last
+    // read.
+    let read_ns = 100_000u64
+    let mine = Setup { staggered: false, read_ns, ..setup(10, 200, 5) }
+    let played = provide { World } {
+        play([.Prompt { latency_ns: 3 * MS }, .Prompt { latency_ns: 3 * MS }, .Prompt { latency_ns: 3 * MS }], mine)?
+    }
+
+    for slot in 0..5u64 {
+        // Which socket is read first is the poller's choice. Every place in the order is taken
+        // by one endpoint.
+        let latencies: Vec<u64> = []
+        for n in 0..3u64 {
+            let sample = samples_of(played.events, n)[slot]
+            assert sample.slot == slot
+            assert !sample.sent_late
+            let .Answered { latency_ns } = sample.outcome else {
+                assert false
+                continue
+            }
+            latencies.push(latency_ns)
+        }
+        latencies.sort()
+        assert latencies == [3 * MS + read_ns, 3 * MS + 2 * read_ns, 3 * MS + 3 * read_ns]
+    }
+    for n in 0..3u64 { one_outcome_each(played.events, n, 5) }
+    assert played.end_ns == START + 40 * MS + 3 * MS + 3 * read_ns
+    assert played.sockets_left == 0
+}
+
+test "a thousand replies at once are taken in two reads, each reply ending at its read, and the neighbour is as it was" {
+    // A probe every millisecond. The first server holds its answers back and sends a thousand
+    // of them together, 28,000 bytes, 2 ms after the thousandth call. One read takes 16,384
+    // bytes, which is 585 replies and four bytes of the next. The rest is read in the turn
+    // after, at the same simulated instant.
+    let mine = setup(1, 5_000, 2_000)
+    let beside_healthy = provide { World } { play([.Prompt { latency_ns: 2 * MS }, .Prompt { latency_ns: 300_000 }], mine)? }
+    let beside_burst = provide { World } { play([.AllAtOnce { latency_ns: 2 * MS, every: 1_000 }, .Prompt { latency_ns: 300_000 }], mine)? }
+
+    assert samples_of(beside_burst.events, 1) == samples_of(beside_healthy.events, 1)
+    assert beside_burst.arrivals[1] == beside_healthy.arrivals[1]
+    for slot in 0..2_000u64 {
+        // The answers to calls 0 to 999 arrive at 1001 ms, those to calls 1000 to 1999 at 2001 ms.
+        let arrives_ns = if slot < 1_000 { 1_001 * MS } else { 2_001 * MS }
+        assert sample_of(beside_burst.events, 0, slot) == answered(slot, slot * MS, arrives_ns - slot * MS)
+    }
+    one_outcome_each(beside_burst.events, 0, 2_000)
+    assert beside_burst.counters[0].reads == 4
+    // The answers to the first thousand calls arrive at 1001 ms, a millisecond after call 1000
+    // has left: 1001 calls were in flight. The ledger has given the memory back.
+    assert beside_burst.most_in_flight[0] == 1_001
+    assert beside_burst.seats[0] == 32
+    assert beside_burst.sockets_left == 0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deadlines at the same moment
+// ---------------------------------------------------------------------------------------------
+
+test "four endpoints whose deadlines fall at the same moments each lose their own probes, and a fifth is answered" {
+    // Not staggered: every endpoint's probes are due at the same moments, so four deadlines
+    // fall at each of them from 200 ms on.
+    let mine = Setup { staggered: false, ..setup(10, 200, 20) }
+    let played = provide { World } { play([.Silent, .Silent, .Silent, .Silent, .Prompt { latency_ns: 3 * MS }], mine)? }
+
+    for slot in 0..20u64 {
+        for n in 0..4u64 { assert samples_of(played.events, n)[slot] == lost_on_time(slot, slot * 10 * MS) }
+        assert samples_of(played.events, 4)[slot] == answered(slot, slot * 10 * MS, 3 * MS)
+    }
+    for n in 0..5u64 { one_outcome_each(played.events, n, 20) }
+    assert played.end_ns == START + 190 * MS + 200 * MS
+    assert played.sockets_left == 0
+}
+
+test "replies that reach three endpoints at their deadlines exactly all count" {
+    // The rule of one endpoint, for three at the same instant: a reply that is read at the
+    // deadline counts, because the read came before the deadline was noticed.
+    let mine = Setup { staggered: false, ..setup(10, 200, 5) }
+    let played = provide { World } {
+        play([.Prompt { latency_ns: 200 * MS }, .Prompt { latency_ns: 200 * MS }, .Prompt { latency_ns: 200 * MS }], mine)?
+    }
+
+    for slot in 0..5u64 {
+        for n in 0..3u64 { assert samples_of(played.events, n)[slot] == answered(slot, slot * 10 * MS, 200 * MS) }
+    }
+    assert played.end_ns == START + 40 * MS + 200 * MS
+}
+
+// ---------------------------------------------------------------------------------------------
+// A client that was held up
+// ---------------------------------------------------------------------------------------------
+
+test "after a stall of half a second every endpoint accounts for each slot and goes on as before" {
+    // Three healthy servers, a probe every 10 ms with 200 ms to be answered. The client is held
+    // up from 105 ms until 605 ms. For each endpoint, whose slots start a third of 5 ms after
+    // those of the one before:
+    //
+    //   slots 0 to 9     answered, on time
+    //   slot 10          the first endpoint read its reply before the stall. The replies to the
+    //                    other two arrived during the stall and are read after their deadline:
+    //                    lost, and not late sends.
+    //   slots 11 to 40   more than 200 ms behind at 605 ms: not sent, lost and late
+    //   slots 41 to 60   sent at 605 ms, late, four in a turn; the latency counts from the write
+    //   slots 61 to 99   on time again
+    let played = provide { World } {
+        provide { Stall(START + 105 * MS, START + 605 * MS) } {
+            play([.Prompt { latency_ns: 3 * MS }, .Prompt { latency_ns: 5 * MS }, .Prompt { latency_ns: 7 * MS }], setup(10, 200, 100))?
+        }
+    }
+
+    let third = 1_666_666u64
+    let latencies = [3 * MS, 5 * MS, 7 * MS]
+    for n in 0..3u64 {
+        one_outcome_each(played.events, n, 100)
+        for slot in 0..100u64 {
+            let scheduled_ns = n * third + slot * 10 * MS
+            let expected = if slot < 10 || slot > 60 {
+                answered(slot, scheduled_ns, latencies[n])
+            } else if slot == 10 {
+                if n == 0 { answered(slot, scheduled_ns, latencies[n]) } else { lost_on_time(slot, scheduled_ns) }
+            } else if slot <= 40 {
+                nfspulse.prober.Sample { slot, scheduled_ns, sent_late: true, outcome: .Lost }
+            } else {
+                nfspulse.prober.Sample { slot, scheduled_ns, sent_late: true, outcome: .Answered { latency_ns: latencies[n] } }
+            }
+            assert sample_of(played.events, n, slot) == expected
+        }
+        // Slots 41 to 60 reached the server together, at the end of the stall.
+        for call in 11..31u64 { assert played.arrivals[n][call] == START + 605 * MS }
+        assert played.arrivals[n].len() == 11 + 20 + 39
+        assert played.most_in_flight[n] == 20
+    }
+    assert played.end_ns == START + 2 * third + 990 * MS + 7 * MS
+    assert played.sockets_left == 0
+}
+
+test "a hundred thousand overdue slots are each reported once, a few hundred to a turn" {
+    // A probe every millisecond with 50 ms to be answered, for two minutes. The client is held
+    // up from 5 ms until 100 s. The first server answers after 1 ms and the second never.
+    //
+    // First endpoint, slots at 0, 1, 2 ms and so on:
+    //   0 to 3             answered on time
+    //   4                  its reply is read after the stall: lost
+    //   5 to 99,949        more than 50 ms behind at 100 s: not sent, lost and late
+    //   99,950 to 99,998   sent at 100 s, more than 1 ms behind: late, and answered
+    //   99,999, 100,000    sent at 100 s, 1 ms behind and on the dot: not late, and answered
+    //   the rest           answered on time
+    // Second endpoint, slots a quarter of a millisecond later:
+    //   0 to 4             sent on time, given up after the stall
+    //   5 to 99,949        not sent, lost and late
+    //   99,950 to 99,998   sent late, and lost
+    //   99,999             sent 0.75 ms behind: not late, and lost
+    //   the rest           sent on time, and lost
+    let count = 120_000u64
+    // The backlog of each endpoint is taken 256 slots to a turn, and four writes to a turn
+    // once it comes to slots that are still sent: 390 turns of 256 slots, one of 105 slots and
+    // four writes, and twelve more of writes, all at the moment the stall ends. A reactor
+    // that needed more than 500 turns there would not be taking 256 slots to a turn.
+    let mine = Setup { most_turns_at_once: 500, ..setup(1, 50, count) }
+    let played = provide { World } {
+        provide { Stall(START + 5 * MS, START + 100_000 * MS) } {
+            play([.Prompt { latency_ns: 1 * MS }, .Silent], mine)?
+        }
+    }
+
+    one_outcome_each(played.events, 0, count)
+    one_outcome_each(played.events, 1, count)
+    assert count_of(played.events, 0) == Count { answered: 4 + 2 + 19_999, answered_late: 49, lost: 1, lost_late: 99_945, errors: 0 }
+    assert count_of(played.events, 1) == Count { answered: 0, answered_late: 0, lost: 5 + 1 + 20_000, lost_late: 99_945 + 49, errors: 0 }
+    assert sample_of(played.events, 0, 4) == lost_on_time(4, 4 * MS)
+    assert sample_of(played.events, 0, 99_949) == nfspulse.prober.Sample { slot: 99_949, scheduled_ns: 99_949 * MS, sent_late: true, outcome: .Lost }
+    assert sample_of(played.events, 0, 99_950) == nfspulse.prober.Sample { slot: 99_950, scheduled_ns: 99_950 * MS, sent_late: true, outcome: .Answered { latency_ns: 1 * MS } }
+    assert sample_of(played.events, 0, 99_999) == answered(99_999, 99_999 * MS, 1 * MS)
+    assert sample_of(played.events, 0, 100_001) == answered(100_001, 100_001 * MS, 1 * MS)
+    // Each of those turns but the last is followed by a wait that does not sleep.
+    assert played.stats.waits_without_sleep >= 402
+    assert played.stats.waits_without_sleep <= 410
+    assert played.sockets_left == 0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stale events and what is left behind
+// ---------------------------------------------------------------------------------------------
+
+test "events for a connection that is gone, or for no endpoint at all, are dropped and change nothing" {
+    // The run of the server that keeps hanging up, with a poller that adds two events to every
+    // wait: one under the token of a connection number that the second endpoint never reaches,
+    // one under the token of an endpoint that does not exist.
+    let manners = [Manner.Prompt { latency_ns: 3 * MS }, Manner.HangsUp { latency_ns: 2 * MS, every: 3 }]
+    let plain = provide { World } { play(manners, setup(100, 2_000, 12))? }
+    let haunted = provide { World } {
+        provide { Ghosts(nfspulse.endpoint.token_of(1, 77).raw, nfspulse.endpoint.token_of(9, 0).raw) } { play(manners, setup(100, 2_000, 12))? }
+    }
+
+    assert haunted.events == plain.events
+    assert haunted.arrivals == plain.arrivals
+    assert haunted.counters == plain.counters
+    assert haunted.end_ns == plain.end_ns
+    assert plain.stats.stale_events == 0
+    assert haunted.stats.stale_events == 2 * haunted.stats.waits
+}
+
+test "an event under the token of the connection before does not touch the connection that replaced it" {
+    // The same run. The second endpoint's first connection has the number 0, and the poller
+    // reports that connection ready at every wait, also when it is long gone and the second or
+    // third connection is up, which may well have the same descriptor number. While the first
+    // connection is up, the event is a socket reported ready that has nothing: the read finds
+    // nothing, and nothing happens.
+    let manners = [Manner.Prompt { latency_ns: 3 * MS }, Manner.HangsUp { latency_ns: 2 * MS, every: 3 }]
+    let plain = provide { World } { play(manners, setup(100, 2_000, 12))? }
+    let haunted = provide { World } {
+        provide { Ghosts(nfspulse.endpoint.token_of(1, 0).raw, nfspulse.endpoint.token_of(0, 1).raw) } { play(manners, setup(100, 2_000, 12))? }
+    }
+
+    assert haunted.events == plain.events
+    assert haunted.arrivals == plain.arrivals
+    // No read more than without the ghosts: nothing was read from the new connection on the
+    // word of the old one's event.
+    assert haunted.counters == plain.counters
+    assert haunted.end_ns == plain.end_ns
+    assert haunted.stats.stale_events > haunted.stats.waits
+}
+
+test "an event of the connection before, while the next one is being opened, does not pass for the answer to the attempt" {
+    // The run of the server that keeps hanging up, on a network where a connection to it takes
+    // 30 ms to open. Its first connection, number 0, is gone 227 ms into the run. From 300 ms
+    // on the poller reports that connection ready at every wait, and so also at 500 ms and
+    // 1,000 ms, when the attempts that started at 477 ms and 977 ms are still under way. An
+    // attempt is finished when its own socket is reported, and the kernel then says how it
+    // went; asked on the word of another socket's event, it would say "no error yet".
+    let manners = [Manner.Prompt { latency_ns: 3 * MS }, Manner.HangsUp { latency_ns: 2 * MS, every: 3 }]
+    let plain = provide { World } {
+        provide { SlowDial(1, 30 * MS) } { play(manners, setup(100, 2_000, 12))? }
+    }
+    let haunted = provide { World } {
+        provide { GhostFrom(START + 300 * MS, nfspulse.endpoint.token_of(1, 0).raw) } {
+            provide { SlowDial(1, 30 * MS) } { play(manners, setup(100, 2_000, 12))? }
+        }
+    }
+
+    // The second endpoint's slots are at 25, 125 ms and so on. The attempts end at 507 ms and
+    // 1,007 ms, so the slots at 525 ms and 1,025 ms are the first of their connections.
+    let expected: Vec<nfspulse.prober.Sample> = []
+    for slot in 0..12u64 {
+        let scheduled_ns = 25 * MS + slot * 100 * MS
+        expected.push(if slot % 5 < 2 { answered(slot, scheduled_ns, 2 * MS) } else { lost_on_time(slot, scheduled_ns) })
+    }
+    assert samples_of(plain.events, 1) == expected
+    assert haunted.events == plain.events
+    assert haunted.arrivals == plain.arrivals
+    assert haunted.accepted == plain.accepted
+    assert haunted.counters == plain.counters
+    assert haunted.end_ns == plain.end_ns
+    assert haunted.stats.stale_events > 0
+    assert haunted.sockets_left == 0
+}
+
+test "an event for an endpoint that does not exist is counted and dropped" {
+    // Two endpoints, and a poller that reports two sockets ready at every wait under tokens
+    // that name the endpoints 2 and 7.
+    let manners = [Manner.Prompt { latency_ns: 3 * MS }, Manner.Prompt { latency_ns: 2 * MS }]
+    let plain = provide { World } { play(manners, setup(100, 2_000, 6))? }
+    let haunted = provide { World } {
+        provide { Ghosts(nfspulse.endpoint.token_of(2, 0).raw, nfspulse.endpoint.token_of(7, 0).raw) } { play(manners, setup(100, 2_000, 6))? }
+    }
+
+    assert haunted.events == plain.events
+    assert haunted.arrivals == plain.arrivals
+    assert haunted.counters == plain.counters
+    assert haunted.end_ns == plain.end_ns
+    assert haunted.stats.stale_events == 2 * haunted.stats.waits
+    assert plain.stats.stale_events == 0
+}
+
+test "an endpoint that is finished gives its connection back at once, while the others go on" {
+    // Five probes 10 ms apart. The first server answers after 3 ms, and its endpoint has its
+    // last answer 43 ms into the run. The second answers nothing, and its endpoint is finished
+    // when its last call is given up: sent 42.5 ms into the run, with 200 ms to be answered.
+    // The first endpoint does not keep its socket for those 200 ms.
+    let played = provide { World } { play([.Prompt { latency_ns: 3 * MS }, .Silent], setup(10, 200, 5))? }
+
+    for slot in 0..5u64 { assert sample_of(played.events, 0, slot) == answered(slot, slot * 10 * MS, 3 * MS) }
+    assert count_of(played.events, 1) == Count { answered: 0, answered_late: 0, lost: 5, lost_late: 0, errors: 0 }
+    assert played.end_ns == START + 242_500_000
+    // Each server saw the end of the stream at the instant its endpoint was finished, which
+    // is before the reactor as a whole was closed: the first 199.5 ms before the second.
+    assert played.left[0] == .Some(START + 43 * MS)
+    assert played.left[1] == .Some(START + 242_500_000)
+    assert played.sockets_left == 0
+}
+
+test "the endpoint a turn begins with changes from turn to turn, so that none is always the last to write" {
+    // Three servers that answer after 3 ms, probed at the same moments, and a client that is
+    // held up from 5 to 125 ms into the run: at 125 ms each endpoint has the calls of the slots
+    // 1 to 12 to send, four to a turn, so in three turns. Every write of a call takes the
+    // client 10 microseconds.
+    //
+    // The servers see a turn's calls when its twelve writes are done, and answer 3 ms later.
+    // A call's latency therefore tells when in its turn it was written: the first call of a
+    // turn has waited for the eleven writes after it and its own, the last for its own alone.
+    //
+    //   latency = 3 ms + (12 - 4 * place - k) * 10 us
+    //
+    // for the k-th call, counted from zero, of the endpoint that had the given place in the
+    // turn, 0 for the first. In the three turns every endpoint must have had every place once.
+    let cost = 10_000u64
+    let mine = Setup { staggered: false, ..setup(10, 2_000, 14) }
+    let prompt = Manner.Prompt { latency_ns: 3 * MS }
+    let played = provide { World } {
+        provide { Stall(START + 5 * MS, START + 125 * MS) } {
+            provide { CostlyCalls(cost) } { play([prompt, prompt, prompt], mine)? }
+        }
+    }
+
+    for n in 0..3u64 { one_outcome_each(played.events, n, 14) }
+    for turn in 0..3u64 {
+        let places_of_the_turn: Vec<u64> = []
+        for n in 0..3u64 {
+            let first = sample_of(played.events, n, 1 + 4 * turn)
+            let .Answered { latency_ns } = first.outcome else {
+                assert false
+                continue
+            }
+            // 3 ms and 12, 8 or 4 writes.
+            let writes = (latency_ns - 3 * MS) / cost
+            assert latency_ns == 3 * MS + writes * cost
+            assert writes == 12 || writes == 8 || writes == 4
+            let place = (12 - writes) / 4
+            places_of_the_turn.push(place)
+            for k in 0..4u64 {
+                let sample = sample_of(played.events, n, 1 + 4 * turn + k)
+                assert sample.sent_late
+                assert sample.outcome == .Answered { latency_ns: 3 * MS + (12 - 4 * place - k) * cost }
+            }
+        }
+        // In one turn the three endpoints have the three places.
+        places_of_the_turn.sort()
+        assert places_of_the_turn == [0, 1, 2]
+    }
+    for n in 0..3u64 {
+        let places_of_the_endpoint: Vec<u64> = []
+        for turn in 0..3u64 {
+            let first = sample_of(played.events, n, 1 + 4 * turn)
+            if first.outcome is .Answered { latency_ns } { places_of_the_endpoint.push((12 - (latency_ns - 3 * MS) / cost) / 4) }
+        }
+        places_of_the_endpoint.sort()
+        assert places_of_the_endpoint == [0, 1, 2]
+    }
+}
+
+test "thirty seconds of probing three servers leave no more behind than the first second" {
+    // A probe every millisecond with 20 ms to be answered: one server answers, one never does,
+    // one hangs up at every fiftieth call. For the third, whose connection lasts 49 answered
+    // calls and is reopened 250 ms after the end of the stream, a cycle is 301 slots: 49
+    // answered, one lost with the connection, 251 lost for want of one, the last of them due
+    // at the very moment the new connection came up.
+    let count = 30_000u64
+    let played = provide { World } {
+        play([.Prompt { latency_ns: 1 * MS }, .Silent, .HangsUp { latency_ns: 1 * MS, every: 50 }], setup(1, 20, count))?
+    }
+
+    for n in 0..3u64 { one_outcome_each(played.events, n, count) }
+    assert count_of(played.events, 0) == Count { answered: count, answered_late: 0, lost: 0, lost_late: 0, errors: 0 }
+    assert count_of(played.events, 1) == Count { answered: 0, answered_late: 0, lost: count, lost_late: 0, errors: 0 }
+    assert count_of(played.events, 2) == Count { answered: 100 * 49, answered_late: 0, lost: count - 100 * 49, lost_late: 0, errors: 0 }
+    assert played.counters[2].connections == 100
+    assert played.counters[2].lost_links == 100
+    assert played.accepted[2] == 100
+    // A hundred connections, five thousand calls, five thousand XIDs in a row.
+    assert played.xids[2].len() == 5_000
+    for n in 0..5_000u64 { assert played.xids[2][n] == first_xid(2) + n.to_u32() }
+    // What each endpoint holds is what one timeout asks for, whatever the length of the run.
+    assert played.most_in_flight == [1, 21, 1]
+    assert played.seats == [32, 32, 32]
+    assert played.sockets_left == 0
+}
+
+// ---------------------------------------------------------------------------------------------
+// What one turn may do
+// ---------------------------------------------------------------------------------------------
+
+test "one turn takes at most 256 slots and writes at most four calls for an endpoint, however many are due" {
+    // A probe every millisecond with two seconds to be answered. The first endpoint has no
+    // connection and no address to open one to; the second has a server that answers nothing.
+    // The client is stopped for ten seconds: ten thousand slots are due at each endpoint, at
+    // 0 to 9,999 ms. The first 7,999 of them are more than two seconds behind and too late to
+    // send; the slot at 7,999 ms is two seconds behind exactly, and is still sent.
+    provide { World } {
+        let farm = Farm.new()
+        defer farm.close()
+        farm.add(.Silent)?
+        std.sim.Env.advance_ns(1_000 * MS)
+        let events: Vec<nfspulse.endpoint.Event> = []
+        let reactor = Reactor.open()?
+        defer reactor.close()
+        reactor.add(nfspulse.endpoint.Endpoint.new(0, .None, 2_000 * MS, first_xid(0)))
+        reactor.add(nfspulse.endpoint.Endpoint.new(1, .Some(address(0)), 2_000 * MS, first_xid(1)))
+        reactor.connect_all(mut events)
+        farm.serve()
+        let timetable = nfspulse.schedule.Timetable { first_offset_ns: 0, interval_ns: 1 * MS, limit: .Some(20_000) }
+        reactor.begin(0, timetable, START)
+        reactor.begin(1, timetable, START)
+        std.sim.Env.advance_ns(50 * MS + 9_999 * MS)
+        assert events == [nfspulse.endpoint.Event { endpoint: 1, what: .Connected }]
+
+        // The 7,999 slots that are not sent take 31 turns of 256 and one of 63. In that turn
+        // the second endpoint also writes its first four calls, and four in each turn after
+        // it. The first endpoint has no connection: its other 2,001 slots are lost without a
+        // write, 256 to the turn as before, and its ten thousand are done in the fortieth turn.
+        for turn in 0..40u64 {
+            let before = events.len()
+            let sent_before = reactor.counters(1).sent
+            reactor.work(mut events)
+            let taken = [0u64, 0]
+            for position in before..events.len() { taken[events[position].endpoint] += 1 }
+            let sent = reactor.counters(1).sent - sent_before
+            if turn < 31 {
+                assert taken == [256, 256]
+                assert sent == 0
+            } else if turn == 31 {
+                assert taken == [256, 63]
+                assert sent == 4
+            } else if turn < 39 {
+                assert taken == [256, 0]
+                assert sent == 4
+            } else {
+                assert taken == [10_000 - 39 * 256, 0]
+                assert sent == 4
+            }
+            farm.serve()
+            reactor.attend(mut events)
+        }
+        // Nothing of this took any time: every turn was at the instant the client woke up.
+        assert std.sys.Clock.now() == START + 9_999 * MS
+        assert farm.servers[0].arrivals.len() == 9 * 4
+    }
+}
+
+test "after a stall the overdue calls leave four to an endpoint in each turn, and no reply waits for another endpoint's backlog" {
+    // Three healthy servers, a probe every 10 ms, and a client held up from 105 to 605 ms, as
+    // in the test of the stall above. Here every write of a call takes the client 100 µs. Each
+    // endpoint has twenty calls to send at 605 ms: sixty writes, which take 6 ms.
+    //
+    // A reactor that wrote an endpoint's twenty calls in one go would be done with the first
+    // endpoint after 2 ms and get to the last one after 4 ms, and the first replies would wait
+    // for the rest of the 6 ms to be read. This one writes four calls for each endpoint in a
+    // turn, twelve writes in 1.2 ms, and reads what has arrived before the next turn.
+    //
+    // The simulated servers see what was written when the first half of a turn is over, so a
+    // call reaches its server up to 1.2 ms after it was written, and its reply is read up to
+    // one more turn after it arrived.
+    let cost = 100_000u64
+    let played = provide { World } {
+        provide { Stall(START + 105 * MS, START + 605 * MS) } {
+            provide { CostlyCalls(cost) } {
+                play([.Prompt { latency_ns: 3 * MS }, .Prompt { latency_ns: 5 * MS }, .Prompt { latency_ns: 7 * MS }], setup(10, 200, 100))?
+            }
+        }
+    }
+
+    let latencies = [3 * MS, 5 * MS, 7 * MS]
+    let one_turn = 3 * nfspulse.endpoint.SENDS_PER_TURN * cost
+    for n in 0..3u64 {
+        one_outcome_each(played.events, n, 100)
+        assert count_of(played.events, n).lost_late == 30
+        for sample in samples_of(played.events, n) {
+            if sample.outcome is .Answered { latency_ns } {
+                assert latency_ns >= latencies[n]
+                assert latency_ns <= latencies[n] + 2 * one_turn
+            }
+        }
+        // Calls 11 to 30 of each endpoint are the twenty it sends after the stall. Four of
+        // them have reached the server at the end of each of five turns.
+        for call in 0..20u64 {
+            assert played.arrivals[n][11 + call] == START + 605 * MS + (call / 4 + 1) * one_turn
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Attempts to connect
+// ---------------------------------------------------------------------------------------------
+
+test "connecting before a run waits for the slowest server, and no longer" {
+    // Three servers. A connection to the second takes 30 ms to open and one to the third
+    // 80 ms. All three attempts begin together, and `connect_all` is back when the last of
+    // them has ended: after 80 ms, not after 110, and not at once.
+    provide { World } {
+        let farm = Farm.new()
+        defer farm.close()
+        for _ in 0..3u64 { farm.add(.Prompt { latency_ns: 3 * MS })? }
+        std.sim.Env.advance_ns(1_000 * MS)
+        let began_ns = std.sys.Clock.now()
+        let events: Vec<nfspulse.endpoint.Event> = []
+        let reactor = Reactor.open()?
+        defer reactor.close()
+        for n in 0..3u64 { reactor.add(nfspulse.endpoint.Endpoint.new(n, .Some(address(n)), 2_000 * MS, first_xid(n))) }
+        provide { SlowDial(1, 30 * MS) } {
+            provide { SlowDial(2, 80 * MS) } { reactor.connect_all(mut events) }
+        }
+
+        assert std.sys.Clock.now() == began_ns + 80 * MS
+        assert events == [
+            nfspulse.endpoint.Event { endpoint: 0, what: .Connected },
+            nfspulse.endpoint.Event { endpoint: 1, what: .Connected },
+            nfspulse.endpoint.Event { endpoint: 2, what: .Connected },
+        ]
+        farm.serve()
+        for n in 0..3u64 { assert farm.servers[n].accepted == 1 }
+    }
+}
+
+test "the wait between attempts to connect doubles from 250 ms up to five seconds" {
+    // A probe every second for twenty seconds, and nothing listens at the second address. The
+    // attempts are the one before the run, the one at its start, and those 250, 500, 1000,
+    // 2000, 4000, 5000 and 5000 ms after the one before.
+    let played = provide { World } { play([.Prompt { latency_ns: 3 * MS }, .Absent], setup(1_000, 2_000, 20))? }
+
+    assert retries_of(played.events, 1) == [
+        .None, .Some(250 * MS), .Some(500 * MS), .Some(1_000 * MS), .Some(2_000 * MS), .Some(4_000 * MS), .Some(5_000 * MS), .Some(5_000 * MS), .Some(5_000 * MS),
+    ]
+    assert played.counters[1].failed_attempts == 9
+    assert count_of(played.events, 1) == Count { answered: 0, answered_late: 0, lost: 20, lost_late: 0, errors: 0 }
+    assert count_of(played.events, 0) == Count { answered: 20, answered_late: 0, lost: 0, lost_late: 0, errors: 0 }
+}
+
+test "the connections that are opened before a run are opened together, and a slow one does not lose a probe" {
+    // The second connection takes 30 ms to come about. The run starts 50 ms after the attempts.
+    let played = provide { World } {
+        provide { SlowDial(1, 30 * MS) } { play([.Prompt { latency_ns: 3 * MS }, .Prompt { latency_ns: 5 * MS }], setup(10, 200, 10))? }
+    }
+
+    for slot in 0..10u64 {
+        assert samples_of(played.events, 0)[slot] == answered(slot, slot * 10 * MS, 3 * MS)
+        assert samples_of(played.events, 1)[slot] == answered(slot, 2_500_000 + slot * 10 * MS, 5 * MS)
+    }
+    assert link_events_of(played.events, 1) == [.Connected]
+    assert played.sockets_left == 0
+}
+
+// ---------------------------------------------------------------------------------------------
+// A poller that fails, and a reactor with nothing to do
+// ---------------------------------------------------------------------------------------------
+
+test "when the poller fails every connection is given up with that reason, and every slot still gets its sample" {
+    // A probe every 10 ms. Every wait that begins at 35 ms or later fails. The first endpoint's
+    // slots are at 0, 10, 20 ms and so on, the second's 2.5 ms later; the last reply before
+    // the failure is read at 37.5 ms.
+    let played = provide { World } {
+        provide { BrokenPoller(START + 35 * MS) } { play([.Prompt { latency_ns: 3 * MS }, .Prompt { latency_ns: 5 * MS }], setup(10, 200, 10))? }
+    }
+
+    let cannot_wait = nfspulse.prober.LinkLoss.CannotWait { cause: std.sys.IoError { kind: .Invalid, path: "" } }
+    for n in 0..2u64 {
+        one_outcome_each(played.events, n, 10)
+        for slot in 0..10u64 {
+            let scheduled_ns = n * 2_500_000 + slot * 10 * MS
+            let expected = if slot < 4 { answered(slot, scheduled_ns, if n == 0 { 3 * MS } else { 5 * MS }) } else { lost_on_time(slot, scheduled_ns) }
+            assert samples_of(played.events, n)[slot] == expected
+        }
+        // No attempt to reconnect is planned: there is nothing to wait for a connection with.
+        assert link_events_of(played.events, n) == [.Connected, .Disconnected { why: cannot_wait.clone(), retry_in_ns: .None }]
+    }
+    assert played.end_ns == START + 92_500_000
+    assert played.sockets_left == 0
+}
+
+test "a reactor without endpoints is finished, and a turn of it does nothing" {
+    provide { World } {
+        let reactor = Reactor.open()?
+        defer reactor.close()
+        let events: Vec<nfspulse.endpoint.Event> = []
+        assert reactor.is_finished()
+        reactor.turn(mut events)
+        reactor.run(mut events)
+        assert events.len() == 0
+        assert reactor.stats().waits == 0
+    }
+}

@@ -10,8 +10,11 @@ Two things are compared:
   * what the program reported: the `null` row of its summary.
 
 Counts must agree exactly. Times are compared within the tolerances below, which are written
-down with their reasons. A scenario under "expected to differ" shows a gap of milestone 1 that
-docs/compatibility.md lists; there the Blood build is held to what it documents.
+down with their reasons.
+
+Beside the statistics there is a check of the slots one by one (`shifted_slots`): a slot that
+was left out and made up for later leaves the totals, the middle values and the shares as they
+were, and shows only in which slots the calls arrived.
 
     scripts/compare-probe.py [--runs N] [--strict] [REFERENCE [BLOOD [FAKENFS]]]
     scripts/compare-probe.py --self-test
@@ -29,7 +32,7 @@ are run and shown as notes, and counted apart for each program; with --strict th
 --self-test runs the timetable checks on made-up arrival times with known defects (a slot left
 out, a drifting interval, a client that waits for each reply) and says whether each was judged
 as it should be. It needs none of the programs. One of its cases is a defect that the ordinary
-checks are known not to see, a slot left out within the last four calls of a run, so that the
+checks are known not to see, a slot left out within the last three calls of a run, so that the
 limit is on record.
 """
 
@@ -74,6 +77,16 @@ ON_TIME_SHARE = 0.85
 # 40 ms at the very start or end of a run fails it for a correct program.
 # docs/validation-a0.md has how late the latest call was on the development machine.
 EDGE_CALLS = 5
+# The check of single slots. A call belongs to the slot in whose interval it arrived, and a
+# call that arrived up to this much before a slot's time is taken for that slot's: the time of
+# slot 0 is fitted to the most punctual call, and the others have the jitter of the loopback.
+SLOT_GUARD_MS = 1.0
+# Slots in a row that may each bring exactly one call while the run is a slot or more behind
+# its timetable. A client that was held up sends nothing for a while and then everything that
+# is overdue at once: it is behind, but it does not go on at one call a slot. Two such slots
+# in a row can come about when a late call and the next one straddle the end of an interval.
+# From three on, the timetable has moved: a slot was left out.
+SHIFTED_SLOTS = 2
 # Strict: time from the first call to the last, against (count - 1) x interval.
 SPAN_TOLERANCE_MS = 3.0
 # The middle latency of one program against the other's on loopback.
@@ -84,6 +97,9 @@ OVERHEAD_TOLERANCE_MS = 0.8
 # Probes lost to a stalled server. Which probe is the first after the stall depends on where
 # the 10 ms grid of the run falls against the window, and on the two sides of each deadline.
 STALL_LOSS_TOLERANCE = 2
+# The same for the server that closes its connection: a slot that is due within a fraction of
+# a millisecond of the moment the client connects again is lost or sent.
+CLOSE_LOSS_TOLERANCE = 1
 # The reference reads its percentiles off a histogram whose buckets are at most 0.1 % wide (three significant digits) and
 # reports a bucket's upper edge; the Blood build reports exact values in this milestone.
 HISTOGRAM_WIDTH = 0.001
@@ -128,6 +144,31 @@ def lateness(arrivals):
     return [offset - base for offset in offsets]
 
 
+def shifted_slots(arrivals, count):
+    """Looks at the slots one by one for a timetable that moved.
+
+    Returns the longest row of slots in each of which exactly one call arrived while fewer
+    calls had arrived than slots had come due, and the slot at which that row began.
+    """
+    if not arrivals:
+        return 0, None
+    base = min(at - index * INTERVAL_MS for index, at in enumerate(arrivals))
+    in_slot = {}
+    for at in arrivals:
+        slot = int((at - base + SLOT_GUARD_MS) // INTERVAL_MS)
+        in_slot[slot] = in_slot.get(slot, 0) + 1
+    longest, longest_from, row, arrived = 0, None, 0, 0
+    for slot in range(count):
+        arrived += in_slot.get(slot, 0)
+        if arrived < slot + 1 and in_slot.get(slot, 0) == 1:
+            row += 1
+            if row > longest:
+                longest, longest_from = row, slot - row + 1
+        else:
+            row = 0
+    return longest, longest_from
+
+
 def timetable_verdicts(arrivals, count):
     """Judges the arrival times of one run against the timetable of `count` calls.
 
@@ -155,6 +196,11 @@ def timetable_verdicts(arrivals, count):
         first, last = min(late[:EDGE_CALLS]), min(late[-EDGE_CALLS:])
         ordinary.append((first <= ON_TIME_MS and last <= ON_TIME_MS,
                          f"the most punctual of the first {EDGE_CALLS} calls arrived {first:.3f} ms behind its slot, and of the last {EDGE_CALLS} {last:.3f} ms; at most {ON_TIME_MS} ms allowed for each"))
+        longest, since = shifted_slots(arrivals, count)
+        where = "" if since is None else f", from slot {since}"
+        ordinary.append((len(arrivals) == count and longest <= SHIFTED_SLOTS,
+                         f"slot by slot: {len(arrivals)} calls for {count} slots, and the calls came one to a slot while a slot or more behind the timetable"
+                         f" for {longest} slots in a row{where}; {count} calls and at most {SHIFTED_SLOTS} such slots allowed (more means a slot was left out)"))
         strict.append((len(arrivals) == count and max(late) <= ON_TIME_MS,
                        f"the latest of {len(late)} calls arrived {max(late):.3f} ms behind its slot; {count} calls and at most {ON_TIME_MS} ms allowed"))
     else:
@@ -349,14 +395,26 @@ def scenario_closed_port(report, r):
 
 
 def scenario_server_closes(report, r):
-    reference, blood = r["reference"], r["Blood"]
-    report.check(reference["status"] == 0 and reference["null_connections"] > 1,
-                 f"reference reconnects: NULL calls arrived on {reference['null_connections']} connections, {reference['lost']} of {reference['probes']} probes lost")
-    report.check((blood["status"], blood["probes"], blood["lost"], blood["errors"]) == (0, 50, 45, 0),
-                 f"Blood (no reconnecting until milestone 2): status {blood['status']}, probes/lost/errors {blood['probes']}/{blood['lost']}/{blood['errors']}; expected 0, 50/45/0")
-    report.check(blood["null_calls"] == 5 and blood["null_connections"] == 1,
-                 f"Blood sent {blood['null_calls']} NULL calls on {blood['null_connections']} connection; expected 5 on 1")
-    report.check("the server closed the connection" in blood["stderr"], "Blood says on standard error that the server closed the connection")
+    # Fifty slots, 10 ms apart. The server answers five calls and closes the connection. The
+    # client waits 250 ms and connects again; the slot that is due at that moment is lost with
+    # the ones before it, so the next call leaves 260 ms after the fifth. Five more calls, and
+    # the second wait of 250 ms ends after the last slot: ten calls in all, forty slots lost.
+    note = "127.0.0.1: the server closed the connection; reconnecting in 250 ms"
+    for who in ("reference", "Blood"):
+        x = r[who]
+        report.check((x["status"], x["probes"], x["errors"]) == (0, 50, 0),
+                     f"{who}: status {x['status']}, probes {x['probes']}, errors {x['errors']}; expected 0, 50, 0")
+        report.check(abs(x["lost"] - 40) <= CLOSE_LOSS_TOLERANCE, f"{who} lost {x['lost']} probes, expected 40 +/- {CLOSE_LOSS_TOLERANCE}")
+        report.check(x["null_calls"] == x["probes"] - x["lost"],
+                     f"{who}: the server saw {x['null_calls']} NULL calls, and {x['probes'] - x['lost']} probes were answered; every call that was sent was answered")
+        report.check(x["null_connections"] == 2, f"{who}: NULL calls arrived on {x['null_connections']} connections, expected 2")
+        said = x["stderr"].count(note)
+        report.check(said == 2, f"{who} says {said} times on standard error that the server closed the connection and that it reconnects in 250 ms; expected 2")
+        arrivals = x["arrivals"]
+        pause = arrivals[5] - arrivals[4] if len(arrivals) > 5 else None
+        report.within("from the last call of the first connection to the first of the second", pause, 250.0, 260.0 + ON_TIME_MS, who)
+    report.check(abs(r["reference"]["lost"] - r["Blood"]["lost"]) <= CLOSE_LOSS_TOLERANCE,
+                 f"lost probes: reference {r['reference']['lost']}, Blood {r['Blood']['lost']}, at most {CLOSE_LOSS_TOLERANCE} apart")
 
 
 # (name, what it shows, server arguments or None for no server, client arguments, checks)
@@ -379,10 +437,7 @@ SCENARIOS = [
      ["--stall-after-ms", "600", "--stall-for-ms", "400"], ["--count", "150", "--timeout", "200"], scenario_stall),
     ("nothing listens", "a run against a closed port ends with every probe lost and status 0",
      None, ["--count", "3"], scenario_closed_port),
-]
-
-EXPECTED_TO_DIFFER = [
-    ("closes after 5 calls", "the reference reconnects; the Blood build of milestone 1 does not, and says so",
+    ("closes after 5 calls", "the connection is opened again after 250 ms, and the slots between are lost and not made up for",
      ["--close-after-calls", "5"], ["--count", "50"], scenario_server_closes),
 ]
 
@@ -418,6 +473,11 @@ def self_test():
         # One slot is skipped, and every call after it is an interval behind.
         return [at + (INTERVAL_MS if index >= at_index else 0) for index, at in enumerate(on_time())]
 
+    def slot_made_up_later(at_index, after):
+        # One slot is skipped, and `after` slots later two calls leave together: the totals and
+        # the end of the run are as they should be.
+        return [at + (INTERVAL_MS if at_index <= index < at_index + after else 0) for index, at in enumerate(on_time())]
+
     def interval_from_the_send_before():
         # Each call leaves an interval after the call before it was sent, so that every late
         # send moves all the later ones.
@@ -444,8 +504,16 @@ def self_test():
         ("a slot is left out a third of the way through", slot_left_out(count // 3), False, False),
         ("a slot is left out a tenth of the way through", slot_left_out(count // 10), False, False),
         ("a slot is left out five calls before the end", slot_left_out(count - 5), False, False),
-        # The limit of the ordinary checks: only the strict ones see this.
-        ("a slot is left out two calls before the end", slot_left_out(count - 2), True, False),
+        ("a slot is left out four calls before the end", slot_left_out(count - 4), False, False),
+        # The limit of the ordinary checks: only the strict ones see this. Three calls an
+        # interval behind at the very end are what a client shows that was held up once.
+        ("a slot is left out three calls before the end", slot_left_out(count - 3), True, False),
+        # Among the ordinary checks only the check of single slots sees the next two: a few
+        # late calls of two hundred are within what the shares allow.
+        ("a slot is left out half way through and made up for ten slots later", slot_made_up_later(count // 2, 10), False, False),
+        ("a slot is left out half way through and made up for four slots later", slot_made_up_later(count // 2, 4), False, False),
+        # The same limit in the middle of a run.
+        ("a slot is left out half way through and made up for three slots later", slot_made_up_later(count // 2, 3), True, False),
         ("the timetable jumps an interval ahead after ten calls", jump_ahead(10), False, False),
         ("each interval counts from the send before", interval_from_the_send_before(), False, False),
         ("one call is sent 5 ms early", one_send_early(), False, False),
@@ -496,18 +564,16 @@ def main():
     for run in range(runs):
         if runs > 1:
             print(f"===== run {run + 1} of {runs} =====")
-        for title, scenarios in (("Expected to agree", SCENARIOS), ("Expected to differ (milestone 1)", EXPECTED_TO_DIFFER)):
-            print(f"\n{title}")
-            for name, shows, server_arguments, client_arguments, check in scenarios:
-                print(f"\n  The server {name}: {shows}")
-                results = {who: one_run(program, fakenfs, server_arguments, client_arguments) for who, program in programs.items()}
-                for who, x in results.items():
-                    def f(v):
-                        return "n/a" if v is None else f"{v:.3f}"
-                    print(f"    {who:9} probes {x['probes']} lost {x['lost']} errors {x['errors']} late {x['late']}"
-                          f" | ms: min {f(x['min'])} p50 {f(x['p50'])} p90 {f(x['p90'])} p99 {f(x['p99'])} max {f(x['max'])}"
-                          f" | server: {x['null_calls']} NULL calls, gap {f(x['gap_median'])} (off by p99 {f(x['gap_off_p99'])}, max {f(x['gap_off_max'])}), latest {f(x['late_max'])} behind, span {f(x['span'])}, {x['connections']} connections")
-                check(report, results)
+        for name, shows, server_arguments, client_arguments, check in SCENARIOS:
+            print(f"\n  The server {name}: {shows}")
+            results = {who: one_run(program, fakenfs, server_arguments, client_arguments) for who, program in programs.items()}
+            for who, x in results.items():
+                def f(v):
+                    return "n/a" if v is None else f"{v:.3f}"
+                print(f"    {who:9} probes {x['probes']} lost {x['lost']} errors {x['errors']} late {x['late']}"
+                      f" | ms: min {f(x['min'])} p50 {f(x['p50'])} p90 {f(x['p90'])} p99 {f(x['p99'])} max {f(x['max'])}"
+                      f" | server: {x['null_calls']} NULL calls, gap {f(x['gap_median'])} (off by p99 {f(x['gap_off_p99'])}, max {f(x['gap_off_max'])}), latest {f(x['late_max'])} behind, span {f(x['span'])}, {x['connections']} connections")
+            check(report, results)
 
     print(f"\n{report.checks} checks, {report.failures} failed")
     if not strict:

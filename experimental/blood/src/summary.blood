@@ -1,10 +1,11 @@
 /// The summary that a counted run prints.
 ///
-/// This milestone has one row, for the NULL probes of one endpoint. The row has the columns of
-/// the reference's summary in the same widths, so the two can be read by the same eye and the
-/// same script. The handshake row, the layers and the reference's latency histograms come with
-/// milestones 2 and 4. Until then the percentiles here are exact: each is the value at its rank
-/// among the answered probes, where the reference reads them off a histogram.
+/// Every endpoint has a table, as in the reference, and so far each table has one row, for the
+/// NULL probes. The row has the columns of the reference's summary in the same widths, so the
+/// two can be read by the same eye and the same script. The handshake row and the layers come
+/// with phase A2, the GETATTR row with phase B1 and the reference's latency histograms with
+/// phase B2. Until then the percentiles here are exact: each is the value at its rank among
+/// the answered probes, where the reference reads them off a histogram.
 namespace nfspulse.summary
 
 /// Text for a figure that does not exist, such as a latency when no probe was answered.
@@ -38,20 +39,52 @@ pub struct Tally {
     priv latencies: Vec<u64>
 }
 
+/// The outcomes of one kind of probe while the run lasts: what becomes a `Tally` at its end.
+///
+/// A run hands over each sample as it arrives and keeps none. What stays is four counts and
+/// one number for each answered probe, its latency, which the percentiles need until the
+/// histograms of phase B2.
+pub struct Counting {
+    priv probes: u64
+    priv lost: u64
+    priv error_replies: u64
+    priv late_sends: u64
+    /// The latencies of the answered probes in the order they arrived.
+    priv latencies: Vec<u64>
+}
+
+pub fn Counting.new() -> Counting {
+    Counting { probes: 0, lost: 0, error_replies: 0, late_sends: 0, latencies: [] }
+}
+
+/// Counts one sample.
+pub fn Counting.record(mut c: Counting, sample: nfspulse.prober.Sample) {
+    c.probes += 1
+    if sample.sent_late { c.late_sends += 1 }
+    match sample.outcome {
+        .Answered { latency_ns } => c.latencies.push(latency_ns),
+        .Lost => c.lost += 1,
+        .ErrorReply { .. } => c.error_replies += 1,
+    }
+}
+
+/// Number of samples counted so far.
+pub fn Counting.probes(c: Counting) -> u64 {
+    c.probes
+}
+
+/// What the samples came to.
+pub fn Counting.tally(move c: Counting) -> Tally {
+    let Counting { probes, lost, error_replies, late_sends, latencies } = move c
+    latencies.sort()
+    Tally { probes, lost, error_replies, late_sends, latencies }
+}
+
 /// Counts the outcomes in `samples`.
 pub fn Tally.of(samples: [nfspulse.prober.Sample]) -> Tally {
-    let tally = Tally { probes: 0, lost: 0, error_replies: 0, late_sends: 0, latencies: Vec.with_capacity(samples.len()) }
-    for sample in samples {
-        tally.probes += 1
-        if sample.sent_late { tally.late_sends += 1 }
-        match sample.outcome {
-            .Answered { latency_ns } => tally.latencies.push(latency_ns),
-            .Lost => tally.lost += 1,
-            .ErrorReply { .. } => tally.error_replies += 1,
-        }
-    }
-    tally.latencies.sort()
-    tally
+    let counting = Counting.new()
+    for sample in samples { counting.record(sample) }
+    counting.tally()
 }
 
 /// Number of probes answered within the timeout.
@@ -126,20 +159,35 @@ pub fn row(name: str, t: Tally) -> str {
     line
 }
 
-/// The whole summary of a run that probed the endpoint `label`.
-pub fn render(label: str, interval_ms: u64, timeout_ms: u64, t: Tally) -> str {
-    "nfspulse summary: NFSv3 over TCP, interval $interval_ms ms, timeout $timeout_ms ms
-Experimental Blood build, milestone 1 of 7: NULL probes on one connection.
+/// One endpoint's part of the summary.
+pub struct Part {
+    /// The text that identifies the endpoint to the user.
+    label: str
+    /// What its NULL probes came to.
+    null: Tally
+}
 
-$label
-${heading()}
-${row("null", t)}
-
-Latencies are in milliseconds and cover answered probes only.
-'late' counts probes sent more than 1 ms behind schedule, which means the
-client was short of CPU. A probe further behind than the timeout is not
-sent: it counts as lost and as late.
-This build has no handshake probe yet, so it shows no layers. Its
-percentiles are exact, where the reference reads them off a histogram.
-"
+/// The whole summary of a run: a title, a table for each endpoint in the order of `parts`, and
+/// the explanation.
+pub fn render(interval_ms: u64, timeout_ms: u64, parts: [Part]) -> str {
+    let text = std.text.Builder.new()
+    text.push_line("nfspulse summary: NFSv3 over TCP, interval $interval_ms ms, timeout $timeout_ms ms")
+    text.push_line("Experimental Blood build, phase A1: NULL probes, one connection for each endpoint.")
+    for part in parts {
+        text.push_line("")
+        text.push_line(part.label)
+        text.push_line(heading())
+        text.push_line(row("null", part.null))
+    }
+    text.push_line("")
+    // What the figures mean, in lines that fit a terminal of 80 columns. The first four are
+    // the reference's. The reference's last three explain the layers, which this build does
+    // not show yet.
+    text.push_line("Latencies are in milliseconds and cover answered probes only.")
+    text.push_line("'late' counts probes sent more than 1 ms behind schedule, which means the")
+    text.push_line("client was short of CPU. A probe further behind than the timeout is not")
+    text.push_line("sent: it counts as lost and as late.")
+    text.push_line("This build has no handshake probe yet, so it shows no layers. Its")
+    text.push_line("percentiles are exact, where the reference reads them off a histogram.")
+    text.finish()
 }

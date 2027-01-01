@@ -143,6 +143,49 @@ priv layer RefusedWrite(at: u64, how: Refused): std.sys.Net needs { std.sys.Net 
     ..
 }
 
+/// What a read fails with.
+@derive(Copy)
+priv enum ReadFailure {
+    /// The peer has reset the connection (ECONNRESET).
+    Reset
+    /// Nothing is there to read after all.
+    WouldBlock
+    /// A signal interrupted the read (EINTR).
+    Interrupted
+}
+
+priv struct Reads {
+    count: u64
+}
+
+/// A machine that cannot give the program a poller.
+priv layer NoPoller: std.sys.Poll needs { std.sys.Poll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "")
+    }
+    ..
+}
+
+/// A socket on which one read fails: read number `at` of those made while the layer is
+/// provided, counted from zero. Nothing is read by it. Every other read goes through.
+priv layer FailedRead(at: u64, how: ReadFailure): std.sys.Net needs { std.sys.Net } {
+    let reads: std.sync.Shared<std.sync.Mutex<Reads>> = std.sync.Shared.new_mutex<Reads>(Reads { count: 0 })
+
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let number = std.sync.Shared.with_mutex<Reads, u64>(reads, |mut r: Reads| -> u64 {
+            r.count += 1
+            r.count - 1
+        })
+        if number != at { return std.sys.Net.recv_upto(fd, mut into, max_bytes)? }
+        match how {
+            .Reset => fail std.sys.io_of(104, ""),
+            .WouldBlock => fail std.sys.IoError { kind: .WouldBlock, path: "" },
+            .Interrupted => fail std.sys.io_of(4, ""),
+        }
+    }
+    ..
+}
+
 /// A client that is held up in the middle of sending: after write number `at` of those made
 /// while the layer is provided, counted from zero, the clock is `ns` further on. On a real host
 /// the processor can be taken away at any instruction, and so between two writes of one turn of
@@ -158,6 +201,48 @@ priv layer StalledWrite(at: u64, ns: u64): std.sys.Net needs { std.sys.Net, std.
         let written = std.sys.Net.send_from(fd, tx, from)?
         if number == at { std.sim.Env.advance_ns(ns) }
         written
+    }
+    ..
+}
+
+/// A socket before one of whose writes the client is held up: write number `at`, counted from
+/// zero, begins `ns` later than the client meant it to. The clock reading that the client took
+/// for the request is from before.
+priv layer HeldWrite(at: u64, ns: u64): std.sys.Net needs { std.sys.Net, std.sim.ClockCtrl, std.sim.NetCtrl } {
+    let writes: std.sync.Shared<std.sync.Mutex<Writes>> = std.sync.Shared.new_mutex<Writes>(Writes { count: 0 })
+
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let number = std.sync.Shared.with_mutex<Writes, u64>(writes, |mut w: Writes| -> u64 {
+            w.count += 1
+            w.count - 1
+        })
+        if number == at { std.sim.Env.advance_ns(ns) }
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    ..
+}
+
+priv struct Once {
+    done: bool
+}
+
+/// A client that is held up between two clock readings: the first reading at or after `at_ns`
+/// is given as it is, and the clock is `ns` further on for whatever comes after it. This puts
+/// a stall between the reading that a turn takes for its batch of slots and the reading it
+/// takes for the first request of the batch, where neither a wait nor a write is.
+priv layer HeldAfterReading(at_ns: u64, ns: u64): std.sys.Clock needs { std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl } {
+    let once: std.sync.Shared<std.sync.Mutex<Once>> = std.sync.Shared.new_mutex<Once>(Once { done: false })
+
+    fn now() -> u64 {
+        let reading_ns = std.sys.Clock.now()
+        if reading_ns < at_ns { return reading_ns }
+        let first = std.sync.Shared.with_mutex<Once, bool>(once, |mut o: Once| -> bool {
+            let first = !o.done
+            o.done = true
+            first
+        })
+        if first { std.sim.Env.advance_ns(ns) }
+        reading_ns
     }
     ..
 }
@@ -187,6 +272,47 @@ priv fn calls(count: u64) -> Vec<u8> {
     let all = std.bytes.Bytes.new()
     for n in 0..count { all.push_bytes(null_call(FIRST_XID.wrapping_add(n.to_u32()))) }
     all.into_vec()
+}
+
+/// What the ledger of calls in flight had to hold during a run, and how the run's connection
+/// ended.
+priv struct Looked {
+    most_in_flight: u64
+    seats: u64
+    lost_link: Option<LinkLoss>
+}
+
+/// Probes as `probe` does, with one endpoint on a connection that is not reopened, and says
+/// what the ledger had to hold.
+priv fn probe_and_look(move client: std.os.Fd, plan: Plan, mut samples: Vec<Sample>) -> Looked
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let timetable = nfspulse.schedule.Timetable { first_offset_ns: 0, interval_ns: plan.interval_ns, limit: .Some(plan.count) }
+    let opened = try nfspulse.reactor.Reactor.open()
+    let reactor = match move opened {
+        .Ok(reactor) => reactor,
+        .Err(cause) => {
+            std.sys.Net.close_quiet(move client)
+            fail cause
+        },
+    }
+    let events: Vec<nfspulse.endpoint.Event> = []
+    reactor.add(nfspulse.endpoint.Endpoint.new(0, .None, plan.timeout_ns, FIRST_XID))
+    reactor.begin(0, timetable, plan.start_ns)
+    reactor.adopt(0, move client, mut events)
+    reactor.run(mut events)
+    let looked = Looked { most_in_flight: reactor.most_in_flight(0), seats: reactor.ledger_seats(0), lost_link: .None }
+    reactor.close()
+    for event in move events {
+        match move event.what {
+            .Probe { sample } => samples.push(sample),
+            .Disconnected { why, .. } => looked.lost_link = .Some(move why),
+            .Connected => {},
+            .CannotConnect { .. } => {},
+        }
+    }
+    looked
 }
 
 /// Sets up the server's end and moves the clock to 50 ms before `START`.
@@ -768,6 +894,61 @@ test "when the server hangs up, the calls in flight are lost at once and the res
     }
 }
 
+test "a read that fails ends the connection with the system's reason" {
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+        // The first probe is answered. The read for the second reply, 13 ms after the start,
+        // fails because the peer has reset the connection; the third probe is in flight then.
+        deliver_at(server, null_reply(FIRST_XID), START + 3 * MS)
+        deliver_at(server, null_reply(FIRST_XID + 1), START + 13 * MS)
+        deliver_at(server, null_reply(FIRST_XID + 2), START + 23 * MS)
+
+        let samples: Vec<Sample> = []
+        let loss = provide { FailedRead(1, .Reset) } {
+            probe(move client, plan(10, 2_000, 4), FIRST_XID, mut samples)
+        }
+
+        // The reference says "the connection failed: Connection reset by peer (os error 104)".
+        assert LinkLoss.Failed { cause: std.sys.io_of(104, "") }.message() == "the connection failed: Connection reset by peer"
+        assert loss == .Some(LinkLoss.Failed { cause: std.sys.io_of(104, "") })
+        assert samples == [
+            answered(0, 0, 3 * MS),
+            lost_on_time(1, 10 * MS),
+            lost_on_time(2, 20 * MS),
+            lost_on_time(3, 30 * MS),
+        ]
+        assert std.sys.Clock.now() == START + 30 * MS
+        assert received_by(server) == calls(2)
+    }
+}
+
+test "a read that finds nothing after all, or is interrupted, is tried again and loses nothing" {
+    for how in [ReadFailure.WouldBlock, ReadFailure.Interrupted] {
+        provide { World } {
+            let (client, server) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move server)
+            begin(server)
+            deliver_at(server, null_reply(FIRST_XID), START + 3 * MS)
+            deliver_at(server, null_reply(FIRST_XID + 1), START + 13 * MS)
+            deliver_at(server, null_reply(FIRST_XID + 2), START + 23 * MS)
+
+            let samples: Vec<Sample> = []
+            let loss = provide { FailedRead(1, how) } {
+                probe(move client, plan(10, 2_000, 3), FIRST_XID, mut samples)
+            }
+
+            // The reply is still there, and the socket is still readable: the next read, at
+            // the same moment, takes it.
+            assert loss == .None
+            assert samples == [answered(0, 0, 3 * MS), answered(1, 10 * MS, 3 * MS), answered(2, 20 * MS, 3 * MS)]
+            assert std.sys.Clock.now() == START + 23 * MS
+            assert received_by(server) == calls(3)
+        }
+    }
+}
+
 test "a record that is no RPC reply ends the connection" {
     provide { World } {
         let (client, server) = std.sim.SimNet.pair()?
@@ -927,6 +1108,29 @@ test "without a connection every probe is lost when it comes due" {
     }
 }
 
+test "without a poller nothing is sent, and every probe is lost when it comes due and not before" {
+    // A program that cannot wait for replies does not probe. It still owes every slot its
+    // outcome, at the slot's own time: the run lasts as long as its timetable, and the
+    // connection it was given is closed.
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+
+        let samples: Vec<Sample> = []
+        let loss = provide { NoPoller } {
+            probe(move client, plan(10, 2_000, 3), FIRST_XID, mut samples)
+        }
+
+        assert LinkLoss.CannotWait { cause: std.sys.IoError { kind: .Invalid, path: "" } }.message() == "cannot wait for replies: Invalid argument"
+        assert loss == .Some(LinkLoss.CannotWait { cause: std.sys.IoError { kind: .Invalid, path: "" } })
+        assert samples == [lost_on_time(0, 0), lost_on_time(1, 10 * MS), lost_on_time(2, 20 * MS)]
+        assert std.sys.Clock.now() == START + 20 * MS
+        let nothing: Vec<u8> = []
+        assert received_by(server) == nothing
+    }
+}
+
 test "without a connection, a probe that the client is too far behind to serve is lost and late" {
     // The timeout is 20 ms and the client is stalled from 5 ms to 47 ms after the start. At
     // 47 ms the probes due at 10 ms and 20 ms are more than 20 ms behind: the client would not
@@ -937,7 +1141,7 @@ test "without a connection, a probe that the client is too far behind to serve i
     provide { World } {
         std.sim.Env.advance_ns(1_000 * MS)
         let samples: Vec<Sample> = []
-        provide { SleepStall(START + 5 * MS, START + 47 * MS) } {
+        provide { Stall(START + 5 * MS, START + 47 * MS) } {
             probe_without_link(plan(10, 20, 5), mut samples)
         }
         assert samples == [
@@ -959,7 +1163,7 @@ test "after the connection is lost, a probe that the client is too far behind to
         hang_up_at(server, START + 2 * MS)
 
         let samples: Vec<Sample> = []
-        let loss = provide { SleepStall(START + 5 * MS, START + 47 * MS) } {
+        let loss = provide { Stall(START + 5 * MS, START + 47 * MS) } {
             probe(move client, plan(10, 20, 5), FIRST_XID, mut samples)
         }
 
@@ -1064,41 +1268,31 @@ test "a probe further behind than the timeout is not sent: it is lost and late" 
     }
 }
 
-test "two stalls against a silent server fill the ring with three timeouts' worth of calls, each lost once" {
-    // A probe every 10 ms with 120 ms to be answered, and no answers. The loop is run here with
-    // a ring of the test's own, so that the test can look at it afterwards.
+test "two stalls against a silent server leave every call lost once, and the ledger takes the burst a few calls at a time" {
+    // A probe every 10 ms with 120 ms to be answered, and no answers.
     //
     // The client is held up from before the start until 120 ms: the 13 slots due by then leave
     // at once, with their deadlines at 240 ms. The 11 probes due at 130 to 230 ms leave on
-    // time. The client is held up again from 240 to 360 ms, and the 13 slots due in that time
-    // leave before the loop gets round to the 24 calls that have become overdue: 37 calls are
-    // in the ring at that moment, which is more than its 32 seats. `flights_tests.blood` has
-    // the argument for the limit of 3 * (timeout / interval) + 3, here 39, for a client that
-    // is held up only while the loop waits. The next test holds it up elsewhere.
+    // time. The client is held up again from 240 to 360 ms, and 13 more slots are due.
+    //
+    // The loop of milestone 1 wrote all 13 before it got round to the 24 calls that had become
+    // overdue, so its ledger held 37 calls for a moment and had to double. The reactor writes
+    // four in a turn (`SENDS_PER_TURN`) and gives up the overdue calls at the end of that same
+    // turn: 28 calls at the fullest, and the ledger keeps its 32 seats. Nothing else differs:
+    // the same calls leave at the same moments and are lost at the same moments.
     provide { World } {
         let (client, server) = std.sim.SimNet.pair()?
         defer std.sys.Net.close_quiet(move server)
-        defer std.sys.Net.close_quiet(move client)
         begin(server)
-        let timetable = nfspulse.schedule.Timetable { first_offset_ns: 0, interval_ns: 10 * MS, limit: .Some(37) }
-        let schedule = nfspulse.schedule.Schedule.new(timetable, START)
-        let link = Link {
-            flights: nfspulse.flights.Flights.starting_at(FIRST_XID),
-            assembler: nfspulse.rpc.Assembler.new(),
-            request: std.bytes.Bytes.with_capacity(64),
-            events: [],
-        }
-        assert link.flights.seats() == 32
 
         let samples: Vec<Sample> = []
-        let ended = provide { TwoStalls(START - 1, START + 120 * MS, START + 235 * MS, START + 360 * MS) } {
-            try exchange(client, mut schedule, 120 * MS, mut link, mut samples)
+        let ledger = provide { TwoStalls(START - 1, START + 120 * MS, START + 235 * MS, START + 360 * MS) } {
+            probe_and_look(move client, plan(10, 120, 37), mut samples)?
         }
 
-        assert ended.is_ok()
-        // The ring doubled once and is empty again.
-        assert link.flights.seats() == 64
-        assert link.flights.open() == 0
+        assert ledger.lost_link == .None
+        assert ledger.most_in_flight == 24 + nfspulse.endpoint.SENDS_PER_TURN
+        assert ledger.seats == 32
         // Every slot has its one sample, in the order of the slots: the first 24 are given up
         // together at 360 ms and the last 13 at 480 ms. A probe is late unless it was due at
         // the very moment a stall ended.
@@ -1109,6 +1303,97 @@ test "two stalls against a silent server fill the ring with three timeouts' wort
         }
         assert std.sys.Clock.now() == START + 480 * MS
         assert received_by(server) == calls(37)
+    }
+}
+
+test "after a write fails in the middle of a batch, the rest of the batch is judged by the batch's clock reading" {
+    // A probe every 10 ms with 50 ms to be answered. The client is held up until 40 ms, reads
+    // the clock there and finds five slots due: 0, 10, 20, 30 and 40 ms, none of them more than
+    // 50 ms behind.
+    //
+    //  * It writes the call of the first slot, 40 ms late.
+    //  * Before the second write it is held up for another 31 ms, and then the write fails.
+    //    That probe is lost and was a late send by the clock reading taken for it, at 40 ms.
+    //    The call in flight is lost with the connection.
+    //  * The slots at 20, 30 and 40 ms are still to be served. By the clock reading of the
+    //    batch they are 20, 10 and 0 ms behind: they would be sent, and are lost for want of a
+    //    connection, which is not a late send. By a fresh reading, 71 ms, the slot at 20 ms
+    //    would be 51 ms behind and count as too late to send, a late send.
+    //
+    // The reference goes on with the reading of the batch (`send_due_probes` in src/prober.rs
+    // reads `now` once, and `send_probe` without a connection reports the slot as unsent), and
+    // so does the reactor. The loop of milestone 1 took a fresh reading here, which the review
+    // of phase A0 found.
+    //
+    //  * The slots at 50, 60 and 70 ms are the next batch, read at 71 ms: lost when noticed,
+    //    and not late sends.
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+
+        let samples: Vec<Sample> = []
+        // The layer nearest to the program is asked first: the client is held up, and then
+        // the write fails.
+        let loss = provide { Stall(START - 1, START + 40 * MS) } {
+            provide { RefusedWrite(1, .Broken) } {
+                provide { HeldWrite(1, 31 * MS) } {
+                    probe(move client, plan(10, 50, 8), FIRST_XID, mut samples)
+                }
+            }
+        }
+
+        assert loss == .Some(LinkLoss.CannotSend { cause: std.sys.IoError { kind: .BrokenPipe, path: "" } })
+        assert samples == [
+            Sample { slot: 1, scheduled_ns: 10 * MS, sent_late: true, outcome: .Lost },
+            Sample { slot: 0, scheduled_ns: 0, sent_late: true, outcome: .Lost },
+            lost_on_time(2, 20 * MS),
+            lost_on_time(3, 30 * MS),
+            lost_on_time(4, 40 * MS),
+            lost_on_time(5, 50 * MS),
+            lost_on_time(6, 60 * MS),
+            lost_on_time(7, 70 * MS),
+        ]
+        assert std.sys.Clock.now() == START + 71 * MS
+        assert received_by(server) == calls(1)
+    }
+}
+
+test "a batch that takes several turns is judged by the clock reading it began with" {
+    // A probe every 10 ms with 50 ms to be answered, no answers, and a socket that takes 15 ms
+    // for every write. The client is held up until 50 ms and finds six slots due, none more
+    // than 50 ms behind.
+    //
+    //  * First turn: four calls, written at 50, 65, 80 and 95 ms. It is 110 ms now.
+    //  * Second turn: the slots at 40 and 50 ms belong to the batch that was read at 50 ms, so
+    //    they are sent, at 110 and 125 ms, although the first is 70 ms behind by now. The calls
+    //    written at 50, 65 and 80 ms are given up at 140 ms.
+    //  * Third turn, a new batch read at 140 ms: the slots at 60, 70 and 80 ms are more than
+    //    50 ms behind and are not sent. Those at 90, 100 and 110 ms are, at 140, 155 and 170 ms.
+    //
+    // Nine calls leave. With a clock reading for every turn it would be eight.
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+
+        let samples: Vec<Sample> = []
+        let loss = provide { Stall(START - 1, START + 50 * MS) } {
+            provide { SlowSocket(15 * MS, 0) } {
+                probe(move client, plan(10, 50, 12), FIRST_XID, mut samples)
+            }
+        }
+
+        assert loss == .None
+        let order = [0u64, 1, 2, 6, 7, 8, 3, 4, 5, 9, 10, 11]
+        assert samples.len() == 12
+        for position in 0..12u64 {
+            let slot = order[position]
+            assert samples[position] == Sample { slot, scheduled_ns: slot * 10 * MS, sent_late: true, outcome: .Lost }
+        }
+        // The last call was written at 170 ms and is given up 50 ms later.
+        assert std.sys.Clock.now() == START + 220 * MS
+        assert received_by(server) == calls(9)
     }
 }
 
@@ -1216,48 +1501,40 @@ priv fn check_script(seed: u64)
     }
 }
 
-test "a client held up between the writes of one turn fills the ring with a fourth timeout's worth of calls, each lost once" {
+test "a client held up between the writes of one turn and twice more leaves every call lost once, in a ledger that doubles once" {
     // A probe every 10 ms with 200 ms to be answered, and no answers: the proportion of the
-    // default settings. With the client held up only while the loop waits, the ring holds 63
-    // calls at most, and stays at 64 seats. Here the client is also held up once in the middle
-    // of a turn, and the ring has to double twice.
+    // default settings.
     //
     //  * Held up from before the start until 200 ms. The loop reads the clock and finds 21
     //    slots due. It writes the first call, and is held up again until 399 ms before it
-    //    writes the other 20, whose deadlines are therefore at 599 ms.
-    //  * The next turn follows at once: the 19 slots due from 210 to 390 ms leave at 399 ms.
+    //    writes the other 20, whose deadlines are therefore at 599 ms. They belong to the batch
+    //    of the clock reading at 200 ms, so none of them is too late to send.
+    //  * The next batch follows at once: the 19 slots due from 210 to 390 ms leave at 399 ms.
     //  * Held up from 400 to 598 ms: the 20 slots due in that time leave. Only the very first
-    //    call is overdue; 59 are left.
-    //  * Held up from 599 to 798 ms: the 20 slots due in that time leave before the loop gets
-    //    round to the 59, all overdue by now. 79 calls are in the ring at that moment.
+    //    call is overdue; 59 are left, with their deadlines at 599 and 798 ms.
+    //  * Held up from 599 to 798 ms: 20 more slots are due. The reactor writes four of them and
+    //    then gives up the 59, all overdue by now: 63 calls at the fullest.
+    //
+    // The loop of milestone 1 wrote all 20 first and held 79 calls in 128 seats. The reactor
+    // needs 64. The test after this one has the limit for every case, and a case that reaches it.
     provide { World } {
         let (client, server) = std.sim.SimNet.pair()?
         defer std.sys.Net.close_quiet(move server)
-        defer std.sys.Net.close_quiet(move client)
         begin(server)
-        let timetable = nfspulse.schedule.Timetable { first_offset_ns: 0, interval_ns: 10 * MS, limit: .Some(80) }
-        let schedule = nfspulse.schedule.Schedule.new(timetable, START)
-        let link = Link {
-            flights: nfspulse.flights.Flights.starting_at(FIRST_XID),
-            assembler: nfspulse.rpc.Assembler.new(),
-            request: std.bytes.Bytes.with_capacity(64),
-            events: [],
-        }
-        assert link.flights.seats() == 32
 
         let samples: Vec<Sample> = []
-        let ended = provide { Stall(START + 599 * MS, START + 798 * MS) } {
+        let ledger = provide { Stall(START + 599 * MS, START + 798 * MS) } {
             provide { TwoStalls(START - 1, START + 200 * MS, START + 400 * MS, START + 598 * MS) } {
                 provide { StalledWrite(0, 199 * MS) } {
-                    try exchange(client, mut schedule, 200 * MS, mut link, mut samples)
+                    probe_and_look(move client, plan(10, 200, 80), mut samples)?
                 }
             }
         }
 
-        assert ended.is_ok()
-        // 64 seats hold three timeouts' worth of calls at these settings. The ring has 128.
-        assert link.flights.seats() == 128
-        assert link.flights.open() == 0
+        assert ledger.lost_link == .None
+        assert ledger.most_in_flight == 59 + nfspulse.endpoint.SENDS_PER_TURN
+        // The ledger doubled once, and went back to its first size when it was empty.
+        assert ledger.seats == 32
         // Every slot has its one sample, in the order of the slots, and every call left late.
         assert samples.len() == 80
         for slot in 0..80u64 {
@@ -1265,6 +1542,56 @@ test "a client held up between the writes of one turn fills the ring with a four
         }
         assert std.sys.Clock.now() == START + 998 * MS
         assert received_by(server) == calls(80)
+    }
+}
+
+test "the stalls that fill the ledger most leave 3q + 3 calls and a turn's writes in it, and each call is lost once" {
+    // A probe every 10 ms with 59 ms to be answered, and no answers: q = 59 / 10 = 5, and a
+    // turn writes four calls. `scripts/ring-bound-search.py` visits every placement of stalls
+    // on a model of the reactor and finds that the ledger never holds more than
+    // q + 1 + ceil(2 * 59 / 10) + 4 = 22 calls, which is 3q + 3 + 4. This is the way there
+    // that the search gives, through the reactor itself. Times are from the start of the run.
+    //
+    //  * Held up in its first wait until 59 ms, the client reads the clock and finds the six
+    //    slots from 0 to 50 ms due, none more than 59 ms behind.
+    //  * Held up again before it writes the first of them, until 117 ms. The six calls leave
+    //    at 117 ms, four in one turn and two in the next, and are given up at 176 ms.
+    //  * The next batch is read at 117 ms: the six slots from 60 to 110 ms, none more than
+    //    59 ms behind. Their calls leave at 117 ms as well: twelve calls, all to be given up
+    //    at 176 ms.
+    //  * The slots from 120 to 170 ms are served on time: eighteen calls, none overdue yet.
+    //  * Held up in the wait that ends at 176 ms, until 210 ms. The slots from 180 to 210 ms
+    //    are due, and the turn writes their four calls before it looks for overdue ones: 22.
+    //
+    // After that the turn gives up the first twelve and four of the six that were on time:
+    // 210 ms is past the deadline of each.
+    provide { World } {
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        begin(server)
+
+        let samples: Vec<Sample> = []
+        let ledger = provide { TwoStalls(START - 1, START + 59 * MS, START + 176 * MS, START + 210 * MS) } {
+            provide { HeldAfterReading(START + 59 * MS, 58 * MS) } {
+                probe_and_look(move client, plan(10, 59, 22), mut samples)?
+            }
+        }
+
+        let q = 59 / 10
+        assert ledger.lost_link == .None
+        assert ledger.most_in_flight == 3 * q + 3 + nfspulse.endpoint.SENDS_PER_TURN
+        assert ledger.most_in_flight == nfspulse.capacity.most_calls(10 * MS, 59 * MS, 1)
+        assert ledger.seats == 32
+        // Every slot has its one sample, in the order of the slots. Only the six that were
+        // served in their own turn left on time.
+        assert samples.len() == 22
+        for slot in 0..22u64 {
+            let sent_late = slot < 12 || (slot >= 18 && slot < 21)
+            assert samples[slot] == Sample { slot, scheduled_ns: slot * 10 * MS, sent_late, outcome: .Lost }
+        }
+        // The last call left at 210 ms and is given up 59 ms later.
+        assert std.sys.Clock.now() == START + 269 * MS
+        assert received_by(server) == calls(22)
     }
 }
 

@@ -69,12 +69,23 @@ small settings. In each it finds exactly `2q + 2 + ceil(2 * timeout / interval)`
 most, which is never more than `4q + 4`, equals it in one of the seven, and is more than
 `3q + 3` in five of them.
 
+**Phase A1.** The bound above belonged to the loop of milestone 1, which is gone. For the
+reactor's turn the search, over 16 settings with one timetable and 8 with two, finds at
+most `3q + 3 + B` calls, where `B = 4` is what an endpoint may write in a turn, and
+`6q + 6 + B` with a second timetable on the connection;
+[0014](0014-resource-policy.md) has the argument, the budget that follows from it, and
+[capacity.md](../capacity.md) the table and the measured memory. `flights_tests.blood` has
+19 tests now, with the section on the ring's size rewritten for the reactor's turn, and
+the mutation check plants 14 defects in the file. A seat was measured at 48 bytes, and the
+ring gives its seats back when it is empty.
+
 ## Known limitations
 
 One slow call holds its seat and every seat after it until it is answered or expires.
 
-The ring is bounded, and the bound is larger than milestone 1 said. With
-`q = timeout / interval`:
+The ring is bounded, and the bound is larger than milestone 1 said. The table is that of
+phase A0, for the loop of milestone 1; the figures for the reactor are in
+[capacity.md](../capacity.md). With `q = timeout / interval`:
 
 | When | Calls in the ring, at most | Defaults (2 s, 100 ms) | Extremes (60 s, 1 ms) |
 | --- | --- | --- | --- |
@@ -91,9 +102,9 @@ that. Phase A0 first took the second row for the whole truth; the argument in
 `flights_tests.blood` covers both. The reference's queue has the same bounds, since it does
 the same things in the same order.
 
-At the extreme settings the ring is on the order of 10 MB for one endpoint (262,144 seats of
-four 64-bit numbers and two flags each; the layout was not measured). It never shrinks: an
-endpoint that once needed a large ring keeps it for the run.
+At the extreme settings the ring is 12 MiB for one endpoint (262,144 seats of 48 bytes,
+measured in phase A1). Since phase A1 it goes back to its first size when it is empty;
+until then an endpoint that once needed a large ring keeps it.
 
 ## Conditions to revisit
 

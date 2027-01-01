@@ -9,21 +9,28 @@
 /// from the front instead, which costs as much as there are calls in flight.
 ///
 /// The ring holds every call from the oldest one still open to the newest. It grows when it is
-/// full and never shrinks. How large it can get follows from what the prober does on every turn
-/// of its loop: it sends the calls that are due, none of them further behind its slot than the
-/// timeout, and then takes out the calls whose deadline has come. With `q = timeout / interval`:
+/// full, and goes back to its first size when it is empty, so a ring that grew for a burst does
+/// not keep that memory for the rest of the run.
 ///
-/// * While the loop keeps up, the ring holds the calls of one timeout: `q + 1`.
-/// * When the client is held up while the loop waits, the calls that came due meanwhile leave
-///   together, before the loop gets round to the overdue ones. Two such stalls in a row put at
-///   most `3 * q + 3` calls in the ring for a moment.
-/// * When the client is also held up in the middle of a turn, between reading the clock and
-///   writing a call, it is at most `4 * q + 4`, and nothing puts more.
+/// How large the ring can get follows from what the reactor does for an endpoint in every turn
+/// (`nfspulse.endpoint`): it writes the calls that are due, at most `SENDS_PER_TURN` of them
+/// and none further behind its slot than the timeout, and then takes out the calls whose
+/// deadline has come. With `q = timeout / interval` in whole numbers and `B = SENDS_PER_TURN`:
 ///
-/// `flights_tests.blood` has the argument and checks it against a model of the loop. With the
-/// default timeout and interval (2 s and 100 ms) that is 21 calls, 63 and 84, in 32, 64 and 128
-/// seats. With the longest timeout and the shortest interval the command line takes (60 s and
-/// 1 ms) it is 240,004 calls at most, in 262,144 seats.
+/// * While the client keeps up, the ring holds the calls of one timeout: `q + 1`.
+/// * When the client is held up, whenever and for however long, the ring holds at most
+///   `3 * q + 3 + B` calls. The reactor gives up overdue calls after every `B` writes, so a
+///   backlog of overdue slots adds no more than `B` to what was in flight before.
+/// * With a second timetable on the same connection, as the GETATTR probes of a later phase
+///   will be, it is at most `6 * q + 6 + B`.
+///
+/// `nfspulse.capacity` has these figures as functions and the memory they come to.
+/// `scripts/ring-bound-search.py` finds them by visiting every placement of stalls on a model
+/// of the reactor's turn, and `prober_tests.blood` drives the worst case it finds through the
+/// reactor. With the default timeout and interval (2 s and 100 ms) the three figures are 21
+/// calls, 67 and 130, in 32, 128 and 256 seats. With the longest timeout and the shortest
+/// interval the command line takes (60 s and 1 ms) they are 60,001 calls, 180,007 and 360,010,
+/// in 65,536, 262,144 and 524,288 seats.
 namespace nfspulse.flights
 
 /// One call that was sent: what the prober must know to report its outcome.
@@ -51,8 +58,21 @@ priv struct Seat {
 priv const NO_FLIGHT: Flight = Flight { slot: 0, scheduled_ns: 0, sent_ns: 0, deadline_ns: 0, sent_late: false }
 
 /// Seats in a new ring. The default interval and timeout put 21 calls in the ring when the
-/// server answers nothing at all and the loop keeps up.
-priv const INITIAL_SEATS: u64 = 32
+/// server answers nothing at all and the client keeps up.
+pub const INITIAL_SEATS: u64 = 32
+
+/// Bytes of memory that one seat of the ring takes.
+pub fn seat_bytes() -> u64 {
+    std.mem.size_of<Seat>()
+}
+
+/// Seats of the ring once it has held `calls` calls at the same time: the ring doubles from
+/// its first size until they fit.
+pub fn seats_for(calls: u64) -> u64 {
+    let seats = INITIAL_SEATS
+    while seats < calls { seats = seats * 2 }
+    seats
+}
 
 pub struct Flights {
     /// The ring. Its length is a power of two, so a position wraps with a mask.
@@ -65,6 +85,8 @@ pub struct Flights {
     priv oldest_xid: u32
     /// Calls that are open.
     priv open_count: u64
+    /// The most seats that were ever in use at once.
+    priv peak: u64
 }
 
 /// No calls in flight. The first call gets the XID `first_xid`.
@@ -75,6 +97,7 @@ pub fn Flights.starting_at(first_xid: u32) -> Flights {
         count: 0,
         oldest_xid: first_xid,
         open_count: 0,
+        peak: 0,
     }
 }
 
@@ -94,6 +117,20 @@ pub fn Flights.launch(mut f: Flights, flight: Flight) {
     f.seats[at] = Seat { flight, open: true }
     f.count += 1
     f.open_count += 1
+    if f.count > f.peak { f.peak = f.count }
+}
+
+/// Uses up the XID that `next_xid()` names without recording a call for it.
+///
+/// A request that could not be written, or was written in part, may have reached the server
+/// all the same. Its XID must not go to another call, least of all to one on the connection
+/// that replaces this one: a reply to the first would then be taken for a reply to the second.
+/// The caller has given up every call in flight before this, because a connection that failed
+/// to take a request is over.
+pub fn Flights.skip_xid(mut f: Flights)
+    requires f.count == 0
+{
+    f.oldest_xid = f.oldest_xid.wrapping_add(1)
 }
 
 /// Takes out the call that a reply with this XID answers. `None` if there is none: the call was
@@ -153,6 +190,11 @@ pub fn Flights.seats(f: Flights) -> u64 {
     f.seats.len()
 }
 
+/// The most seats that were ever in use at once: what the ring had to hold at its fullest.
+pub fn Flights.most_in_use(f: Flights) -> u64 {
+    f.peak
+}
+
 /// Gives back the seats at the head whose calls are no longer open, so that the head is at an
 /// open call again or the ring is empty.
 priv fn Flights.give_back_seats(mut f: Flights) {
@@ -160,6 +202,13 @@ priv fn Flights.give_back_seats(mut f: Flights) {
         f.head = (f.head + 1) & (f.seats.len() - 1)
         f.count -= 1
         f.oldest_xid = f.oldest_xid.wrapping_add(1)
+    }
+    // A ring that grew for a burst does not keep that memory for the rest of the run. With a
+    // server that answers, the ring is empty after every reply, so a run of many endpoints
+    // holds the small ring for each and not the largest one each ever needed.
+    if f.count == 0 && f.seats.len() > INITIAL_SEATS {
+        f.seats = Vec.filled(INITIAL_SEATS, Seat { flight: NO_FLIGHT, open: false })
+        f.head = 0
     }
 }
 

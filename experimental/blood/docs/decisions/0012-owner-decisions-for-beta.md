@@ -1,6 +1,8 @@
 # 0012. The project owner's decisions for the road to a beta
 
-State: decided by the project owner on 2026-12-31, with the brief "Road to Beta".
+State: decided by the project owner on 2026-12-31, with the brief "Road to Beta". Decisions
+10 to 14 were added the same day with the brief "Phase A1 — Multi-Endpoint Reactor", which
+also repeats decisions 6 to 8.
 
 ## Problem
 
@@ -35,6 +37,11 @@ They are in the earlier records. This record adds none.
 | 7 | Validation against real NFS servers is part of the beta plan. The owner names the lab endpoints and authorizes the probing first. | Phase D3. Nothing is sent to a real server before that. |
 | 8 | Dynamic linking against glibc is acceptable for the experimental beta. A static musl build is wanted and does not block the beta. | Risk R5 is accepted with that limitation. |
 | 9 | Blood's own packages, effects, ownership, testing and concurrency are used where they bring a real benefit. No major part of the application is written in another language. | Confirms the direction of 0003 to 0005. |
+| 10 | The first beta targets Rocky Linux 9, Ubuntu 22.04 and Ubuntu 24.04 on x86-64. Rocky Linux 8 is not required for it. | Phase D4. The oldest glibc the beta must run with is Rocky Linux 9's, 2.34. Risk R4 (a nanosecond wait needs Linux 5.11) meets all three: their kernels are 5.14, 5.15 and 6.8. |
+| 11 | Validation against real NFS servers comes after GETATTR is implemented, against lab endpoints that the owner provides. | Sharpens decision 7: phase D3 follows phase B1. |
+| 12 | The finished beta is for demonstrations inside VAST and for showing to the Blood community. | Phase D5. It sets who the documents and the demonstration are written for. |
+| 13 | Publication needs a separate approval. | Confirms the rule of the first brief: no release, no merge into `main`, no submission to Bloodfolio without it. |
+| 14 | Phase A0 is accepted for progression to phase A1, with four follow-ups from the independent review: the accounting after a failed write, the ledger's size limit for the reactor, the life of XIDs across reconnection, and the rules for deadlines and receive times. | [0008](0008-concurrency-model.md), [0014](0014-resource-policy.md), [validation-a1.md](../validation-a1.md). |
 
 ## Reasoning
 
@@ -52,8 +59,9 @@ and for real servers (7).
 
 ## Evidence
 
-The brief "Road to Beta", section "Resolved architectural decisions". The brief is the
-owner's and is not in the repository.
+The brief "Road to Beta", section "Resolved architectural decisions", and the brief "Phase
+A1 — Multi-Endpoint Reactor", sections "Authorization" and "Updated owner decisions". The
+briefs are the owner's and are not in the repository.
 
 ## Known limitations
 
@@ -62,4 +70,6 @@ None of these decisions is implemented by this record. Each names the phase that
 ## Conditions to revisit
 
 Each decision is the owner's to change. Decision 4 is revisited by design at the end of
-phase A1, and decision 6 whenever a blocker in 0.0.28 is demonstrated.
+phase A1: [0008](0008-concurrency-model.md) now has the tests and measurements, and the
+performance part of it stays provisional until a run on a machine that does nothing else.
+Decision 6 is revisited whenever a blocker in 0.0.28 is demonstrated.

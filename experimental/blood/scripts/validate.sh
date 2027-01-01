@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Runs what the validation record of a milestone needs, in order, and keeps the whole output of
+# Runs what the validation record of a phase needs, in order, and keeps the whole output of
 # each step in build/validation/. Prints the last lines of each step and whether it passed.
 #
-# The mutation check is not part of this: it takes about twenty minutes. Run
-# scripts/mutation-check.py separately.
+# Two things are not part of this and are run separately: the mutation check
+# (scripts/mutation-check.py), which takes more than an hour, and the measurements with many
+# servers (scripts/measure-reactor.py), which need the machine to themselves.
 #
 # Run this on a machine that is otherwise idle. The Rust baseline tests and the probe comparison
 # measure real time on loopback.

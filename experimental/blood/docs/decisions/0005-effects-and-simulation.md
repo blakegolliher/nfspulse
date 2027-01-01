@@ -76,6 +76,9 @@ against an independent calculation of every outcome, in about four seconds.
 the product used it. `prober_tests.blood`: 41 tests. `headless_tests.blood` runs two whole
 counted runs on the simulated network, with a simulated name table and captured output. The
 mutation check plants 32 defects in the loop; the validation records say how each is caught.
+(Those are the figures of milestone 1. Since phase A1 the loop is a reactor with its own
+tests on the same simulated host, `reactor_tests.blood`, and the mutation check plants 74
+defects in the engine: [0008](0008-concurrency-model.md).)
 
 Phase A0 added test layers that wrap a simulated service to make it behave like a real host
 under pressure, each a dozen lines in `prober_tests.blood`:

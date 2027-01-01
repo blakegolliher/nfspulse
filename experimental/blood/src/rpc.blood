@@ -473,6 +473,14 @@ pub fn Assembler.new() -> Assembler {
     Assembler { unparsed: std.bytes.Bytes.new(), record: std.bytes.Bytes.new(), lent: false }
 }
 
+/// Forgets everything buffered, for the stream of a new connection. The buffers keep their
+/// memory.
+pub fn Assembler.reset(mut a: Assembler) {
+    a.unparsed.clear()
+    a.record.clear()
+    a.lent = false
+}
+
 /// Adds bytes that were received from the connection.
 pub fn Assembler.extend(mut a: Assembler, bytes: [u8]) {
     a.unparsed.push_bytes(bytes)

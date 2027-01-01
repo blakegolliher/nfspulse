@@ -120,3 +120,30 @@ test "every slot is at first_offset + n * interval, whatever the numbers" (seed:
     assert s.is_finished()
     assert handed_out == limit
 }
+
+test "a single endpoint's probes are due at the start of the interval" {
+    assert stagger(0, 1, 100_000_000) == 0
+}
+
+test "four endpoints share the first half of the interval in equal parts" {
+    // The reference's figures: half of 100 ms cut in four is 12.5 ms for each endpoint.
+    assert stagger(0, 4, 100_000_000) == 0
+    assert stagger(1, 4, 100_000_000) == 12_500_000
+    assert stagger(2, 4, 100_000_000) == 25_000_000
+    assert stagger(3, 4, 100_000_000) == 37_500_000
+}
+
+test "no two endpoints are due together, also when the parts are no whole microseconds" {
+    // The reference's awkward case: seven endpoints and 30 ms. A part is 15 ms / 7, which is
+    // 2,142,857 ns and a fraction that is dropped.
+    let interval_ns = 30_000_000u64
+    for position in 0..7u64 {
+        assert stagger(position, 7, interval_ns) == position * 2_142_857
+        assert stagger(position, 7, interval_ns) < interval_ns / 2
+    }
+}
+
+test "with more endpoints than the half interval has nanoseconds, all are due at its start" {
+    // Nothing the command line allows comes near this: an interval is a millisecond at least.
+    assert stagger(5, 10, 10) == 0
+}

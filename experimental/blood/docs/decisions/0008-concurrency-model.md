@@ -1,20 +1,20 @@
 # 0008. One reactor for all endpoints
 
-State: **proposed**. Nothing of it is built. The project owner has decided how it is to be
-decided ([0012](0012-owner-decisions-for-beta.md), decision 4): phase A1 builds a narrow
-reactor, measures it at 1, 8, 32 and 100 simulated endpoints, and compares it with
-structured tasks if endpoints do not stay independent. This record is rewritten with those
-measurements.
+State: **selected in phase A1 and built; provisional.** The multi-endpoint NULL probe runs on
+it, and its tests and measurements are below. What is provisional is one question that this
+machine cannot settle: at what rate one thread stops keeping its timetables when it does not
+have a processor to itself. "Known limitations" says what was seen, and "Conditions to
+revisit" what would change the decision.
 
 ## Problem
 
-The complete program probes many endpoints at once, each with an RPC connection and a
-handshake probe; a name that resolves to many addresses gives one endpoint for each, and the
-design should hold for a hundred or more. An endpoint that is
-slow, silent or dead must not disturb the probing of another; every probe must leave on
-schedule; and a failure must stay with its endpoint. The brief asks that Blood's structured
-concurrency be considered, that the thread-for-each-worker design not be copied mechanically,
-and that there be no unbounded queue.
+The complete program probes many endpoints at once, each with an RPC connection and, from
+phase A2, a handshake probe; a name that resolves to many addresses gives one endpoint for
+each, and the design should hold for a hundred or more. An endpoint that is slow, silent or
+dead must not disturb the probing of another; every probe must leave on schedule; and a
+failure must stay with its endpoint. The brief asks that Blood's structured concurrency be
+considered, that the thread-for-each-worker design not be copied mechanically, and that
+there be no unbounded queue.
 
 ## Relevant Rust implementation
 
@@ -32,70 +32,212 @@ with a deadline; and `connect_timeout` blocks, so each handshake needs a thread 
 1. **A task for each prober** under `std.tasks` with a scope, and a channel to the owner of
    the state. The nearest to the reference. Structured: the scope joins or cancels its
    tasks, so "a prober died and nobody noticed" cannot happen.
-2. **One reactor.** One loop, one `std.sys.Poll`, every RPC socket and every handshake
-   socket registered in it. One wait, until the earliest due time or deadline of any
-   endpoint. Each endpoint is a value (its timetable, its ledger, its assembler, its link
-   state) that the loop steps when its socket is ready or its time has come. A handshake is a
-   non-blocking connect (`std.sys.Net.connect_start`, then `connect_finish` when the socket
-   becomes writable), so it needs no thread to block in.
-3. **A few reactors**, each with a share of the endpoints, as tasks in one scope.
+2. **One reactor.** One loop, one `std.sys.Poll`, every socket registered in it. One wait,
+   until the earliest moment at which any endpoint has something to do. Each endpoint is a
+   value (its timetable, its ledger, its assembler, its connection) that the loop steps
+   when its socket is ready or its time has come. A connection is opened without blocking
+   (`std.sys.Net.connect_start`, then `connect_finish` when the socket becomes writable).
+3. **A few reactors**, each with a share of the endpoints and a thread of its own, as tasks
+   in one scope, with a bounded hand-over of samples to the owner of the state.
 
 ## Selected approach
 
-Proposed: alternative 2, with alternative 3 as the fallback if measurement shows one thread
-is not enough. Samples leave the reactor without a queue: at the end of each turn it hands
-the turn's samples, as a borrowed slice, to the owner of the state, which in a single-threaded
-program is simply the caller.
+Alternative 2. [architecture.md](../architecture.md) describes what was built; in short:
+
+- `endpoint.Endpoint` is a state machine that never waits. It has the seven things the brief
+  lists for each endpoint and shares none of them: its timetable, its connection and the
+  state of it, its record assembler, its ledger of calls in flight, its deadlines, its
+  counts, and its XIDs.
+- `reactor.Reactor` owns the poller and the endpoints. A turn lets every endpoint do what is
+  due, waits once for the earliest moment any of them named, reads once from every socket
+  that is ready, and then decodes what was read.
+- What an endpoint may do in one turn is bounded: four writes, 256 slots, one read of
+  16 KiB. An endpoint with more to do is served again in the next turn, after the others,
+  and the turn begins with a different endpoint each time.
+- A batch of due slots keeps the clock reading it began with across turns, and a reply ends
+  at the clock reading taken right after the read that brought it, so the bounds change
+  when work is done and never what is measured.
+- Samples leave the reactor in a vector that the caller owns and empties after every turn.
+  There is one thread, so there is no queue between threads to bound.
+
+Alternative 3 stays the fallback, and is sketched under "Conditions to revisit".
 
 ## Reasoning
 
-- The prober of milestone 1 already has the shape of a reactor with one socket: non-blocking,
-  one wait for both the socket and the timetable. Going to many sockets changes the wait's
-  set and the search for the earliest time, not the logic of a connection.
-- With one thread there is no hand-over of samples between threads, so the unbounded channel
-  disappears instead of being replaced by a bounded one with a policy for when it is full.
 - All state has one owner without locks, which is the property the reference built its
-  channel to get.
-- Signals fit the same wait (`std.sys.Signals` gives a descriptor for the poller), so does
-  the terminal's input later.
-- The whole reactor can run on the simulated host, many endpoints included, which a design
-  with threads cannot.
+  channel to get, and the unbounded channel disappears instead of being replaced by a
+  bounded one with a policy for when it is full.
+- The whole reactor runs on the simulated host, many endpoints included, with exact times.
+  Every rule of fairness and independence below is a test with nanosecond expectations. A
+  design with threads cannot be tested that way: which thread runs when is not the test's to
+  say.
+- Independence is not given by the operating system here, so it had to be built and shown:
+  no step blocks, every step has a bound, a failure is a value that its own endpoint
+  handles, and a poller event is matched to a connection and not to a descriptor number.
+- Signals fit the same wait (`std.sys.Signals` gives a descriptor for the poller), and so
+  will the handshake probes of phase A2 and the terminal's input later.
+
+Structured tasks (alternative 1) were not built. The brief asks for them, or for several
+reactors, to be evaluated "if evidence shows that a single reactor introduces unacceptable
+scheduling bias, resource consumption or cross-endpoint interference". The deterministic
+tests show no interference and no bias, and the reactor used less processor time and less
+memory than the reference's threads in every setting that was measured. The measurements
+do show one thing against it: at 32,000 probes a second on two processors that it shares
+with the servers, the one thread falls behind its timetables where the reference's
+thirty-two mostly do not. Several reactors were therefore tried in the cheapest way there
+is, as several processes of the program with a share of the endpoints each. That helped in
+some runs and not in others, so it is no answer on this machine either. Both are under
+"Known limitations", and the decision is left provisional for that reason.
 
 ## Tradeoffs
 
-- **Independence is no longer given by the operating system.** In the reference a prober
-  that computes for too long delays only itself. In a reactor it delays everyone. This holds
-  only if no step blocks and every step is short, and it must be shown, not assumed.
-- **One thread bounds the send rate.** A hundred endpoints at a 1 ms interval is 100,000
-  sends a second. The reference spreads that over a hundred threads and as many cores as
-  there are.
-- A stall of the one thread (the process is stopped, the machine is overloaded) makes every
-  endpoint's sends late at once. In the reference the scheduler could still run some threads.
+- **One thread bounds the rate, and gets one thread's share of a busy machine.** Every probe
+  costs the client some processor time, and one thread has one processor's worth at the
+  most. Where processors are short, the reference's many threads, each asleep most of the
+  time, appear to be served sooner than one thread that is always at work.
+- **A stall of the one thread delays every endpoint at once.** In the reference the
+  scheduler can still run some threads. Both programs then report late sends, and neither
+  hides the stall.
+- **The thread that probes is the thread that writes.** A sentence on standard error that
+  blocks would hold up every endpoint ([risk-register.md](../risk-register.md), R15).
+- **Fairness is the program's job.** It is a rule to keep with every change, not a property
+  of the platform (`AGENTS.md`).
 
 ## Evidence
 
-So far only indirect:
+[validation-a1.md](../validation-a1.md) has the commands and the whole of each result.
 
-- The single wait wakes on time (`experiments/timing.blood`; numbers in
-  [feasibility.md](../feasibility.md)).
-- Tasks, scopes, cancellation and channels work, should the fallback be needed
-  (`experiments/tasks_tests.blood`), and the hand-over between tasks was measured
-  (`experiments/tasks.blood`).
-- A non-blocking connect and a signal descriptor exist in the standard library
-  (`experiments/signals.blood` shows the latter working).
+**Deterministic tests.** `src/reactor_tests.blood` runs the whole reactor against several
+simulated servers, with a virtual clock and expectations to the nanosecond: 34 tests, with
+5 more in `src/endpoint_tests.blood`. For the eleven situations the brief names:
 
-What milestone 2 must add before this is adopted: a run with a hundred endpoints at the
-shortest interval, comparing late sends and send lateness with the reference on the same
-machine; and a simulated run in which one endpoint stalls and another's send times are
-checked to the nanosecond.
+| Situation | Tests (by their first words) |
+| --- | --- |
+| Two healthy endpoints, independent timetables | "two healthy endpoints keep their own timetables" |
+| A healthy and a stalled endpoint | "a server that answers nothing loses its own probes"; "a server that has stopped reading loses its connection at each call" |
+| A healthy and an unreachable endpoint | "an address where nothing listens"; "an address that does not answer a connection attempt" |
+| A server that keeps disconnecting | "a server that keeps hanging up is reconnected each time"; "what a server had sent of a reply when it hung up" |
+| Replies out of order | "replies out of order on several endpoints" |
+| Deadlines at the same moment | "four endpoints whose deadlines fall at the same moments"; "replies that reach three endpoints at their deadlines exactly all count" |
+| Fragmented streams | "replies that arrive in pieces on several connections" |
+| Malformed records | "a record that is no reply ends its own connection only" |
+| A long stall, then recovery | "after a stall of half a second"; "a hundred thousand overdue slots"; "after a stall the overdue calls leave four to an endpoint in each turn" |
+| Cleanup and stale poller events | four tests that begin "an event" or "events", and "an endpoint that is finished gives its connection back at once" |
+| Sustained operation | "thirty seconds of probing three servers leave no more behind than the first second" |
+
+Independence is tested as an equality: the samples of the healthy endpoint beside a faulty
+one are the samples it has beside a healthy one, and each is also checked against the
+figure worked out by hand. Every counted run asserts one outcome for every slot.
+
+**A check of the tests.** `scripts/mutation-check.py` plants defects in the program one at a
+time and expects a test to fail for each. Of its 180 defects, 74 are in the engine
+(`endpoint.blood`, `reactor.blood`, `prober.blood`). The first run over the new modules
+found 17 that no test caught, 5 of them by making a run spin, and the complete run at the
+end found 3 more. Each has a test now; the spinning ones also led to the contract in the
+reactor's turn. On the sources of this phase all 180 are caught, none by a time limit.
+
+**Measurements on real sockets** (`scripts/measure-reactor.py`; both programs against the
+same fake servers on loopback addresses; 5 s of probes for each setting, timeout 500 ms). All
+of it is provisional: two processors, shared with the servers and with other work.
+
+- *Accounting.* In the four settings that mix healthy, silent, closing and unreachable
+  endpoints, both programs report the same totals (for example 16,000 probes and 5,660 lost
+  with 32 endpoints at 10 ms), and neither loses a probe of a healthy endpoint.
+- *Keeping the timetable.* The script checks every slot at the servers: each server must
+  have seen a call for every slot, in order, none far behind. At 10,000 probes a second or
+  fewer, no run of either program failed that check: 1 and 8 endpoints at every interval,
+  32 and 100 endpoints at 10 ms, 100 ms and 1000 ms, with healthy, delayed and silent
+  servers, with and without a processor set aside for the client.
+- *Processor time.* The Blood build used less than the reference in all 52 settings, in both
+  runs of the matrix. Where the reference used enough to compare (more than 0.05 s), the
+  Blood build used between a fifth and nine tenths as much, and 0.57 and 0.60 times as much
+  in the middle setting of the two runs (for example 22 % of a processor against 37 % for 8
+  endpoints at 1 ms, and 24 % against 44 % for 100 endpoints at 10 ms).
+- *Memory.* The most resident memory of the Blood build was between 2.3 and 6.2 MiB in the
+  matrix. The reference's grows with its threads: 4 to 8 MiB with one endpoint, 7 to 12
+  with 8, 20 to 29 with 32 and 55 to 91 with 100.
+- *32,000 probes a second* (32 endpoints at 1 ms). With a processor to itself the reactor
+  keeps up: in six runs calls reached the servers 0.04 to 0.4 ms behind their slots at the
+  median, 3 to 18 % of the sends were late, and it used 24 to 43 % of its processor. Two of
+  the six still failed the slot check, each for a few calls that the client wrote at most
+  20 ms late and that a server's thread read 300 to 465 ms late; the servers share the
+  other processor in these runs. The reference failed it in three of its six. Sharing both
+  processors with the servers, the reactor does not keep up; see "Known limitations".
 
 ## Known limitations
 
-Not yet measured at all at the target load. The development machine has two CPUs, which
-makes it a poor place to judge the reference's two hundred threads against one.
+- **At 32,000 probes a second on a shared machine the reactor falls behind, and the
+  reference mostly does not.** Without a processor set aside, five of the six runs with 32
+  endpoints at 1 ms failed the slot check for the Blood build (in four of them calls were
+  78 ms to 1 s behind their slots at the median, and one lost 20,250 probes through lateness
+  alone), against two of six for the reference. The reactor was then using between a quarter
+  and a third of a processor, no more than it uses at that rate when it keeps up, and it
+  does not wait while a slot is overdue: it was waiting to be run. The explanation that
+  fits is that the kernel shares two processors by thread among the reactor's one and the
+  servers' sixty-four; no trace of the scheduler was taken. With a processor to itself the
+  reactor keeps up at the same rate (two of six such runs still failed the check, for a few
+  calls each; see "Evidence"), which is why this is read as the sharing of the machine and
+  not as a ceiling of the design. It is still a property of the design: one thread gets
+  one thread's share.
+- **Several reactors are not a certain cure.** As two or four processes with a share of the
+  endpoints each, the Blood build passed the slot check in four of those six runs and
+  failed in two; the reference, run the same way, failed in five. In the harshest run
+  (32 silent servers, 1 ms, a timeout of 60 s, during which the fake servers used 1.6
+  processors for minutes) the one reactor got 9 % of a processor, took 302 s where the
+  reference took 125 s, and wrote calls up to 178 s behind their slots. As four processes
+  it took 149 s and was at most 24 s behind. The reference was not held up.
+- **100,000 probes a second is beyond this machine for both programs.** Every run with 100
+  endpoints at 1 ms failed the slot check for both, with a processor set aside or without.
+  With servers that answer, the Blood build lost between 11 % and 69 % of its probes to
+  lateness and the reference between 0.5 % and 50 %.
+- **The fake servers are part of these figures.** They run on the same two processors, with
+  two threads for each connection, and a silent one keeps every unanswered call in a list
+  that it goes through at each new call. The runs with silent servers at high rates measure
+  that as much as either client.
+- **The machine was not ours alone.** The terminal program of the session that ran the
+  measurements used about 4 % of a processor throughout, and in some runs up to 3.6 s of
+  processor time went to programs that started and ended within the run. The script marks
+  every run in which others used more than a twentieth of a processor, and it marked most.
+- **A stall of the one thread delays every endpoint at once**, and a batch of overdue slots
+  keeps the clock reading it began with while it is spread over turns. After a long stall,
+  or when the thread gets too little of a processor, a call can therefore be written long
+  after the reading that found it less than a timeout overdue. Each such call is counted as
+  a late send, and each slot still gets one outcome. The reference has the same rule inside
+  a batch, but a thread of its own finishes a batch sooner.
+- **What the simulated clock cannot see.** Time stands still in the tests while the reactor
+  computes. That replies are read from every ready socket before any is decoded is tested
+  through the clock readings of the reads, with a simulated cost for a read; the cost of
+  decoding itself is not in any test.
+- **The thread that probes also writes the sentences on standard error** (R15), and a turn
+  that finds work ahead and no moment to wait for ends the program through a contract (R16).
+  Both are in [risk-register.md](../risk-register.md).
+- `SENDS_PER_TURN = 4` and `SLOTS_PER_TURN = 256` are reasoned, not tuned: the first is
+  part of the ledger's bound ([0014](0014-resource-policy.md)), the second keeps a turn
+  short after a stall. No measurement here says that other values would do better or worse.
 
 ## Conditions to revisit
 
-If the measurement shows late sends that the reference does not have; if a step turns out
-to be unavoidably slow (name resolution during a run would be, and is not planned); or if
-the project owner prefers the nearest equivalent of the reference (alternative 1).
+1. **Measurements on a controlled host.** Four or more processors that nothing else uses,
+   the servers on another machine, and the matrix of `scripts/measure-reactor.py` as it is.
+   If the one reactor keeps every timetable there that the reference keeps, the decision
+   stands. This has to be done before the decision is called final, and before any claim
+   about performance is made in public.
+2. **A rate the product must hold.** The default interval with 256 endpoints is 2,560 probes
+   a second, a quarter of what passed here in every run. If the owner names a higher rate
+   that must hold on a busy machine, the design has to be measured against it.
+3. **Several reactors**, if either of the above goes against the one. The endpoints are dealt
+   out by their index to K reactors, each with a poller and a thread of its own, as tasks
+   in one `std.tasks` scope. An endpoint stays with its reactor for the whole run, so
+   nothing about an endpoint changes: `Endpoint` already shares nothing. What is new is the
+   way out for the samples, which today is a vector the caller empties after each turn and
+   would become a bounded hand-over to the one owner of the statistics, with a rule for
+   when it is full that loses no sample. The simulated host runs one thread, so the tests
+   would keep driving one reactor at a time, and what the threads add would need tests of
+   its own on real sockets. `--split` of the measuring script runs the program as K
+   processes and gives a first figure for what K reactors could gain.
+4. **Phase A2 adds the handshake probes** to the same wait. If a handshake cannot be made
+   without blocking (`connect_start` and `connect_finish` have served so far), this is
+   reopened.
+5. **The terminal display** of phase B3 reads the keyboard and draws in the same thread. If
+   drawing can hold up a turn for longer than the shortest interval allows, the display
+   gets a thread and the hand-over of item 3.

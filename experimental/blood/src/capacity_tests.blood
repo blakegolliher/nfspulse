@@ -1,0 +1,128 @@
+/// Tests of `nfspulse.capacity`: the limit on the calls in flight, the memory it comes to, and
+/// the budget of a run.
+///
+/// That the limit is the right one is not shown here. `scripts/ring-bound-search.py` shows it
+/// on a model, and the tests of the ledger in `prober_tests.blood` drive the reactor into the
+/// worst cases. These tests tie the figures of the documents to the program: what a seat of the
+/// ring takes, what a ledger really allocates, and which runs the budget lets through.
+namespace nfspulse.capacity
+
+priv const MS: u64 = 1_000_000
+priv const KIB: u64 = 1024
+priv const MIB: u64 = 1024 * 1024
+
+test "the limit is three timeouts' calls and a turn's writes, and twice the calls with a second timetable" {
+    // The default settings: q = 2000 / 100 = 20.
+    assert most_calls(100 * MS, 2_000 * MS, 1) == 3 * 21 + 4
+    assert most_calls(100 * MS, 2_000 * MS, 2) == 6 * 21 + 4
+    assert calls_in_step(100 * MS, 2_000 * MS, 1) == 21
+    // A timeout shorter than the interval: q = 0.
+    assert most_calls(1_000 * MS, 1 * MS, 1) == 7
+    // A timeout that is no whole number of intervals counts the whole intervals.
+    assert most_calls(10 * MS, 59 * MS, 1) == 22
+    // The longest timeout with the shortest interval the command line takes.
+    assert most_calls(1 * MS, 60_000 * MS, 1) == 180_007
+    assert most_calls(1 * MS, 60_000 * MS, 2) == 360_010
+    assert calls_in_step(1 * MS, 60_000 * MS, 1) == 60_001
+}
+
+test "a seat of the ledger takes 48 bytes" {
+    // Four 64-bit numbers and a flag for the call, and a flag for the seat. The figures of
+    // docs/capacity.md are built on this one.
+    assert nfspulse.flights.seat_bytes() == 48
+}
+
+test "the ring doubles from 32 seats until the calls fit" {
+    assert nfspulse.flights.seats_for(0) == 32
+    assert nfspulse.flights.seats_for(32) == 32
+    assert nfspulse.flights.seats_for(33) == 64
+    assert nfspulse.flights.seats_for(67) == 128
+    assert nfspulse.flights.seats_for(180_007) == 262_144
+    assert nfspulse.flights.seats_for(262_144) == 262_144
+    assert nfspulse.flights.seats_for(360_010) == 524_288
+}
+
+priv fn flight(number: u64) -> nfspulse.flights.Flight {
+    nfspulse.flights.Flight { slot: number, scheduled_ns: number, sent_ns: number, deadline_ns: number + 1_000, sent_late: false }
+}
+
+test "a ledger that has held the most calls of a setting has the seats the model says, and gives them back when it is empty" {
+    for calls in [21u64, 22, 67, 130, 6_007] {
+        let ledger = nfspulse.flights.Flights.starting_at(7)
+        for number in 0..calls { ledger.launch(flight(number)) }
+        assert ledger.seats() == nfspulse.flights.seats_for(calls)
+        assert ledger.most_in_use() == calls
+        for number in 0..calls { assert ledger.take_oldest() == .Some(flight(number)) }
+        assert ledger.seats() == nfspulse.flights.INITIAL_SEATS
+    }
+}
+
+test "what a ledger allocates is its seats, and eight bytes for each ring it has had" {
+    // What the allocator has handed out in all, before and after a ledger is filled to the
+    // worst case of the shortest interval with the default timeout: 6,007 calls in 8,192
+    // seats. The count is of everything that was ever allocated, and the ring doubled eight
+    // times on the way, from 32 seats to 8,192: rings of 64, 128 and so on, which is twice the
+    // last ring less the first two. The allocator counts eight bytes more for each.
+    let ledger = nfspulse.flights.Flights.starting_at(7)
+    let bytes_before = std.perf.heap_bytes()
+    let allocations_before = std.perf.heap_allocs()
+    for number in 0..6_007u64 { ledger.launch(flight(number)) }
+    let bytes = std.perf.heap_bytes() - bytes_before
+    let allocations = std.perf.heap_allocs() - allocations_before
+    let last_ring = 8_192 * nfspulse.flights.seat_bytes()
+    let first_ring = 32 * nfspulse.flights.seat_bytes()
+    assert allocations == 8
+    assert bytes == 2 * last_ring - 2 * first_ring + 8 * allocations
+    assert ledger.seats() == 8_192
+
+    // Sending into a ring that has room allocates nothing.
+    let bytes_full = std.perf.heap_bytes()
+    for number in 6_007..8_192u64 { ledger.launch(flight(number)) }
+    assert std.perf.heap_bytes() == bytes_full
+}
+
+test "what a run can need is the worst ledger for each endpoint" {
+    let need = Need.of(8, 100 * MS, 2_000 * MS, 1)
+    assert need == Need { endpoints: 8, calls: 67, seats: 128, bytes_each: 6 * KIB, bytes: 48 * KIB }
+    assert need.fits()
+}
+
+test "a need of the budget exactly may start, and a byte more may not" {
+    // The policy refuses what could need more than the budget. No setting gives the budget
+    // exactly, since a seat takes 48 bytes and the budget is a power of two, so the boundary
+    // is stated on a need made by hand.
+    let at = Need { endpoints: 1, calls: 1, seats: 1, bytes_each: LEDGER_BUDGET_BYTES, bytes: LEDGER_BUDGET_BYTES }
+    assert at.fits()
+    assert !Need { bytes: LEDGER_BUDGET_BYTES + 1, ..at }.fits()
+    assert Need { bytes: LEDGER_BUDGET_BYTES - 1, ..at }.fits()
+}
+
+test "the budget lets through every count of endpoints at the default timeout, and says how many the longest timeout allows" {
+    // The shortest interval with the default timeout: 384 KiB for an endpoint.
+    for endpoints in [1u64, 8, 32, 100, 256] {
+        let need = Need.of(endpoints, 1 * MS, 2_000 * MS, 1)
+        assert need.bytes_each == 384 * KIB
+        assert need.fits()
+        // And with the GETATTR probes of a later phase: 768 KiB.
+        let later = Need.of(endpoints, 1 * MS, 2_000 * MS, 2)
+        assert later.bytes_each == 768 * KIB
+        assert later.fits()
+    }
+    // The shortest interval with the longest timeout: 12 MiB for an endpoint, so 85 endpoints.
+    let extreme = Need.of(1, 1 * MS, 60_000 * MS, 1)
+    assert extreme.bytes_each == 12 * MIB
+    assert extreme.most_endpoints() == 85
+    assert Need.of(8, 1 * MS, 60_000 * MS, 1).fits()
+    assert Need.of(32, 1 * MS, 60_000 * MS, 1).fits()
+    assert Need.of(85, 1 * MS, 60_000 * MS, 1).fits()
+    assert !Need.of(86, 1 * MS, 60_000 * MS, 1).fits()
+    assert !Need.of(100, 1 * MS, 60_000 * MS, 1).fits()
+    assert !Need.of(256, 1 * MS, 60_000 * MS, 1).fits()
+    // With the GETATTR probes it is 24 MiB and 42 endpoints.
+    assert Need.of(1, 1 * MS, 60_000 * MS, 2).bytes_each == 24 * MIB
+    assert Need.of(1, 1 * MS, 60_000 * MS, 2).most_endpoints() == 42
+    // The longest timeout with an interval of 10 ms or more fits 256 endpoints.
+    assert Need.of(256, 10 * MS, 60_000 * MS, 1).bytes == 256 * 32_768 * 48
+    assert Need.of(256, 10 * MS, 60_000 * MS, 1).fits()
+    assert Need.of(256, 10 * MS, 60_000 * MS, 2).fits()
+}

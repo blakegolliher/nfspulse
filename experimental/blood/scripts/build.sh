@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Builds the Blood program to build/nfspulse.
+# Builds the Blood program to build/nfspulse, and to build/nfspulse-bench the same program with
+# a second entry point that also prints what the run counted and allocated (src/bench.blood),
+# for scripts/measure-reactor.py.
 #
 # The output stays inside this directory: the Rust reference's `target` is never written to.
 set -euo pipefail
@@ -16,4 +18,5 @@ fi
 mkdir -p build
 blood check
 blood build nfspulse.main -o build/nfspulse
+blood build nfspulse.bench.main -o build/nfspulse-bench
 build/nfspulse --version

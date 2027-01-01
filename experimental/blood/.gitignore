@@ -3,3 +3,5 @@
 /harness/target/
 /experiments/build/
 .blood/
+# Left behind when a script is compiled to check its syntax.
+__pycache__/

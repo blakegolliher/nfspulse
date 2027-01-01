@@ -1,0 +1,50 @@
+/// The program with its measurements: a counted run as `nfspulse.main` carries it out, and
+/// then one line on standard error with what the reactor counted on the way.
+///
+/// This is a second entry point and no part of the product. `scripts/measure-reactor.py`
+/// builds it beside the program and runs it where it wants those figures: the turns and waits
+/// of the reactor, how far behind its slot each request was written, the most calls a ledger
+/// held, and what the run allocated. The run itself is `nfspulse.headless.carry_out`, the same
+/// code the program runs, so what is measured here is what the program does.
+namespace nfspulse.bench
+
+/// The figures of one endpoint as a JSON object.
+pub fn endpoint_figures(counters: nfspulse.endpoint.Counters, most_in_flight: u64) -> str {
+    "{\"sent\":${counters.sent},\"behind_total_ns\":${counters.behind_total_ns},\"behind_most_ns\":${counters.behind_most_ns},\"connections\":${counters.connections},\"lost_links\":${counters.lost_links},\"failed_attempts\":${counters.failed_attempts},\"reads\":${counters.reads},\"stray_replies\":${counters.stray_replies},\"most_in_flight\":$most_in_flight}"
+}
+
+/// The figures of a run as one JSON object on one line.
+pub fn figures(outcome: nfspulse.headless.Outcome, heap_allocations: u64, heap_bytes: u64, peak_rss_bytes: Option<u64>) -> str {
+    let stats = outcome.stats
+    let text = std.text.Builder.new()
+    text.push_str("{\"turns\":${stats.turns},\"waits\":${stats.waits},\"waits_without_sleep\":${stats.waits_without_sleep},\"waits_with_events\":${stats.waits_with_events},\"events\":${stats.events},\"stale_events\":${stats.stale_events},\"most_events\":${stats.most_events}")
+    text.push_str(",\"heap_allocations\":$heap_allocations,\"heap_bytes\":$heap_bytes,\"peak_rss_bytes\":${peak_rss_bytes ?? 0},\"endpoints\":[")
+    for position in 0..outcome.counters.len() {
+        if position > 0 { text.push_str(",") }
+        text.push_str(endpoint_figures(outcome.counters[position], outcome.most_in_flight[position]))
+    }
+    text.push_str("]}")
+    text.finish()
+}
+
+/// Carries out the run, prints its summary to standard output and its figures to standard
+/// error, after the words `nfspulse-bench:`. The exit status is the program's.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns } {
+    let options = nfspulse.options.parse(std.os.args()) catch { usage => return cli.report(move usage) }
+    let allocations_before = std.perf.heap_allocs()
+    let bytes_before = std.perf.heap_bytes()
+    try {
+        let outcome = nfspulse.headless.carry_out(options)?
+        let allocations = std.perf.heap_allocs() - allocations_before
+        let bytes = std.perf.heap_bytes() - bytes_before
+        let text = nfspulse.summary.render(outcome.request.interval_ms, outcome.request.timeout_ms, outcome.parts)
+        std.sys.Stdio.write_out(text) catch { cause => fail nfspulse.headless.Failure.CannotWrite { cause } }
+        std.sys.Stdio.eprintln("nfspulse-bench: ${figures(outcome, allocations, bytes, std.perf.peak_rss_bytes())}")
+        0
+    } catch {
+        failure => {
+            std.sys.Stdio.eprintln("nfspulse: ${failure.message()}")
+            1
+        },
+    }
+}

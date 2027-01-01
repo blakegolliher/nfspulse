@@ -1,17 +1,18 @@
-/// A counted run without a terminal UI: probe one endpoint `--count` times and print a summary.
+/// A counted run without a terminal UI: probe every endpoint `--count` times and print a summary.
 ///
-/// This is all that milestone 1 runs. Whatever else the command line can ask for is refused in
-/// words that name the milestone it comes with, so nothing the reference does is left out
-/// silently.
+/// This is what phase A1 runs: NULL probes of every address the targets name, all from one
+/// reactor (`nfspulse.reactor`). Whatever else the command line can ask for is refused in words
+/// that name the phase it comes with, so nothing the reference does is left out silently.
 namespace nfspulse.headless
 
 /// Time between the end of set-up and the first probe. The run starts at a moment that is a
 /// little ahead, so that the first probe is as punctual as the rest.
 priv const START_DELAY_NS: u64 = 50_000_000
 
-/// Most probes of one run in this milestone, which keeps every sample until the summary is
-/// printed. The histograms of milestone 4 take the limit away.
-pub const MAX_COUNT: u64 = 1_000_000
+/// Most probes of one run, over all its endpoints. Every answered probe leaves its latency in
+/// memory until the summary is printed, eight bytes each, so this is 64 MB at the most. The
+/// histograms of phase B2 take the limit away.
+pub const MAX_PROBES: u64 = 8_000_000
 
 /// Something the reference does that this build does not do yet.
 @derive(Eq, Show)
@@ -24,25 +25,22 @@ pub enum NotYet {
     Json
     /// A run without `--count`, which shows the terminal UI.
     TerminalUi
-    /// More than one target on the command line.
-    SeveralTargets { count: u64 }
-    /// A name with more than one address.
-    SeveralAddresses { target: str, count: u64 }
-    /// More probes than `MAX_COUNT`.
-    CountAbove { count: u64 }
+    /// More probes than `MAX_PROBES`.
+    ProbesAbove { endpoints: u64, count: u64 }
 }
 
 pub fn NotYet.message(n: NotYet) -> str {
     let what = match n {
-        .Export => "--export needs the MOUNT protocol and the GETATTR probe, which come with milestone 3",
-        .ReservedPort => "--reserved-port comes with milestone 3",
-        .Json => "--json comes with milestone 4",
-        .TerminalUi => "the terminal UI comes with milestone 5; give --count N to print a summary instead",
-        .SeveralTargets { count } => "$count targets were given, and probing more than one endpoint comes with milestone 2",
-        .SeveralAddresses { target, count } => "'$target' has $count addresses, and probing more than one endpoint comes with milestone 2; give one address",
-        .CountAbove { count } => "--count $count is above $MAX_COUNT, the most this build takes until the histograms of milestone 4",
+        .Export => "--export needs the MOUNT protocol and the GETATTR probe, which come with phase B1",
+        .ReservedPort => "--reserved-port comes with phase B1",
+        .Json => "--json comes with phase B3",
+        .TerminalUi => "the terminal UI comes with phase C; give --count N to print a summary instead",
+        .ProbesAbove { endpoints, count } => {
+            let of = if endpoints == 1 { "--count $count is" } else { "--count $count for each of $endpoints endpoints is" }
+            "$of above $MAX_PROBES probes in all, the most this build takes until the histograms of phase B2"
+        },
     }
-    "this experimental Blood build is at milestone 1 of 7: $what"
+    "this experimental Blood build is at phase A1 on its way to a beta: $what"
 }
 
 /// Why a run ended without a summary.
@@ -54,6 +52,11 @@ pub enum Failure {
     CannotResolve { target: str, cause: std.sys.DnsError }
     /// A target is a name without an address.
     NoAddress { target: str }
+    /// The settings could leave more calls unanswered than the run may keep track of; see
+    /// `nfspulse.capacity`.
+    TooMuchInFlight { interval_ms: u64, timeout_ms: u64, need: nfspulse.capacity.Need }
+    /// The system gave no poller to wait for the replies with.
+    CannotStart { cause: std.sys.IoError }
     /// The summary could not be written.
     CannotWrite { cause: std.sys.IoError }
 }
@@ -75,6 +78,17 @@ pub fn Failure.message(f: Failure) -> str {
             "cannot resolve '$target': failed to lookup address information: $why; check the spelling, or use an IP address"
         },
         .NoAddress { target } => "cannot resolve '$target': the name has no address; check the spelling, or use an IP address",
+        .TooMuchInFlight { interval_ms, timeout_ms, need } => {
+            let mib = 1024 * 1024
+            let endpoints = if need.endpoints == 1 { "one endpoint" } else { "${need.endpoints} endpoints" }
+            let advice = if need.most_endpoints() == 0 {
+                "give a longer --interval or a shorter --timeout"
+            } else {
+                "give a longer --interval or a shorter --timeout, or at most ${need.most_endpoints()} endpoints"
+            }
+            "a probe every $interval_ms ms with $timeout_ms ms to be answered can leave ${need.calls} calls unanswered at an endpoint, and keeping track of them for $endpoints could take ${(need.bytes + mib - 1) / mib} MiB, above the limit of ${nfspulse.capacity.LEDGER_BUDGET_BYTES / mib} MiB; $advice"
+        },
+        .CannotStart { cause } => "cannot start: the system gave no poller to wait for replies with: ${cause.kind.message()}",
         .CannotWrite { cause } => "cannot write the summary: ${cause.kind.message()}",
     }
 }
@@ -82,7 +96,7 @@ pub fn Failure.message(f: Failure) -> str {
 /// The part of the options that this build can carry out.
 @derive(Eq, Show)
 pub struct Request {
-    target: str
+    targets: Vec<str>
     port: u16
     interval_ms: u64
     timeout_ms: u64
@@ -95,10 +109,8 @@ pub fn request_of(options: nfspulse.options.Options) -> Request fails { NotYet }
     if options.reserved_port { fail NotYet.ReservedPort }
     if options.json { fail NotYet.Json }
     let .Some(count) = options.count else { fail NotYet.TerminalUi }
-    if options.targets.len() != 1 { fail NotYet.SeveralTargets { count: options.targets.len() } }
-    if count > MAX_COUNT { fail NotYet.CountAbove { count } }
     Request {
-        target: options.targets[0].clone(),
+        targets: options.targets.clone(),
         port: options.port,
         interval_ms: options.interval_ms,
         timeout_ms: options.timeout_ms,
@@ -107,6 +119,7 @@ pub fn request_of(options: nfspulse.options.Options) -> Request fails { NotYet }
 }
 
 /// One address of a target, with the name it is shown under.
+@derive(Eq, Show)
 pub struct Endpoint {
     /// The target with its address, or the address alone, as it was typed, if the user typed an
     /// address.
@@ -123,76 +136,235 @@ pub fn Endpoint.address_text(e: Endpoint) -> str {
     }
 }
 
-/// Finds the one endpoint that `target` names: an address as it stands, or a name looked up.
-pub fn resolve(target: str, port: u16) -> Endpoint needs { std.sys.Dns } fails { Failure } {
-    let typed: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(target)
-    if typed is .Some(ip) { return Endpoint { label: target.clone(), address: socket_address(ip, port) } }
+/// `target` without the brackets that URLs put around an IPv6 address. People often paste such
+/// an address as a target.
+priv fn without_brackets(target: str) -> str {
+    let inner: Option<str> = try { std.text.strip_suffix(std.text.strip_prefix(target, "[")?, "]")? }
+    inner ?? target.clone()
+}
 
-    let texts = std.sys.Dns.resolve(target) catch { cause => fail Failure.CannotResolve { target: target.clone(), cause } }
-    // The resolver's contract is a list without duplicates, so the count is the count of
-    // distinct addresses.
+/// The order of two addresses of one name: IPv4 before IPv6, and each kind by its number.
+priv fn in_order(a: std.sys.IpAddr, b: std.sys.IpAddr) -> Ordering {
+    match a {
+        .V4(first) => match b {
+            .V4(second) => first.bits().cmp(second.bits()),
+            .V6(_) => .Less,
+        },
+        .V6(first) => match b {
+            .V4(_) => .Greater,
+            .V6(second) => first.hi.cmp(second.hi).then(first.lo.cmp(second.lo)),
+        },
+    }
+}
+
+/// The addresses that `target` names: an address as it stands, or a name looked up.
+priv fn addresses_of(target: str) -> Vec<std.sys.IpAddr> needs { std.sys.Dns } fails { Failure } {
+    let host = without_brackets(target)
+    let typed: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
+    if typed is .Some(ip) { return [ip] }
+
+    let texts = std.sys.Dns.resolve(host) catch { cause => fail Failure.CannotResolve { target: target.clone(), cause } }
     let addresses: Vec<std.sys.IpAddr> = []
     for text in texts {
         let parsed: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(text)
         if parsed is .Some(ip) { addresses.push(ip) }
     }
     if addresses.len() == 0 { fail Failure.NoAddress { target: target.clone() } }
-    if addresses.len() > 1 { fail Failure.Unsupported { what: .SeveralAddresses { target: target.clone(), count: addresses.len() } } }
-    Endpoint { label: "$target (${addresses[0].text()})", address: socket_address(addresses[0], port) }
+    // A name server that balances load hands out a name's addresses in a different order every
+    // time. Sorting them keeps each endpoint in the same place from one run to the next, so two
+    // runs can be compared line by line.
+    addresses.sort_by(in_order)
+    addresses
 }
 
-priv fn socket_address(ip: std.sys.IpAddr, port: u16) -> std.sys.SocketAddr {
-    match ip {
-        .V4(v4) => std.sys.SocketAddr.v4(v4, port),
-        .V6(v6) => std.sys.SocketAddr.v6(v6, port),
+/// One endpoint for every distinct address that the targets name. Targets keep the order they
+/// were given in, and the addresses of one name are in numeric order. An address that appears
+/// more than once, for example because two names point at the same server, is probed once,
+/// under the first name: probing it twice would double the load on it and show the same line
+/// twice.
+pub fn resolve(targets: [str], port: u16) -> Vec<Endpoint> needs { std.sys.Dns } fails { Failure } {
+    let endpoints: Vec<Endpoint> = []
+    for target in targets {
+        let as_address: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(without_brackets(target))
+        let typed = as_address.is_some()
+        for ip in addresses_of(target)? {
+            let address = std.sys.SocketAddr.from_ip(ip, port)
+            let known = false
+            for endpoint in endpoints {
+                if endpoint.address == address { known = true }
+            }
+            if known { continue }
+            let label = if typed { target.clone() } else { "$target (${ip.text()})" }
+            endpoints.push(Endpoint { label, address })
+        }
+    }
+    endpoints
+}
+
+/// The XID of the first call to the endpoint at `position`, from the run's one reading of the
+/// wall clock and the process (`nfspulse.rpc.seed_from`). Each endpoint has its own connection,
+/// so its XIDs never meet another endpoint's. They are set 2^24 apart all the same, which
+/// tells up to 256 endpoints apart in a packet capture for the first sixteen million calls of
+/// each.
+pub fn first_xid(seed: u32, position: u64) -> u32 {
+    seed.wrapping_add(position.to_u32().wrapping_mul(0x0100_0000))
+}
+
+/// The sentence that tells the user what happened to an endpoint's connection, or `None` if
+/// there is nothing to tell. `address` is the endpoint's address as text, and `running` says
+/// whether the run has begun. The wording is the reference's (`src/prober.rs` and
+/// `src/probing.rs`), except for an endpoint that stays down, which the reference has no case
+/// of.
+pub fn sentence(what: nfspulse.endpoint.What, address: str, running: bool) -> Option<str> {
+    match what {
+        .Probe { sample } => match sample.outcome {
+            .ErrorReply { why } => .Some(why.message()),
+            .Answered { .. } => .None,
+            .Lost => .None,
+        },
+        // The connections that are opened before the run are no news.
+        .Connected => if running { .Some("connected") } else { .None },
+        .CannotConnect { why, retry_in_ns } => {
+            let reason = "cannot connect to $address: ${why.kind.message()}"
+            match retry_in_ns {
+                .Some(ns) => .Some("$reason; trying again in ${ns / 1_000_000} ms"),
+                .None => .Some("$reason; the endpoint starts as down"),
+            }
+        },
+        .Disconnected { why, retry_in_ns } => match retry_in_ns {
+            .Some(ns) => .Some("${why.message()}; reconnecting in ${ns / 1_000_000} ms"),
+            .None => .Some("${why.message()}; the endpoint stays down"),
+        },
     }
 }
 
-/// Carries out a run and prints its summary to standard output. Sentences about the connection
-/// go to standard error, each under the endpoint's label.
-pub fn run(options: nfspulse.options.Options)
+/// What a run keeps of one endpoint while it lasts.
+priv struct Kept {
+    label: str
+    address: str
+    /// The outcomes of its probes so far.
+    counting: nfspulse.summary.Counting
+    /// The last sentence printed about it, so that the same sentence is not repeated every few
+    /// seconds while an endpoint stays down.
+    last_note: Option<str>
+}
+
+/// Takes in what the reactor reported: counts every sample under its endpoint and prints a
+/// sentence for what happened to a connection, to standard error under the endpoint's label.
+/// `events` is empty afterwards.
+priv fn take_in(mut kept: Vec<Kept>, mut events: Vec<nfspulse.endpoint.Event>, running: bool) needs { std.sys.Stdio } {
+    for event in events {
+        if event.what is .Probe { sample } { kept[event.endpoint].counting.record(sample) }
+        let .Some(text) = sentence(event.what, kept[event.endpoint].address, running) else { continue }
+        // A sentence from before the run is not remembered: the reference prints those from
+        // another place than the ones of the run.
+        if running {
+            let repeated = match kept[event.endpoint].last_note {
+                .Some(last) => last == text,
+                .None => false,
+            }
+            if repeated { continue }
+            kept[event.endpoint].last_note = .Some(text.clone())
+        }
+        std.sys.Stdio.eprintln("${kept[event.endpoint].label}: $text")
+    }
+    events.clear()
+}
+
+/// Refuses a run that could need more memory than a run may have. This is settled before
+/// anything is sent, from the settings alone: once a run has started, none of its probes is
+/// dropped to save memory.
+pub fn check_limits(request: Request, endpoints: u64) fails { Failure }
+    requires endpoints > 0
+{
+    if request.count > MAX_PROBES / endpoints {
+        fail Failure.Unsupported { what: .ProbesAbove { endpoints, count: request.count } }
+    }
+    let need = nfspulse.capacity.Need.of(endpoints, request.interval_ms * 1_000_000, request.timeout_ms * 1_000_000, 1)
+    if !need.fits() { fail Failure.TooMuchInFlight { interval_ms: request.interval_ms, timeout_ms: request.timeout_ms, need } }
+}
+
+/// What a run came to, and what the reactor counted on the way. The second is for the
+/// measurements of `nfspulse.bench`; the program prints the first.
+pub struct Outcome {
+    request: Request
+    parts: Vec<nfspulse.summary.Part>
+    stats: nfspulse.reactor.Stats
+    counters: Vec<nfspulse.endpoint.Counters>
+    /// The most calls each endpoint's ledger held at once.
+    most_in_flight: Vec<u64>
+}
+
+/// Carries out a run. Sentences about the connections go to standard error as they happen,
+/// each under the endpoint's label.
+pub fn carry_out(options: nfspulse.options.Options) -> Outcome
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Stdio }
     fails { Failure }
 {
     let request = request_of(options) catch { what => fail Failure.Unsupported { what } }
-    let endpoint = resolve(request.target, request.port)?
+    let endpoints = resolve(request.targets, request.port)?
+    let interval_ns = request.interval_ms * 1_000_000
     let timeout_ns = request.timeout_ms * 1_000_000
+
+    check_limits(request, endpoints.len())?
+
     // The wall clock and the process give the XIDs a start that differs from run to run. They
     // are read here, once, and nowhere below.
-    let first_xid = nfspulse.rpc.seed_from(std.sys.Clock.wall(), std.sys.Process.pid())
-    let samples: Vec<nfspulse.prober.Sample> = Vec.with_capacity(request.count)
-
-    let connect_limit = std.os.Timespec { sec: (timeout_ns / 1_000_000_000).to_i64(), nsec: (timeout_ns % 1_000_000_000).to_i64() }
-    let connected = try std.sys.Net.connect(endpoint.address, .Some(connect_limit))
-    let plan = nfspulse.prober.Plan {
-        start_ns: std.sys.Clock.now() + START_DELAY_NS,
-        interval_ns: request.interval_ms * 1_000_000,
-        timeout_ns,
-        count: request.count,
-    }
-    match connected {
-        .Ok(fd) => {
-            let loss = nfspulse.prober.probe(move fd, plan, first_xid, mut samples)
-            if loss is .Some(why) {
-                std.sys.Stdio.eprintln("${endpoint.label}: ${why.message()}; this build does not reconnect, so the probes after that are lost")
-            }
-        },
-        .Err(cause) => {
-            std.sys.Stdio.eprintln("${endpoint.label}: cannot connect to ${endpoint.address_text()}: ${cause.kind.message()}; this build does not try again, so every probe is lost")
-            nfspulse.prober.probe_without_link(plan, mut samples)
-        },
+    let seed = nfspulse.rpc.seed_from(std.sys.Clock.wall(), std.sys.Process.pid())
+    let reactor = nfspulse.reactor.Reactor.open() catch { cause => fail Failure.CannotStart { cause } }
+    defer reactor.close()
+    let kept: Vec<Kept> = []
+    for position in 0..endpoints.len() {
+        reactor.add(nfspulse.endpoint.Endpoint.new(position, .Some(endpoints[position].address), timeout_ns, first_xid(seed, position)))
+        kept.push(Kept {
+            label: endpoints[position].label.clone(),
+            address: endpoints[position].address_text(),
+            counting: nfspulse.summary.Counting.new(),
+            last_note: .None,
+        })
     }
 
-    // One sentence for each refusal that differs from the one before it, as the reference notes
-    // them. This build prints them when the run is over, not as they happen.
-    let last: Option<nfspulse.prober.Refusal> = .None
-    for sample in samples {
-        if sample.outcome is .ErrorReply { why } {
-            if last != .Some(why) { std.sys.Stdio.eprintln("${endpoint.label}: ${why.message()}") }
-            last = .Some(why)
+    // Every endpoint is connected before the run starts, all at the same time, so that the
+    // first probes are not lost to the time a connection takes. One that cannot be reached
+    // starts as down and is tried again during the run.
+    let events: Vec<nfspulse.endpoint.Event> = []
+    reactor.connect_all(mut events)
+    take_in(mut kept, mut events, false)
+
+    let start_ns = std.sys.Clock.now() + START_DELAY_NS
+    for position in 0..endpoints.len() {
+        let timetable = nfspulse.schedule.Timetable {
+            first_offset_ns: nfspulse.schedule.stagger(position, endpoints.len(), interval_ns),
+            interval_ns,
+            limit: .Some(request.count),
         }
+        reactor.begin(position, timetable, start_ns)
+    }
+    loop {
+        if reactor.is_finished() { break }
+        reactor.turn(mut events)
+        take_in(mut kept, mut events, true)
+        continue
     }
 
-    let text = nfspulse.summary.render(endpoint.label, request.interval_ms, request.timeout_ms, nfspulse.summary.Tally.of(samples))
+    let outcome = Outcome { request, parts: [], stats: reactor.stats(), counters: [], most_in_flight: [] }
+    for position in 0..endpoints.len() {
+        outcome.counters.push(reactor.counters(position))
+        outcome.most_in_flight.push(reactor.most_in_flight(position))
+    }
+    for one in move kept {
+        let Kept { label, counting, .. } = move one
+        outcome.parts.push(nfspulse.summary.Part { label, null: counting.tally() })
+    }
+    outcome
+}
+
+/// Carries out a run and prints its summary to standard output.
+pub fn run(options: nfspulse.options.Options)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Stdio }
+    fails { Failure }
+{
+    let outcome = carry_out(options)?
+    let text = nfspulse.summary.render(outcome.request.interval_ms, outcome.request.timeout_ms, outcome.parts)
     std.sys.Stdio.write_out(text) catch { cause => fail Failure.CannotWrite { cause } }
 }

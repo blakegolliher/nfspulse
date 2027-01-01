@@ -58,6 +58,18 @@ The program never mounts a filesystem and never sends an NFS procedure that writ
   testability, performance, maintainability.
 - No unbounded queue or buffer. No allocation hidden in the path between the clock readings of
   a probe. No error swallowed without a sentence saying why that is right.
+- Nothing in the reactor waits but its one wait. An endpoint's step does a bounded amount of
+  work and returns (`SENDS_PER_TURN`, `SLOTS_PER_TURN`, `READ_MAX` in `endpoint.blood`), and
+  a failure of one endpoint never leaves that endpoint. A new step needs a bound and a test
+  of it with a neighbour that must not notice.
+- The reactor's one wait always has a time limit, and it is what paces the loop. Whatever an
+  endpoint can be waiting for (a slot, a deadline, an attempt to connect, and whatever a
+  later phase adds) must show in `Endpoint.wake_ns`; a turn with work ahead and no moment to
+  wait for stops the program (`a_moment_to_wait_for` in `reactor.blood`), because the
+  alternative is a loop that spins in silence.
+- A change to what an endpoint can hold in flight changes `capacity.blood` and
+  `scripts/ring-bound-search.py` with it
+  ([docs/decisions/0014](docs/decisions/0014-resource-policy.md)).
 - Comments say why, not what.
 
 ## Tests
@@ -77,6 +89,16 @@ The program never mounts a filesystem and never sends an NFS procedure that writ
 - A test that runs the program on the simulated host provides the watchdog above it
   (`nfspulse.watch.WatchedPoll` and `WatchedClock`; see `World` in `prober_tests.blood`). A
   loop that waits without the clock moving then fails its test in seconds.
+- A test of several endpoints turns the reactor itself (`run` in `reactor_tests.blood`),
+  which stops a reactor that makes three turns in a row without moving the clock, giving a
+  probe its outcome or moving a byte. All three are measured outside the reactor, and what
+  happens to a connection does not count. That limit is not to be raised: a reactor of many
+  endpoints makes hundreds of turns at one instant, and each of them has something to show.
+  The same helper stops a run that moves more bytes than its probes account for; a test that
+  says how many turns a backlog takes sets `most_turns_at_once`.
+- A test with a faulty endpoint has a healthy one beside it, and compares the healthy one's
+  samples and the times its calls reached the server with a run in which the neighbour is
+  healthy too.
 - To make the simulated host misbehave at one moment (a slow read, a write taken in part, a
   late wake-up), wrap the service in a test layer. Do not add a switch to the program for
   the test's sake.
@@ -103,8 +125,16 @@ scripts/compare-probe.py           # it compares times; add --strict on an idle 
 scripts/compare-probe.py --self-test
 scripts/ring-bound-search.py       # the ledger's size limit, over every placement of stalls
 scripts/mutation-check.py [NAME]   # all planted defects, or those in files matching NAME
+scripts/mutation-check.py --named TEXT   # the planted defects whose name contains TEXT
 scripts/validate.sh                # everything above except the mutation check
+scripts/measure-reactor.py         # many servers on loopback: slots checked, lateness, CPU, memory
+scripts/measure-reactor.py --pin   # the same with a processor for the client alone
+scripts/measure-reactor.py --split K   # each program as K processes that share out the endpoints
 ```
+
+The measurements say something only on a machine that does nothing else, and the script
+marks the runs during which other programs took processor time. Do not run tests, builds
+or the mutation check beside it.
 
 `blood` must be on the path: `export PATH="$HOME/.blood/bin:$PATH"`.
 

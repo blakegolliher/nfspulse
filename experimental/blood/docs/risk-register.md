@@ -2,7 +2,7 @@
 
 What may make this experiment fail or mislead, how likely that looks today, what is done
 about it, and what would show that the risk has come true. Reviewed at the end of each
-milestone or phase. Last review: end of phase A0.
+milestone or phase. Last review: end of phase A1.
 
 Likelihood and impact are each low, medium or high. Evidence is in
 [feasibility.md](feasibility.md) unless another place is named.
@@ -33,16 +33,24 @@ system calls, or what the loop does when a real kernel behaves less kindly.
 - Likelihood medium, impact high: this is the measurement itself.
 - **Done about it:** `scripts/compare-probe.py` runs the real program against a real socket
   and compares what the server saw and what was reported with the reference, in ten server
-  behaviours. Since phase A0, test layers make the simulated host take time over a write and
-  a read, refuse a write in part or whole, and come back late from a wait, so the place of
-  each clock reading and the handling of a partial write are tested
+  behaviours, since phase A1 with a check of the slots one by one. Since phase A0, test
+  layers make the simulated host take time over a write and a read, refuse a write in part
+  or whole, and come back late from a wait, so the place of each clock reading and the
+  handling of a partial write are tested
   ([decisions/0005](decisions/0005-effects-and-simulation.md)). What a real kernel does
-  with a full send buffer was observed once (`experiments/sendfull.blood`).
+  with a full send buffer was observed once (`experiments/sendfull.blood`). Since phase A1,
+  `scripts/measure-reactor.py` runs the real program against up to a hundred real sockets,
+  with servers that answer, answer late, answer nothing, close, or are not there, and
+  checks every slot of every endpoint.
 - **Phase A0 showed the risk is real, twice.** Milestone 1 had no test for a partial write,
   none for the place of the clock readings, and a wrong figure for the size of the ledger;
   all of its tests passed. Phase A0's own first correction of that figure was wrong again,
   with tests that agreed: on the simulated host no time passes between a clock reading and a
   write, and the worst case needs a stall exactly there.
+- **Phase A1 showed it a third time.** Two orders of reading and decoding give the same
+  samples on the simulated clock, where decoding takes no time, and different ones on a real
+  machine. No simulated test can tell them apart; the mutation check says so where it leaves
+  that defect out, and the measurements on real sockets are what stands for it.
 - **Still missing:** a comparison against a real NFS server over a real network (phase D3,
   with the owner's endpoints), and a run under CPU pressure (phase D2).
 - **Would show as:** latencies that differ from the reference's by more than the stated
@@ -50,15 +58,27 @@ system calls, or what the loop does when a real kernel behaves less kindly.
 
 ### R3. One thread cannot keep many endpoints on schedule
 
-The proposal for milestone 2 is one reactor for all endpoints. At a 1 ms interval and a
-hundred endpoints that is 100,000 sends a second from one thread.
+The program has one reactor for all endpoints since phase A1
+([decisions/0008](decisions/0008-concurrency-model.md)). At a 1 ms interval and a hundred
+endpoints that is 100,000 sends a second from one thread.
 
-- Likelihood medium, impact high for the proposal, low for the project: the fallback is a
-  small fixed number of reactors.
-- **Done about it:** nothing yet beyond measuring the single wait (wake-up lateness, see
-  feasibility). The decision record for milestone 2 must contain the measurement, against the
-  reference, before the design is adopted.
-- **Would show as:** late sends in a multi-endpoint run where the reference has none.
+- Likelihood: **seen**, at 32,000 probes a second on the development machine. Impact high
+  for the decision, low for the project: the fallback is a small fixed number of reactors,
+  and the state machine of an endpoint does not change for it.
+- **Measured in phase A1** ([validation-a1.md](validation-a1.md), section 4; provisional).
+  At 10,000 probes a second or fewer, which is four times what 256 endpoints at the default
+  interval produce, no run missed or delayed a slot. At 32,000 a second the reactor fell
+  behind in five of six runs while it shared both processors with the fake servers, where
+  the reference fell behind in two; with a processor to itself it kept up. Run as two or
+  four processes it did better in some runs and worse in others. At 100,000 a second both
+  programs fell behind in every run.
+- **Done about it:** the decision is recorded as provisional. The measuring script can pin
+  the client and can run it as several processes, so the same questions can be put on a
+  better machine. The fallback is sketched in the decision record.
+- **Still needed:** the same matrix on a machine with four or more processors that does
+  nothing else, with the servers on another machine.
+- **Would show as:** a failed slot check of `scripts/measure-reactor.py` for the Blood build
+  in a setting where the reference passes.
 
 ### R4. Waiting with a nanosecond timeout needs Linux 5.11
 
@@ -133,7 +153,7 @@ Both were written by the same implementer from the same reading of the reference
 - Likelihood medium, impact high.
 - **Done about it:** expected values come from the RFCs and from the reference's observed
   output, not from this code; 439 vectors come from the reference's own RPC functions; the
-  whole program is compared with the reference; 106 planted defects must each fail a test;
+  whole program is compared with the reference; 180 planted defects must each fail a test;
   and the work stops for an independent review after each phase.
 - **It has come true once.** Phase A0 found that a probe lost without a connection was never
   counted as a late send, where the reference counts those the client was too far behind to
@@ -141,6 +161,17 @@ Both were written by the same implementer from the same reading of the reference
   the tests repeated the misreading, and the comparison with the reference did not reach
   the case (it needs a stalled client and a lost connection together). It was found by
   reading the reference again, function by function, for the review questions.
+- **Phase A1: the planted defects found what the author's tests had left out.** Of the 70
+  defects planted in the new reactor, 12 passed every test in the first run and 5 made
+  tests run into the runner's time limit. Each survivor pointed at a rule with no test: the
+  slots that are older than the timeout when an attempt to connect ends, a read that fails,
+  a reply timed at its own read when several sockets are read in one turn, what a server
+  had sent of a reply when it hung up, a finished endpoint's socket, the endpoint a turn
+  begins with, a stale event while a connection is being opened, an event for an endpoint
+  that does not exist, and the wait for slow servers before a run. Each has its test now.
+  One defect is left out with the reason (R2). The five that ran into the time limit led to
+  a sharper watchdog and to a contract in the reactor
+  ([decisions/0013](decisions/0013-liveness-watchdog.md), R16).
 - **Would show as:** a review finding that no test catches. Each such finding gets a test
   before a fix.
 
@@ -162,6 +193,15 @@ fully used by an unrelated process. Tail latencies and wake-up lateness are nois
   machine and a strict one for an idle machine
   ([decisions/0010](decisions/0010-differential-testing.md)). Phase D2 needs a quiet machine
   with more cores, and takes no timing figure from this one as evidence.
+- **Phase A1:** the unrelated process is gone. The machine still has two processors, which
+  the client shares with the servers it probes, and every run of
+  `scripts/measure-reactor.py` states how much processor time went to other programs and
+  marks the run as provisional above a twentieth of a processor. The measuring script's own
+  first version was wrong twice (it judged the machine by a load average that carried its
+  own last run, and read the memory of its own process for the client's); both are
+  corrected and described in [validation-a1.md](validation-a1.md). The matrix was run
+  twice, since other work went on at the machine during the first run; the session's own
+  terminal program still used about 4 % of a processor during the second.
 
 ### R13. A trap ends the program
 
@@ -188,6 +228,39 @@ can stop seeing the defect the check was written for.
   cannot see is shown and not assumed. The original checks are kept as strict checks and
   their results are counted for each program in every run.
 - **Would show as:** a self-test case that is judged wrong after a change to a tolerance.
+
+### R15. The single reactor's output can hold up every endpoint
+
+The reactor's thread is also the one that writes: a sentence on standard error when a
+connection is lost or made, and from phase B3 the JSON lines and the display. A write to a
+pipe whose reader has stopped, or to a terminal that is paused, blocks, and while it blocks
+no endpoint is probed. The reference has the same exposure in its one main thread, but its
+probes are sent by other threads and go on.
+
+- Likelihood low in a terminal, medium when the output is piped to a slow consumer. Impact
+  high: every endpoint's probes are late together, and the run would report the client's own
+  stall as late sends and, after it, lost probes.
+- **Done about it:** nothing yet. Phase A1 writes only the sentences about connections, once
+  for each change of state, between two turns. **Proposed for phase A2 or B3:** output goes
+  through a bounded buffer and a non-blocking descriptor registered in the reactor's poller;
+  when the buffer is full, sentences are counted and dropped, and the count is reported,
+  since a monitor that stops measuring to keep its log complete has its priorities wrong.
+  This is a question for the review.
+- **Would show as:** late sends on every endpoint at once while standard output or standard
+  error is not being read.
+
+### R16. A contract failure ends a long run
+
+Since phase A1 a turn of the reactor that has work ahead and no moment to wait for stops the
+program with a contract failure (`a_moment_to_wait_for`). The alternative is a loop that
+spins on a whole processor in silence, reporting nothing. No state of a correct reactor gets
+there.
+
+- Likelihood low, impact medium: a monitor that stops. The same kind of risk as R13.
+- **Done about it:** the mutation check plants the defects that lead there and the tests
+  fail at that line; every phase that adds something an endpoint can wait for (phase A2: the
+  handshake probe) must add it to `Endpoint.wake_ns`, and `AGENTS.md` says so.
+- **Would show as:** exit status 101 with `requires_violation` and the function's name.
 
 ## Closed in milestone 0 or 1
 

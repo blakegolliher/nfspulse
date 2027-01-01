@@ -57,6 +57,15 @@ COMMAND_LINES = [
     ["--reserved-port", "x", "--reserved-port"],
     # A name that cannot exist (RFC 6761): the run ends at start-up with status 1.
     ["--count", "1", "no-such-host.invalid"],
+    # Several targets, of which one does not resolve: nothing is probed, also not the targets
+    # before it, and the message names the first that failed.
+    ["--count", "1", "127.0.0.1", "no-such-host.invalid"],
+    ["--count", "1", "127.0.0.1", "127.0.0.1", "no-such-host.invalid"],
+    ["--count", "1", "no-such-host.invalid", "also-no-such-host.invalid"],
+    ["--count", "1", "no-such-host.invalid", "no-such-host.invalid"],
+    # What is no address and no name either.
+    ["--count", "1", "[::1"],
+    ["--count", "1", "[::1]:2049", "no-such-host.invalid"],
     ["--port", "-1", "x"],
     ["--mount-port", "5", "y"],
     ["--count", "3"],

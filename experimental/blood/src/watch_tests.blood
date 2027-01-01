@@ -68,3 +68,129 @@ pub layer WatchedClock: std.sys.Clock needs { std.sys.Clock, std.sim.ClockCtrl }
     }
     ..
 }
+
+// ---------------------------------------------------------------------------------------------
+// The reactor's turns
+// ---------------------------------------------------------------------------------------------
+
+/// Turns in a row that may leave nothing behind before the test fails.
+///
+/// The count of waits above cannot judge a reactor of many endpoints. After a stall every
+/// endpoint has a backlog, which the reactor takes a few slots at a time, so it rightly makes
+/// hundreds of turns at one instant, and a limit on waits high enough to let them pass would
+/// not catch a loop that spins. What tells the two apart is what a turn leaves behind: the
+/// clock moved, or a probe got its outcome, or bytes were written or read. A turn that leaves
+/// none of that did nothing for any probe, and a correct reactor does not make three of them
+/// in a row: one such turn follows a socket that was reported ready without having anything,
+/// or an attempt to connect that was answered at once, and the next turn waits for a later
+/// moment.
+///
+/// All three are seen from outside the reactor: the simulated clock, the events the test is
+/// handed, and the bytes as a layer around the network counts them. A reactor that is wrong
+/// about what it has done cannot talk the watchdog out of stopping it.
+pub const IDLE_TURNS: u64 = 3
+
+/// Bytes that the program under test has written to the network and read from it, counted
+/// outside the program by `CountedNet`.
+pub struct Traffic {
+    bytes: u64
+}
+
+/// A count that a test shares with the layer it provides.
+pub fn Traffic.shared() -> std.sync.Shared<std.sync.Mutex<Traffic>> {
+    std.sync.Shared.new_mutex<Traffic>(Traffic { bytes: 0 })
+}
+
+/// The bytes counted so far.
+pub fn Traffic.so_far(traffic: std.sync.Shared<std.sync.Mutex<Traffic>>) -> u64 {
+    std.sync.Shared.with_mutex<Traffic, u64>(traffic, |mut t: Traffic| -> u64 { t.bytes })
+}
+
+/// Counts the bytes of every write that the network took and of every read that returned
+/// some. A read that returns nothing (the end of a stream, or nothing there yet) counts
+/// nothing, and neither does a write that fails.
+///
+/// The count is taken here and not by the reactor, so that a reactor which is wrong about
+/// what it has done cannot talk the watchdog out of stopping it.
+pub layer CountedNet(traffic: std.sync.Shared<std.sync.Mutex<Traffic>>): std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let written = std.sys.Net.send_from(fd, tx, from)?
+        std.sync.Shared.with_mutex<Traffic, u64>(traffic, |mut t: Traffic| -> u64 {
+            t.bytes += written
+            t.bytes
+        })
+        written
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let count = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        std.sync.Shared.with_mutex<Traffic, u64>(traffic, |mut t: Traffic| -> u64 {
+            t.bytes += count
+            t.bytes
+        })
+        count
+    }
+    ..
+}
+
+/// What the reactor has done so far, as far as a test can see it from outside.
+@derive(Copy, Eq, Show)
+pub struct Mark {
+    /// The simulated clock.
+    clock_ns: u64
+    /// Outcomes of probes reported since the start of the run. What happens to a connection
+    /// is left out: an endpoint can report a failed attempt to connect in every turn for ever.
+    outcomes: u64
+    /// Bytes written to the network and read from it, as `CountedNet` counts them.
+    effort: u64
+}
+
+/// Counts the turns in a row that left nothing behind.
+pub struct Idleness {
+    priv last: Mark
+    priv turns: u64
+}
+
+/// A count that starts before the first turn, at `mark`.
+pub fn Idleness.since(mark: Mark) -> Idleness {
+    Idleness { last: mark, turns: 0 }
+}
+
+/// Notes the state after a turn, and says how many turns in a row, this one included, left
+/// nothing behind.
+pub fn Idleness.note(mut i: Idleness, mark: Mark) -> u64 {
+    if mark == i.last { i.turns += 1 } else { i.turns = 0 }
+    i.last = mark
+    i.turns
+}
+
+/// Stops the test when it is called for the `IDLE_TURNS`th turn in a row that left nothing
+/// behind: the reactor under test is turning without doing anything, and would do so for ever.
+priv fn the_reactor_did_something(idle_turns: u64) requires idle_turns < IDLE_TURNS {}
+
+/// Notes the state after a turn and stops the test if the reactor has stopped doing anything.
+pub fn Idleness.check(mut i: Idleness, mark: Mark) {
+    the_reactor_did_something(i.note(mark))
+}
+
+test "a turn that moves the clock, reports a probe's outcome or moves bytes is not idle" {
+    let start = Mark { clock_ns: 100, outcomes: 0, effort: 0 }
+    let idleness = Idleness.since(start)
+    assert idleness.note(Mark { clock_ns: 101, outcomes: 0, effort: 0 }) == 0
+    assert idleness.note(Mark { clock_ns: 101, outcomes: 1, effort: 0 }) == 0
+    assert idleness.note(Mark { clock_ns: 101, outcomes: 1, effort: 1 }) == 0
+}
+
+test "turns that leave nothing behind are counted, and the count starts again after one that does" {
+    let start = Mark { clock_ns: 100, outcomes: 4, effort: 9 }
+    let idleness = Idleness.since(start)
+    assert idleness.note(start) == 1
+    assert idleness.note(start) == 2
+    // Hundreds of turns at one instant are not idle as long as each reports something.
+    for n in 0..500u64 {
+        assert idleness.note(Mark { clock_ns: 100, outcomes: 5 + n, effort: 9 }) == 0
+    }
+    let end = Mark { clock_ns: 100, outcomes: 504, effort: 9 }
+    assert idleness.note(end) == 1
+    assert idleness.note(end) == 2
+    assert idleness.note(end) == IDLE_TURNS
+}

@@ -1,0 +1,290 @@
+/// The loop of a run: one poller and one thread for every endpoint.
+///
+/// A turn of the reactor gives each endpoint the same bounded steps (see `nfspulse.endpoint`),
+/// then waits once, on all the sockets together, until the earliest moment at which any
+/// endpoint has something to do. Nothing in a turn blocks but that wait.
+///
+/// What a turn does for one endpoint is bounded: it starts at most one connection attempt,
+/// writes at most `SENDS_PER_TURN` requests, takes at most `SLOTS_PER_TURN` slots from the
+/// timetable, and reads once, at most `READ_MAX` bytes. Giving up overdue calls and decoding
+/// the replies of that one read cost no system call and are bounded by the size of the ledger
+/// and of the read. An endpoint with more to do than that is served again in the next turn,
+/// after the others, and the wait between the two turns does not sleep.
+///
+/// After the wait the reactor first reads from every socket that is ready and only then
+/// decodes what it read. A latency ends at its read, so no endpoint's latencies include the
+/// time it takes to handle another endpoint's replies, and nothing that was read is handled
+/// later than in the same turn.
+///
+/// The turns start with a different endpoint each time, so that the time the earlier endpoints
+/// take in a turn is not always charged to the same ones.
+namespace nfspulse.reactor
+
+/// What the reactor counts about its own work.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// Turns of the loop.
+    turns: u64
+    /// Waits on the poller.
+    waits: u64
+    /// Waits that did not have to sleep, because something was due already.
+    waits_without_sleep: u64
+    /// Waits that returned at least one event.
+    waits_with_events: u64
+    /// Events the poller reported.
+    events: u64
+    /// Events for a socket that had been closed by the time they were looked at. They are
+    /// dropped.
+    stale_events: u64
+    /// The most events one wait reported.
+    most_events: u64
+}
+
+pub struct Reactor {
+    priv poller: std.sys.Poller
+    priv endpoints: Vec<nfspulse.endpoint.Endpoint>
+    /// What the last wait reported.
+    priv ready: Vec<std.sys.PollEvent>
+    /// Between the two halves of a turn: the moment until which the second half may wait.
+    priv wake_ns: Option<u64>
+    /// True once the poller has failed. The run then goes on without connections, so that every
+    /// slot still gets its sample.
+    priv blind: bool
+    priv stats: Stats
+}
+
+/// A reactor without endpoints.
+pub fn Reactor.open() -> Reactor needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    Reactor {
+        poller,
+        endpoints: Vec.new_linear<nfspulse.endpoint.Endpoint>(),
+        ready: [],
+        wake_ns: .None,
+        blind: false,
+        stats: Stats { turns: 0, waits: 0, waits_without_sleep: 0, waits_with_events: 0, events: 0, stale_events: 0, most_events: 0 },
+    }
+}
+
+/// Adds an endpoint. Its `index` must be its position: the number of endpoints added before it.
+pub fn Reactor.add(mut r: Reactor, move endpoint: nfspulse.endpoint.Endpoint)
+    requires endpoint.index() == r.endpoints.len()
+{
+    r.endpoints.push_linear(move endpoint)
+}
+
+pub fn Reactor.len(r: Reactor) -> u64 {
+    r.endpoints.len()
+}
+
+pub fn Reactor.stats(r: Reactor) -> Stats {
+    r.stats
+}
+
+pub fn Reactor.counters(r: Reactor, index: u64) -> nfspulse.endpoint.Counters {
+    r.endpoints[index].counters()
+}
+
+pub fn Reactor.state(r: Reactor, index: u64) -> nfspulse.endpoint.State {
+    r.endpoints[index].state()
+}
+
+/// The most calls the ledger of endpoint `index` ever had to hold at once.
+pub fn Reactor.most_in_flight(r: Reactor, index: u64) -> u64 {
+    r.endpoints[index].most_in_flight()
+}
+
+/// Seats the ledger of endpoint `index` has at this moment.
+pub fn Reactor.ledger_seats(r: Reactor, index: u64) -> u64 {
+    r.endpoints[index].ledger_seats()
+}
+
+/// Bytes of the reply stream that endpoint `index` holds back for an incomplete record.
+pub fn Reactor.buffered(r: Reactor, index: u64) -> u64 {
+    r.endpoints[index].buffered()
+}
+
+/// The XID that the next call of endpoint `index` will carry.
+pub fn Reactor.next_xid(r: Reactor, index: u64) -> nfspulse.rpc.Xid {
+    r.endpoints[index].next_xid()
+}
+
+/// Hands endpoint `index` a connected socket as its connection.
+pub fn Reactor.adopt(mut r: Reactor, index: u64, move fd: std.os.Fd, mut out: Vec<nfspulse.endpoint.Event>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    r.endpoints[index].adopt(mut r.poller, move fd, mut out)
+}
+
+/// Gives endpoint `index` its timetable.
+pub fn Reactor.begin(mut r: Reactor, index: u64, timetable: nfspulse.schedule.Timetable, start_ns: u64)
+    requires timetable.interval_ns > 0
+{
+    r.endpoints[index].begin(timetable, start_ns)
+}
+
+/// Tries to connect every endpoint that has an address, all at the same time, and returns when
+/// each attempt has ended: with a connection, with a refusal, or after the endpoint's timeout.
+/// This is for the time before a run. An endpoint without a connection after it stays down
+/// until `begin`.
+pub fn Reactor.connect_all(mut r: Reactor, mut out: Vec<nfspulse.endpoint.Event>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    for index in 0..r.endpoints.len() { r.endpoints[index].dial(mut r.poller, mut out) }
+    loop {
+        if !r.is_connecting() { break }
+        r.turn(mut out)
+        continue
+    }
+}
+
+priv fn Reactor.is_connecting(r: Reactor) -> bool {
+    for index in 0..r.endpoints.len() {
+        if r.endpoints[index].state() == .Connecting { return true }
+    }
+    false
+}
+
+/// True once every endpoint has an outcome for every slot of its timetable.
+pub fn Reactor.is_finished(r: Reactor) -> bool {
+    for index in 0..r.endpoints.len() {
+        if !r.endpoints[index].is_finished() { return false }
+    }
+    true
+}
+
+/// Turns until every endpoint is finished. The events of the whole run are appended to `out`.
+pub fn Reactor.run(mut r: Reactor, mut out: Vec<nfspulse.endpoint.Event>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    loop {
+        if r.is_finished() { break }
+        r.turn(mut out)
+        continue
+    }
+}
+
+/// One turn: every endpoint sends what is due and gives up what is overdue, then one wait, then
+/// the replies that arrived. What happened is appended to `out`.
+pub fn Reactor.turn(mut r: Reactor, mut out: Vec<nfspulse.endpoint.Event>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    r.work(mut out)
+    a_moment_to_wait_for(r.wake_ns.is_some() || !r.has_something_ahead())
+    r.attend(mut out)
+}
+
+/// True while some endpoint has something ahead of it that comes at a moment of its own: slots
+/// to send, calls in flight, or an attempt to connect that is under way.
+priv fn Reactor.has_something_ahead(r: Reactor) -> bool {
+    for index in 0..r.endpoints.len() {
+        if r.endpoints[index].state() == .Connecting { return true }
+        if r.endpoints[index].has_begun() && !r.endpoints[index].is_finished() { return true }
+    }
+    false
+}
+
+/// A program turns the reactor in a loop, and the loop is paced by the wait of each turn. The
+/// wait needs a moment to wait for: an endpoint's next slot, the deadline of a call in flight,
+/// the next attempt to connect or the end of one. Without a moment `attend` does not wait, and
+/// a loop that still has something ahead would turn again at once, without end, at the cost of
+/// a whole processor and with nothing to show for it.
+///
+/// An endpoint that has slots left or calls in flight always names a moment, and so does one
+/// that is connecting. Should a change to the program break that, the program stops here with
+/// a contract failure that says where, instead of spinning in silence.
+priv fn a_moment_to_wait_for(found: bool) requires found {}
+
+/// The first half of a turn: what each endpoint has to do without waiting. It also finds the
+/// moment until which the second half may wait.
+///
+/// The two halves are separate so that a test can let its simulated servers act between them,
+/// at the very instant the requests were written. A program calls `turn`.
+pub fn Reactor.work(mut r: Reactor, mut out: Vec<nfspulse.endpoint.Event>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    r.wake_ns = .None
+    let count = r.endpoints.len()
+    if count == 0 { return }
+    let first = r.stats.turns % count
+    r.stats.turns += 1
+    let wake_ns = std.u64.MAX
+    for step in 0..count {
+        let at = (first + step) % count
+        if r.endpoints[at].is_retired() { continue }
+        r.endpoints[at].tend(mut r.poller, mut out)
+        r.endpoints[at].send_due(mut r.poller, mut out)
+        r.endpoints[at].expire(mut out)
+        if r.endpoints[at].is_finished() {
+            r.endpoints[at].retire(mut r.poller)
+            continue
+        }
+        if r.endpoints[at].wake_ns() is .Some(at_ns) {
+            if at_ns < wake_ns { wake_ns = at_ns }
+        }
+    }
+    // An endpoint that waits for nothing but bytes, as every endpoint does before its run has
+    // begun, gives no moment. With no moment at all there is nothing to wait for.
+    if wake_ns != std.u64.MAX { r.wake_ns = .Some(wake_ns) }
+}
+
+/// The second half of a turn: waits until the moment `work` found, or until a socket is ready,
+/// and then reads from every ready socket and handles what it read.
+pub fn Reactor.attend(mut r: Reactor, mut out: Vec<nfspulse.endpoint.Event>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    // Nothing may use up a slot between `work` and the wait below: the wait counts on something
+    // still being due.
+    let .Some(wake_ns) = r.wake_ns else { return }
+    r.wake_ns = .None
+    let remaining_ns = wake_ns.saturating_sub(std.sys.Clock.now())
+    if r.blind {
+        // Nothing is measured without a poller, so the precision of this sleep does not matter.
+        std.sys.Clock.sleep(std.time.Duration { ns: remaining_ns.to_i64() })
+        return
+    }
+    r.stats.waits += 1
+    if remaining_ns == 0 { r.stats.waits_without_sleep += 1 }
+    // A signal can cut the wait short. It then reports nothing ready, and the next turn checks
+    // the timetables and comes back here.
+    let waited = try std.sys.Poll.wait(mut r.poller, mut r.ready, .Some(remaining_ns))
+    let reported = match move waited {
+        .Ok(number) => number,
+        .Err(cause) => {
+            r.go_blind(cause, mut out)
+            return
+        },
+    }
+    if reported == 0 { return }
+    r.stats.waits_with_events += 1
+    r.stats.events += reported
+    if reported > r.stats.most_events { r.stats.most_events = reported }
+    let count = r.endpoints.len()
+    // First every read, each with its own clock reading right after it. Then the decoding.
+    for position in 0..reported {
+        let token = r.ready[position].token
+        let at = nfspulse.endpoint.index_of(token)
+        let fresh = at < count && r.endpoints[at].ready(mut r.poller, nfspulse.endpoint.generation_of(token), mut out)
+        if !fresh { r.stats.stale_events += 1 }
+    }
+    for position in 0..reported {
+        let at = nfspulse.endpoint.index_of(r.ready[position].token)
+        if at < count { r.endpoints[at].digest(mut r.poller, mut out) }
+    }
+}
+
+/// The poller has failed, which no endpoint can be blamed for and none can work without. Every
+/// connection is given up with that reason, and the run goes on without connections.
+priv fn Reactor.go_blind(mut r: Reactor, cause: std.sys.IoError, mut out: Vec<nfspulse.endpoint.Event>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    r.blind = true
+    for index in 0..r.endpoints.len() { r.endpoints[index].lose_poller(mut r.poller, cause, mut out) }
+}
+
+/// Closes every socket and the poller.
+pub fn Reactor.close(move r: Reactor) needs { std.sys.Net, std.sys.Poll } {
+    let Reactor { poller, endpoints, .. } = move r
+    Vec.drain_with(move endpoints) { move endpoint => endpoint.close() }
+    let _ = try std.sys.Poll.close(mut poller)
+}

@@ -3,6 +3,8 @@
 #
 #   build/reference/release/nfspulse   the Rust reference, from the sources in the repository root
 #   harness/target/release/fakenfs     the reference's fake NFS server as a program
+#   harness/target/release/fakefarm    many of those servers in one program, each at its own
+#                                      loopback address, for scripts/measure-reactor.py
 #   harness/target/release/refvectors  the writer of src/reference_vectors_tests.blood
 #
 # Nothing in the Rust project changes: its sources and lock file are read, and the output goes

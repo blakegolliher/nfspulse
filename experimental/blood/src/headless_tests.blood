@@ -1,18 +1,26 @@
 /// Tests of `nfspulse.headless`.
 namespace nfspulse.headless
 
+priv const MS: u64 = 1_000_000
+
 priv fn options(arguments: Vec<str>) -> nfspulse.options.Options fails { cli.Usage } {
     nfspulse.options.parse(arguments)?
 }
 
-test "a counted run against one target is what this build carries out" {
-    let request = request_of(options(["--count", "50", "--interval", "20", "--timeout", "500", "--port", "12049", "192.0.2.7"])?)?
-    assert request == Request { target: "192.0.2.7", port: 12049, interval_ms: 20, timeout_ms: 500, count: 50 }
+// ---------------------------------------------------------------------------------------------
+// What this build carries out
+// ---------------------------------------------------------------------------------------------
+
+test "a counted run against any number of targets is what this build carries out" {
+    let one = request_of(options(["--count", "50", "--interval", "20", "--timeout", "500", "--port", "12049", "192.0.2.7"])?)?
+    assert one == Request { targets: ["192.0.2.7"], port: 12049, interval_ms: 20, timeout_ms: 500, count: 50 }
+    let three = request_of(options(["--count", "1", "nfs1", "nfs2", "192.0.2.9"])?)?
+    assert three.targets == ["nfs1", "nfs2", "192.0.2.9"]
 }
 
 test "the defaults are the reference's" {
     let request = request_of(options(["--count", "1", "nfs1"])?)?
-    assert request == Request { target: "nfs1", port: 2049, interval_ms: 100, timeout_ms: 2000, count: 1 }
+    assert request == Request { targets: ["nfs1"], port: 2049, interval_ms: 100, timeout_ms: 2000, count: 1 }
 }
 
 test "what this build does not do yet is refused, by name" {
@@ -21,57 +29,176 @@ test "what this build does not do yet is refused, by name" {
     assert (try request_of(options(["--count", "1", "--reserved-port", "nfs1"])?)) == .Err(NotYet.ReservedPort)
     assert (try request_of(options(["--count", "1", "--json", "nfs1"])?)) == .Err(NotYet.Json)
     assert (try request_of(options(["nfs1"])?)) == .Err(NotYet.TerminalUi)
-    assert (try request_of(options(["--count", "1", "nfs1", "nfs2", "nfs3"])?)) == .Err(NotYet.SeveralTargets { count: 3 })
-    assert (try request_of(options(["--count", "1000001", "nfs1"])?)) == .Err(NotYet.CountAbove { count: 1000001 })
-    let _ = request_of(options(["--count", "1000000", "nfs1"])?)?
 }
 
-test "every refusal says that this is milestone 1 and when the feature comes" {
-    assert NotYet.Export.message() == "this experimental Blood build is at milestone 1 of 7: --export needs the MOUNT protocol and the GETATTR probe, which come with milestone 3"
-    assert NotYet.TerminalUi.message().contains("milestone 5") && NotYet.TerminalUi.message().contains("--count N")
-    assert NotYet.Json.message().contains("milestone 4")
-    assert NotYet.ReservedPort.message().contains("milestone 3")
-    assert NotYet.SeveralTargets { count: 2 }.message().contains("2 targets") && NotYet.SeveralTargets { count: 2 }.message().contains("milestone 2")
-    assert NotYet.SeveralAddresses { target: "nfs", count: 4 }.message().contains("'nfs' has 4 addresses")
-    assert NotYet.CountAbove { count: 2000000 }.message().contains("--count 2000000 is above 1000000")
+test "every refusal names this phase and the phase the feature comes with" {
+    assert NotYet.Export.message() == "this experimental Blood build is at phase A1 on its way to a beta: --export needs the MOUNT protocol and the GETATTR probe, which come with phase B1"
+    assert NotYet.TerminalUi.message().contains("phase C") && NotYet.TerminalUi.message().contains("--count N")
+    assert NotYet.Json.message().contains("phase B3")
+    assert NotYet.ReservedPort.message().contains("phase B1")
+    assert NotYet.ProbesAbove { endpoints: 1, count: 8_000_001 }.message() == "this experimental Blood build is at phase A1 on its way to a beta: --count 8000001 is above 8000000 probes in all, the most this build takes until the histograms of phase B2"
+    assert NotYet.ProbesAbove { endpoints: 2, count: 4_000_001 }.message().contains("--count 4000001 for each of 2 endpoints is above 8000000 probes in all")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Targets and endpoints
+// ---------------------------------------------------------------------------------------------
+
+priv fn labels_of(endpoints: [Endpoint]) -> Vec<str> {
+    let labels: Vec<str> = []
+    for endpoint in endpoints { labels.push(endpoint.label.clone()) }
+    labels
+}
+
+priv fn addresses_as_text(endpoints: [Endpoint]) -> Vec<str> {
+    let texts: Vec<str> = []
+    for endpoint in endpoints { texts.push(endpoint.address_text()) }
+    texts
 }
 
 test "an address is an endpoint as it stands, under the text that was typed" {
     provide { std.sys.Dns.Memory } {
-        let v4 = resolve("192.0.2.7", 2049)?
-        assert v4.label == "192.0.2.7"
-        assert v4.address_text() == "192.0.2.7:2049"
-        let v6 = resolve("2001:db8::7", 12049)?
-        assert v6.label == "2001:db8::7"
-        assert v6.address_text() == "[2001:db8::7]:12049"
+        let endpoints = resolve(["192.0.2.7", "2001:db8::7"], 2049)?
+        assert labels_of(endpoints) == ["192.0.2.7", "2001:db8::7"]
+        assert addresses_as_text(endpoints) == ["192.0.2.7:2049", "[2001:db8::7]:2049"]
+        assert addresses_as_text(resolve(["2001:db8::7"], 12049)?) == ["[2001:db8::7]:12049"]
+    }
+}
+
+test "an IPv6 address in the brackets of a URL is taken without them, and shown as it was typed" {
+    provide { std.sys.Dns.Memory } {
+        let endpoints = resolve(["[2001:db8::7]"], 2049)?
+        assert labels_of(endpoints) == ["[2001:db8::7]"]
+        assert addresses_as_text(endpoints) == ["[2001:db8::7]:2049"]
     }
 }
 
 test "a name is looked up, and its label shows the address" {
     provide { std.sys.Dns.Memory } {
         std.sys.DnsTable.set("nfs1.example", ["192.0.2.7"])
-        let endpoint = resolve("nfs1.example", 2049)?
-        assert endpoint.label == "nfs1.example (192.0.2.7)"
-        assert endpoint.address_text() == "192.0.2.7:2049"
+        let endpoints = resolve(["nfs1.example"], 2049)?
+        assert labels_of(endpoints) == ["nfs1.example (192.0.2.7)"]
+        assert addresses_as_text(endpoints) == ["192.0.2.7:2049"]
     }
 }
 
-test "a name with several addresses is refused until milestone 2" {
+test "a name with several addresses is an endpoint for each, IPv4 first and each kind in the order of its numbers" {
     provide { std.sys.Dns.Memory } {
-        std.sys.DnsTable.set("nfs.example", ["192.0.2.7", "192.0.2.8", "2001:db8::7"])
-        let outcome = try { let _ = resolve("nfs.example", 2049)?; "resolved" } catch { failure => failure.message() }
-        assert outcome == "this experimental Blood build is at milestone 1 of 7: 'nfs.example' has 3 addresses, and probing more than one endpoint comes with milestone 2; give one address"
+        // 192.0.2.10 is after 192.0.2.9 as a number, and before it as text.
+        std.sys.DnsTable.set("nfs.example", ["2001:db8::7", "192.0.2.10", "2001:db8::1:0", "192.0.2.9", "2001:db7::9"])
+        let endpoints = resolve(["nfs.example"], 2049)?
+        assert labels_of(endpoints) == [
+            "nfs.example (192.0.2.9)",
+            "nfs.example (192.0.2.10)",
+            "nfs.example (2001:db7::9)",
+            "nfs.example (2001:db8::7)",
+            "nfs.example (2001:db8::1:0)",
+        ]
+    }
+}
+
+test "targets keep the order they were given in" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("b.example", ["192.0.2.2", "192.0.2.1"])
+        std.sys.DnsTable.set("a.example", ["192.0.2.5"])
+        let endpoints = resolve(["192.0.2.9", "b.example", "a.example"], 2049)?
+        assert labels_of(endpoints) == ["192.0.2.9", "b.example (192.0.2.1)", "b.example (192.0.2.2)", "a.example (192.0.2.5)"]
+    }
+}
+
+test "an address that two targets name is probed once, under the first of them" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("one.example", ["192.0.2.7", "192.0.2.8"])
+        std.sys.DnsTable.set("two.example", ["192.0.2.8", "192.0.2.9"])
+        let endpoints = resolve(["one.example", "192.0.2.7", "two.example", "one.example"], 2049)?
+        assert labels_of(endpoints) == ["one.example (192.0.2.7)", "one.example (192.0.2.8)", "two.example (192.0.2.9)"]
     }
 }
 
 test "a name that does not resolve fails with the reference's advice" {
     provide { std.sys.Dns.Memory } {
         std.sys.DnsTable.set_error("nope.example", std.sys.DnsError.NotFound { host: "nope.example" })
-        let outcome = try { let _ = resolve("nope.example", 2049)?; "resolved" } catch { failure => failure.message() }
+        let outcome = try { let _ = resolve(["192.0.2.7", "nope.example"], 2049)?; "resolved" } catch { failure => failure.message() }
         // What the reference prints for a name that does not exist (observed, commit 49cb3c1).
         assert outcome == "cannot resolve 'nope.example': failed to lookup address information: Name or service not known; check the spelling, or use an IP address"
     }
 }
+
+test "the first calls of the endpoints carry XIDs that are 2^24 apart, and the first endpoint's is the seed" {
+    assert first_xid(0x1234_5678, 0) == 0x1234_5678
+    assert first_xid(0x1234_5678, 1) == 0x1334_5678
+    // The sum wraps: the start of the run's XIDs is any 32-bit number.
+    assert first_xid(0xff00_0010, 1) == 0x0000_0010
+    assert first_xid(0x1234_5678, 255) == 0x1134_5678
+    // With more than 256 endpoints two of them start at the same XID, on two connections.
+    assert first_xid(0x1234_5678, 256) == 0x1234_5678
+}
+
+// ---------------------------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------------------------
+
+priv fn request(interval_ms: u64, timeout_ms: u64, count: u64) -> Request {
+    Request { targets: [], port: 2049, interval_ms, timeout_ms, count }
+}
+
+priv fn refusal(r: Request, endpoints: u64) -> str {
+    try { check_limits(r, endpoints)?; "accepted" } catch { failure => failure.message() }
+}
+
+test "a run may have eight million probes in all, and one more is refused by name" {
+    assert refusal(request(100, 2_000, 8_000_000), 1) == "accepted"
+    assert refusal(request(100, 2_000, 8_000_001), 1).contains("--count 8000001 is above 8000000 probes in all")
+    assert refusal(request(100, 2_000, 80_000), 100) == "accepted"
+    assert refusal(request(100, 2_000, 80_001), 100).contains("--count 80001 for each of 100 endpoints is above 8000000 probes in all")
+    // The largest count the command line takes does not overflow the sum.
+    assert refusal(request(100, 2_000, std.u64.MAX), 256).contains("above 8000000 probes in all")
+}
+
+test "a run whose calls in flight could take more than the budget is refused with what to change" {
+    // The shortest interval with the longest timeout: 180,007 calls in 262,144 seats of 48
+    // bytes, 12 MiB for an endpoint. 85 endpoints are 1,020 MiB and 86 are 1,032 MiB.
+    assert refusal(request(1, 60_000, 10), 85) == "accepted"
+    assert refusal(request(1, 60_000, 10), 86) == "a probe every 1 ms with 60000 ms to be answered can leave 180007 calls unanswered at an endpoint, and keeping track of them for 86 endpoints could take 1032 MiB, above the limit of 1024 MiB; give a longer --interval or a shorter --timeout, or at most 85 endpoints"
+    assert refusal(request(1, 60_000, 10), 256).contains("for 256 endpoints could take 3072 MiB")
+    // Nothing the command line takes is refused for one endpoint, or for 256 at the defaults.
+    assert refusal(request(1, 60_000, 10), 1) == "accepted"
+    assert refusal(request(100, 2_000, 10), 256) == "accepted"
+    assert refusal(request(1, 2_000, 10), 256) == "accepted"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sentences about a connection
+// ---------------------------------------------------------------------------------------------
+
+test "what happens to a connection is told in the reference's words" {
+    let refused = std.sys.io(.TimedOut, "")
+    let why = refused.kind.message()
+    let address = "192.0.2.7:2049"
+    // Before the run (`prepare` in the reference's src/probing.rs).
+    assert sentence(.CannotConnect { why: refused.clone(), retry_in_ns: .None }, address, false) == .Some("cannot connect to 192.0.2.7:2049: $why; the endpoint starts as down")
+    assert sentence(.Connected, address, false) == .None
+    // During the run (`reconnect_if_due` and `disconnect` in src/prober.rs).
+    assert sentence(.CannotConnect { why: refused.clone(), retry_in_ns: .Some(250 * MS) }, address, true) == .Some("cannot connect to 192.0.2.7:2049: $why; trying again in 250 ms")
+    assert sentence(.Connected, address, true) == .Some("connected")
+    assert sentence(.Disconnected { why: .ServerClosed, retry_in_ns: .Some(5_000 * MS) }, address, true) == .Some("the server closed the connection; reconnecting in 5000 ms")
+    // The reference has no endpoint that stays down.
+    assert sentence(.Disconnected { why: .ServerClosed, retry_in_ns: .None }, address, true) == .Some("the server closed the connection; the endpoint stays down")
+}
+
+test "a probe is told about only when the server refused it" {
+    let answered = nfspulse.prober.Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome: .Answered { latency_ns: 1 } }
+    let lost = nfspulse.prober.Sample { slot: 1, scheduled_ns: 0, sent_late: true, outcome: .Lost }
+    let why = nfspulse.prober.Refusal.Rejected { why: .ProgramUnavailable }
+    let refused = nfspulse.prober.Sample { slot: 2, scheduled_ns: 0, sent_late: false, outcome: .ErrorReply { why } }
+    assert sentence(.Probe { sample: answered }, "", true) == .None
+    assert sentence(.Probe { sample: lost }, "", true) == .None
+    assert sentence(.Probe { sample: refused }, "", true) == .Some(why.message())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Whole runs on the simulated host
+// ---------------------------------------------------------------------------------------------
 
 /// A simulated clock, network and poller, a name table and a process of the test's own, with
 /// what the run prints kept for the test to read, and the watchdog of `nfspulse.watch`, which
@@ -82,37 +209,228 @@ priv layer World = {
     nfspulse.watch.WatchedPoll, nfspulse.watch.WatchedClock,
 }
 
-test "a run against a port where nothing listens loses every probe, says why, and still prints its summary" {
-    provide { World } {
-        std.sim.Env.advance_ns(1_000_000_000)
-        let before = std.sys.Clock.now()
-        run(options(["--count", "3", "--interval", "10", "--port", "2049", "192.0.2.7"])?)?
+priv struct Dials {
+    count: u64
+}
 
-        assert std.sys.Stdio.Capture.stderr_text()?.starts_with("192.0.2.7: cannot connect to 192.0.2.7:2049: ")
-        assert std.sys.Stdio.Capture.stderr_text()?.ends_with("; this build does not try again, so every probe is lost\n")
-        let out = std.sys.Stdio.Capture.stdout_text()?
-        let lines = out.split("\n")
-        assert lines[0] == "nfspulse summary: NFSv3 over TCP, interval 10 ms, timeout 2000 ms"
-        assert lines[3] == "192.0.2.7"
-        assert lines[5] == "  null             3       3       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
-        // The run starts 50 ms after set-up and ends when its last probe was due, 20 ms on.
-        assert std.sys.Clock.now() - before == 70_000_000
+/// NFS servers for a whole run of the program, which a test cannot serve between the turns of
+/// a loop it does not see. The last number of an address says what is there:
+///
+///  * below 100, a server that answers every call after that many milliseconds;
+///  * from 100 to 199, a server that takes the connection and answers nothing;
+///  * from 200, nothing: the attempt to connect is refused.
+///
+/// A server is set up when the program connects to it, which it does once for each endpoint,
+/// in their order, just before it fixes the start of the run. The server's replies are written
+/// there and then, each to arrive at the moment its call is due plus the latency: the run of
+/// `count` probes for each of `endpoints` endpoints, `interval_ns` apart, starts 50 ms after
+/// the connections. A reply that comes for a call which the program sent at any other moment
+/// shows as a different latency, or as a stray reply and a lost probe.
+priv layer Servers(endpoints: u64, count: u64, interval_ns: u64): std.sys.Net
+    needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sim.NetCtrl }
+{
+    let dials: std.sync.Shared<std.sync.Mutex<Dials>> = std.sync.Shared.new_mutex<Dials>(Dials { count: 0 })
+
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let position = std.sync.Shared.with_mutex<Dials, u64>(dials, |mut d: Dials| -> u64 {
+            d.count += 1
+            d.count - 1
+        })
+        let manner = match addr {
+            .V4 { ip, .. } => ip.bits().to_u64() & 0xff,
+            .V6 { ip, .. } => ip.lo & 0xff,
+        }
+        // Only the attempts before the run find a server: a second attempt to the same place
+        // is one that follows a refusal.
+        if manner >= 200 || position >= endpoints { return std.sys.Net.connect_start(addr)? }
+
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+        let started = try std.sys.Net.connect_start(addr)
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        std.sys.Net.close_quiet(move listener)
+        match move accepted {
+            .Ok(server) => {
+                if manner < 100 {
+                    let now_ns = std.sys.Clock.now()
+                    let first_due_ns = now_ns + 50 * MS + nfspulse.schedule.stagger(position, endpoints, interval_ns)
+                    let xid = first_xid(nfspulse.rpc.seed_from(std.sys.Clock.wall(), std.sys.Process.pid()), position)
+                    for number in 0..count {
+                        let reply = std.bytes.Bytes.new()
+                        reply.push_u32_be(0x8000_0000 | 24)
+                        for word in [xid.wrapping_add(number.to_u32()), 1, 0, 0, 0, 0] { reply.push_u32_be(word) }
+                        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: first_due_ns + number * interval_ns + manner * MS - now_ns })
+                        let _ = try std.sys.Net.send_from(server, reply, 0)
+                    }
+                    std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+                }
+                // A server that closed its end would end the connection. The simulated host
+                // keeps the end open when the descriptor is let go of without closing it, and
+                // is itself gone when the test is over.
+                let _ = std.os.into_raw(move server)
+            },
+            // Nobody was there to be accepted: the attempt failed, as `started` says.
+            .Err(_) => {},
+        }
+        match move started {
+            .Ok(start) => start,
+            .Err(cause) => fail cause,
+        }
+    }
+    ..
+}
+
+/// The words of the simulated host for an attempt to connect where nothing listens.
+priv fn refused_words() -> str needs { std.sys.Net } {
+    let attempt = try std.sys.Net.connect_start(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("192.0.2.250") ?? std.sys.Ipv4Addr.UNSPECIFIED, 9))
+    match move attempt {
+        .Ok(start) => {
+            match move start {
+                .Connected { fd } => std.sys.Net.close_quiet(move fd),
+                .InProgress { fd } => std.sys.Net.close_quiet(move fd),
+            }
+            "connected"
+        },
+        .Err(cause) => cause.kind.message(),
+    }
+}
+
+priv const ROW_OF_20_AT_3_MS: str = "  null            20       0       0       0     3.000     3.000     3.000     3.000       n/a     3.000"
+
+test "a run against three servers prints a table for each, and every probe has its own server's latency" {
+    // A probe every 10 ms, twenty for each endpoint. The name has two addresses, whose servers
+    // answer after 5 and 7 ms; the address that was typed answers after 3 ms. Each endpoint's
+    // probes are due a third of half an interval after those of the endpoint before.
+    provide { World } {
+        std.sys.DnsTable.set("nfs.example", ["192.0.2.7", "192.0.2.5"])
+        std.sim.Env.advance_ns(1_000 * MS)
+        let before = std.sys.Clock.now()
+        provide { Servers(3, 20, 10 * MS) } {
+            run(options(["--count", "20", "--interval", "10", "--timeout", "200", "192.0.2.3", "nfs.example"])?)?
+        }
+
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
+        assert lines[0] == "nfspulse summary: NFSv3 over TCP, interval 10 ms, timeout 200 ms"
+        assert lines[1] == "Experimental Blood build, phase A1: NULL probes, one connection for each endpoint."
+        assert lines[2] == ""
+        assert lines[3] == "192.0.2.3"
+        assert lines[5] == ROW_OF_20_AT_3_MS
+        assert lines[6] == ""
+        assert lines[7] == "nfs.example (192.0.2.5)"
+        assert lines[9] == "  null            20       0       0       0     5.000     5.000     5.000     5.000       n/a     5.000"
+        assert lines[10] == ""
+        assert lines[11] == "nfs.example (192.0.2.7)"
+        assert lines[13] == "  null            20       0       0       0     7.000     7.000     7.000     7.000       n/a     7.000"
+        assert lines[14] == ""
+        // The run starts 50 ms after set-up. The third endpoint's last probe is due two parts
+        // of 1,666,666 ns and nineteen intervals after that, and is answered 7 ms later.
+        assert std.sys.Clock.now() - before == 50 * MS + 2 * 1_666_666 + 190 * MS + 7 * MS
+    }
+}
+
+test "an endpoint that cannot be reached loses its probes and says so, and the table of the one beside it is as without it" {
+    // A probe every 10 ms, forty for each endpoint: the run lasts 390 ms and half an interval.
+    // The attempts to reach the second address are the one before the run, the one at its
+    // start and the one 250 ms later.
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let words = refused_words()
+        provide { Servers(2, 40, 10 * MS) } {
+            run(options(["--count", "40", "--interval", "10", "192.0.2.3", "192.0.2.200"])?)?
+        }
+
+        assert std.sys.Stdio.Capture.stderr_text()? == "192.0.2.200: cannot connect to 192.0.2.200:2049: $words; the endpoint starts as down
+192.0.2.200: cannot connect to 192.0.2.200:2049: $words; trying again in 250 ms
+192.0.2.200: cannot connect to 192.0.2.200:2049: $words; trying again in 500 ms
+"
+        let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
+        assert lines[3] == "192.0.2.3"
+        assert lines[5] == "  null            40       0       0       0     3.000     3.000     3.000     3.000       n/a     3.000"
+        assert lines[7] == "192.0.2.200"
+        assert lines[9] == "  null            40      40       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
+    }
+}
+
+test "the same sentence about an endpoint is not printed twice in a row" {
+    // A probe every second, twenty of them, to an address where nothing listens. The attempts
+    // after the one before the run are 0, 250, 750, 1750, 3750, 7750, 12750 and 17750 ms into
+    // it. From the seventh on, the wait before the next is five seconds each time, and the
+    // sentence that says so is printed once.
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let words = refused_words()
+        let before = std.sys.Clock.now()
+        run(options(["--count", "20", "--interval", "1000", "192.0.2.200"])?)?
+
+        let lines = std.sys.Stdio.Capture.stderr_text()?.split("\n")
+        assert lines.len() == 8
+        assert lines[0] == "192.0.2.200: cannot connect to 192.0.2.200:2049: $words; the endpoint starts as down"
+        let waits = [250u64, 500, 1_000, 2_000, 4_000, 5_000]
+        for position in 0..6u64 {
+            assert lines[1 + position] == "192.0.2.200: cannot connect to 192.0.2.200:2049: $words; trying again in ${waits[position]} ms"
+        }
+        assert lines[7] == ""
+        assert std.sys.Stdio.Capture.stdout_text()?.split("\n")[5] == "  null            20      20       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
+        // 50 ms to the start and 19 s to the last probe, which is lost when it is due.
+        assert std.sys.Clock.now() - before == 50 * MS + 19_000 * MS
+    }
+}
+
+test "what one endpoint has said does not decide what is printed about another" {
+    // Two addresses where nothing listens, a probe every second, twenty for each. Each endpoint
+    // makes the attempts of the test above by itself, and so each of its sentences is printed
+    // once: the one before the run, then the five waits that grow, then the wait of five
+    // seconds once, however often the other endpoint has spoken in between.
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let words = refused_words()
+        run(options(["--count", "20", "--interval", "1000", "192.0.2.200", "192.0.2.201"])?)?
+
+        let lines = std.sys.Stdio.Capture.stderr_text()?.split("\n")
+        assert lines.len() == 15
+        let waits = [250u64, 500, 1_000, 2_000, 4_000, 5_000]
+        for address in ["192.0.2.200", "192.0.2.201"] {
+            let own: Vec<str> = []
+            for line in lines {
+                if line.starts_with("${address}: ") { own.push(line.clone()) }
+            }
+            assert own.len() == 7
+            assert own[0] == "${address}: cannot connect to ${address}:2049: $words; the endpoint starts as down"
+            for position in 0..6u64 {
+                assert own[1 + position] == "${address}: cannot connect to ${address}:2049: $words; trying again in ${waits[position]} ms"
+            }
+        }
     }
 }
 
 test "a run against a server that never answers loses every probe at its deadline" {
     provide { World } {
-        let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("192.0.2.7")?, 2049)
-        let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
-        defer std.sys.Net.close_quiet(move listener)
         let before = std.sys.Clock.now()
-        run(options(["--count", "4", "--interval", "10", "--timeout", "25", "192.0.2.7"])?)?
+        provide { Servers(1, 4, 10 * MS) } {
+            run(options(["--count", "4", "--interval", "10", "--timeout", "25", "192.0.2.100"])?)?
+        }
 
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
         assert lines[0] == "nfspulse summary: NFSv3 over TCP, interval 10 ms, timeout 25 ms"
+        assert lines[3] == "192.0.2.100"
         assert lines[5] == "  null             4       4       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
         // 50 ms to the start, 30 ms to the last probe, 25 ms to its deadline.
-        assert std.sys.Clock.now() - before == 105_000_000
+        assert std.sys.Clock.now() - before == 105 * MS
+    }
+}
+
+test "a run that is refused for what it could need sends nothing and says why" {
+    provide { World } {
+        let addresses: Vec<str> = []
+        for number in 1..87u64 { addresses.push("192.0.2.$number") }
+        std.sys.DnsTable.set("many.example", addresses)
+        let asked = options(["--count", "10", "--interval", "1", "--timeout", "60000", "many.example"])?
+        let outcome = try { run(asked)?; "ran" } catch { failure => failure.message() }
+        assert outcome.starts_with("a probe every 1 ms with 60000 ms to be answered can leave 180007 calls unanswered at an endpoint")
+        assert outcome.ends_with("or at most 85 endpoints")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert std.sim.NetCtrl.open_socket_count() == 0
     }
 }

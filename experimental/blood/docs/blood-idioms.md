@@ -40,9 +40,12 @@ The compiler checks the list: a function that reads the clock without saying so 
 build. The program's `main` gets the machine's services by default. A test provides others:
 
 ```blood
-priv layer World = { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv }
+priv layer World = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+    nfspulse.watch.WatchedPoll, nfspulse.watch.WatchedClock,
+}
 
-test "a reply one nanosecond after the deadline is a lost probe" {
+test "a reply one nanosecond after the deadline does not change the loss" {
     provide { World } {
         ...
     }
@@ -118,6 +121,31 @@ priv fn converse(move fd: std.os.Fd, ...) -> Option<LinkLoss> needs { ... } {
 After that `defer`, the rest of the function borrows `fd` freely, and every way out closes
 it.
 
+A value that holds a socket is linear too, and so is a vector of such values. An endpoint
+of the reactor owns its connection in an enum, and the reactor owns its endpoints:
+
+```blood
+priv enum Link {
+    Down
+    Connecting { fd: std.os.Fd, give_up_ns: u64 }
+    Up { fd: std.os.Fd }
+}
+
+priv fn Endpoint.swap_link(mut e: Endpoint, mut poller: std.sys.Poller, move next: Link) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut e.link, move next)
+    match move old {
+        .Down => {},
+        .Connecting { fd, .. } => e.shut(mut poller, move fd),
+        .Up { fd } => e.shut(mut poller, move fd),
+    }
+}
+```
+
+There is one function through which a link changes, because the compiler refuses every
+other way of writing to `e.link`: an assignment would discard the socket that is there. The
+socket of the link before goes to `shut`, which takes it off the poller, closes it and
+raises the endpoint's connection number, and no path can forget any of the three.
+
 ### Views into reused buffers
 
 `[u8]` is a view: a borrowed run of bytes. The record assembler keeps one buffer for its
@@ -144,6 +172,27 @@ pub fn Schedule.new(timetable: Timetable, start_ns: u64) -> Schedule
 
 It is used for conditions that the caller already guarantees (an interval that the command
 line has bounded), not for input from outside, which gets a typed failure.
+
+A contract also guards a state that the program's own logic must never reach, where going on
+would be worse than stopping. The reactor's loop is paced by the wait of each turn, and the
+wait needs a moment to wait for. A turn that has endpoints with work ahead and no such
+moment would come back at once, and the loop would spin on a whole processor in silence:
+
+```blood
+pub fn Reactor.turn(mut r: Reactor, mut out: Vec<nfspulse.endpoint.Event>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    r.work(mut out)
+    a_moment_to_wait_for(r.wake_ns.is_some() || !r.has_something_ahead())
+    r.attend(mut out)
+}
+
+priv fn a_moment_to_wait_for(found: bool) requires found {}
+```
+
+The mutation check plants the defects that lead there (a wake-up time that forgets the next
+deadline, or the end of an attempt to connect), and the tests fail at this line at once
+instead of running into the test runner's time limit.
 
 ### Arithmetic traps, and that is wanted
 
@@ -300,6 +349,90 @@ Each of these cost a failed build or a failed test.
   began. A loop that is wrong about what it waits for spins there for ever; the tests'
   watchdog is for that ([decisions/0013](decisions/0013-liveness-watchdog.md)).
 
+**Linear values in structures (phase A1)**
+
+- Assigning to a place that holds a linear value is refused: `linear_not_consumed:
+  overwriting e.link would discard its unconsumed linear value`. Take the old value out with
+  `std.mem.replace(mut place, move next)` and consume it. Plain data that changes often (the
+  time of the next attempt to connect) is better kept beside the linear enum than inside it,
+  where every change would need a replace.
+- A vector of linear values is made with `Vec.new_linear<T>()` and filled with
+  `push_linear(move x)`. An element can be borrowed by index for a method call
+  (`v[i].send_due(...)`). The vector is consumed with
+  `Vec.drain_with(move v) { move x => x.close() }`.
+- `if x is .Some(v) { ... }` borrows `v`. To take a linear value out of an `Option` or a
+  `Result`, use `match move x { .Some(v) => ..., .None => {} }`; moving out of the borrowed
+  `v` is a `view_escapes` error.
+- A linear local must be consumed on every way out, `?` included. `defer value.close()`
+  right after it is made does that and leaves the value usable until then. Where the way
+  out needs the value itself (a socket to hand over or to close first), `try` the call and
+  `match` its result.
+- `let .Up { fd } = e.link else { return }` borrows the socket while the fields beside it
+  (`e.assembler`, `e.request`) are changed. The loan ends with the last use of `fd`.
+- A layer cannot hold a linear value in its state: the layer could not be discarded when
+  its `provide` ends. A test layer that must keep a simulated server's socket open lets go
+  of the descriptor with `std.os.into_raw(move fd)`, which consumes the value without
+  closing the socket. The simulated host is gone with the test.
+- `std.mem.size_of<T>()` gives the bytes of a value, and `std.perf.heap_bytes()` and
+  `std.perf.heap_allocs()` what the allocator has handed out so far. A test can hold a
+  capacity figure of a document to the program with them (`capacity_tests.blood`). For a
+  vector of 48-byte seats the allocator counted eight bytes more than the seats.
+- A constant cannot be a slice of strings (`priv const LINES: [str] = [...]` is a
+  `view_escapes` error). Use the lines where they are needed, or a function that returns a
+  `Vec<str>`.
+- A struct can be built from another with `Setup { staggered: false, ..setup(10, 200, 100) }`.
+
+**The network and the poller (phase A1)**
+
+- `std.sys.Net.connect_start(addr)` returns `std.os.TcpConnectStart`: `Connected { fd }` or
+  `InProgress { fd }`, in both cases a non-blocking socket, and on a failure no socket at
+  all. An attempt in progress is registered for `.Writable`; when the poller reports it,
+  `connect_finish(fd)` says whether the connection stands, and leaves the socket open
+  either way.
+- A poller token is a `u64` that the program chooses (`std.sys.Token { raw }`). Two values
+  are the library's: `WAKE_TOKEN` (the highest) and `WAKE_CHANNEL_TOKEN`. The kernel may
+  still deliver an event for a socket that was closed after the wait returned, and a new
+  socket can get the number of the closed one. The reactor's tokens therefore carry the
+  endpoint's position and a connection number that goes up with every socket the endpoint
+  closes, and an event with another number is dropped.
+- `std.sys.Stdio` has `eprintln` and `write_out`, and no `println`.
+- `std.sys.IoKind` has no case of its own for a refused connection. `message()` still gives
+  the C library's words, "Connection refused".
+
+**The simulated network, continued (phase A1)**
+
+- A simulated connection to an address where a socket listens is there at once
+  (`Connected`), and to one where nothing listens is refused at once. With
+  `std.sim.NetFaults { base_delay_ns }` set around `connect_start`, the attempt is
+  `InProgress` and ends after that delay.
+- The bytes of a simulated stream arrive in the order they were written, whatever delay
+  each write was given: a later write with a shorter delay does not overtake an earlier
+  one. A test of replies out of order must write them in the order they are to arrive.
+- Closing a simulated socket ends the connection at once for the other end, also when a
+  `shutdown_write` with a long delay came before.
+- `accept_nonblocking` fails when no connection waits; a test accepts after the program has
+  started its attempt, not before.
+- A layer can take numbers and enums as parameters (`Stall(from_ns: u64, until_ns: u64)`).
+  A `Poll` layer may add events of its own to what the wait reports.
+- A layer that wraps `std.sys.Clock.now` can move the simulated clock after giving a
+  reading, which puts a stall between two readings of one turn where neither a wait nor a
+  write is (`HeldAfterReading` in `prober_tests.blood`).
+- When two layers wrap the same function, the one provided nearest to the program is asked
+  first.
+- A layer can take a shared value as a parameter
+  (`CountedNet(traffic: std.sync.Shared<std.sync.Mutex<Traffic>>)` in `watch_tests.blood`),
+  and a function that holds a service can provide a layer around single calls of its own
+  (`provide { CountedNet(traffic) } { reactor.work(mut out) }`). Together they let a test
+  count what the program does to the network from outside the program. The shared value is
+  linear where it is made: `defer std.sync.Shared.release_mutex(move traffic)` right after.
+- The simulated network keeps no count of bytes that a test could read; a layer has to
+  count them.
+- `std.sys.Net.recv_upto` and `send_from` are the two calls every byte goes through, so a
+  layer that wraps them sees all traffic; one that fails a chosen read with
+  `std.sys.io_of(104, "")` (a reset), `std.sys.io_of(4, "")` (interrupted, which
+  `IoError.is_interrupted()` recognises) or `std.sys.IoError { kind: .WouldBlock, path: "" }`
+  tests what the program does with each (`FailedRead` in `prober_tests.blood`).
+
 **Types and values, continued**
 
 - `u64` has no `abs_diff`. Compare both ways round.
@@ -309,7 +442,13 @@ Each of these cost a failed build or a failed test.
   `Bytes` has no way to ask for its capacity.
 - `std.sys.IoError` has a `kind` (`.WouldBlock`, `.BrokenPipe`, `.TimedOut`, ...) whose
   `message()` is the C library's sentence without a number: `"Broken pipe"`,
-  `"Resource temporarily unavailable"`.
+  `"Resource temporarily unavailable"`. `IoKind` has no variant for an interrupted call;
+  `IoError.is_interrupted()` asks for it, and is true for `std.sys.io_of(4, "")`.
+- A struct can be built from another with a few fields changed:
+  `Setup { staggered: false, ..setup(10, 200, 5) }`.
+- An `assert` on a comparison of two numbers prints both (`3400000 != 3300000`). One on a
+  comparison of two vectors does not, so while a new test's expectation is being worked
+  out, compare the elements one by one.
 
 **The tools**
 
@@ -330,8 +469,13 @@ Each of these cost a failed build or a failed test.
 - **A service of our own for events or samples.** One caller and one consumer do not need an
   abstraction; a `Vec` passed by `mut` does the job in milestone 1. If milestone 2 gives the
   samples several consumers, a service is the natural form, and that is the time to add it.
-- **Tasks and channels.** They work (see `experiments/tasks_tests.blood`), and one connection
-  does not need them. Milestone 2 decides, with measurements.
+- **Tasks and channels.** They work (see `experiments/tasks_tests.blood`). Phase A1 put every
+  endpoint in one reactor on one thread. Its tests gave no reason to split it. Its
+  measurements gave one that a better machine has to confirm or dismiss: at 32,000 probes a
+  second, on two processors shared with the servers, the one thread fell behind where the
+  reference's threads mostly did not ([decisions/0008](decisions/0008-concurrency-model.md)).
+  Several reactors as tasks in one scope are the fallback recorded there. A writer task for
+  output that must not hold up the reactor is the other place they may be wanted (phase B3).
 - **`verify`'s model checking.** The state space of one connection is covered by the
   simulated scenarios and the random scripts. It becomes interesting for the reconnecting
   state machine of milestone 2.

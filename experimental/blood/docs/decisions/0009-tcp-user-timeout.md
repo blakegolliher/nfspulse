@@ -3,8 +3,7 @@
 State: the approach is **approved by the project owner**
 ([0012](0012-owner-decisions-for-beta.md), decision 5): Blood's native interface to the
 operating system where possible, and a narrowly scoped, documented foreign-call permission
-where not. Nothing of it is built: the program does not set the option yet and has no
-foreign code. Phase A2 implements it.
+where not. **Built in phase A2**, in `src/sockopt.blood`.
 
 ## Problem
 
@@ -40,8 +39,8 @@ crate (which the reference added for this option), with a test that reads the op
 
 ## Selected approach
 
-Proposed: alternative 3, isolated in one function of one file (`connection.blood`), which is
-the only place that names `std.os.Libc`:
+Alternative 3, isolated in one file, `src/sockopt.blood`, which is the only place that names
+`std.os.Libc`:
 
 ```blood
 /// Linux's TCP_USER_TIMEOUT (include/uapi/linux/tcp.h).
@@ -51,6 +50,16 @@ std.os.set_option(fd, std.os.IPPROTO_TCP, TCP_USER_TIMEOUT, timeout_ms)
 ```
 
 A failure to set the option is a failure to connect, as in the reference.
+
+The endpoint does not call it directly. It asks for a service of one function,
+`nfspulse.sockopt.UserTimeout`, which the program provides with the call above and the
+simulated tests with a layer that records what was asked for. So the foreign-call service
+reaches no signature but the one of that layer, and the tests of the reactor need no socket of
+the kernel's.
+
+The option is set on the RPC connection's socket as soon as there is one, which is before
+the server has answered unless it answers at once, and on nothing else: a handshake socket
+carries no data whose acknowledgement could be missing.
 
 ## Reasoning
 
@@ -66,16 +75,26 @@ line. The constant 18 is Linux's; the program is for Linux only, as the referenc
 
 ## Evidence
 
-`experiments/tcp.blood` sets the option this way and runs against the fake server. The
-experiment does not read the option back.
+Two things are to be shown, and each has its own test.
+
+*The option is set.* `src/sockopt_tests.blood` opens real sockets, sets the option and reads it
+back with `getsockopt`, for the shortest and the longest timeout, and checks that a socket
+that is no TCP socket is a failure. `src/reactor_a2_tests.blood`: every RPC connection is told,
+and no handshake socket is.
+
+*The option does what it is for.* `scripts/user-timeout-behaviour.py` runs the program against
+two servers on loopback and makes one vanish: a firewall rule drops what is sent to it, so its
+client hears neither an acknowledgement nor a reset. It needs root and is not part of
+`scripts/validate.sh`. On Linux 5.14, with a timeout of one second: a plain socket with the option is given up by
+the kernel after 1.45 s, and one without it is still open when the script stops watching after
+3 s. The program gave its connection up after 1.28 s, lost each of the 101 probes of the outage once, and was
+connected again 2 s after the rule was gone. The other server's 191 probes were all answered.
 
 ## Known limitations
 
-Not yet tested at the boundary. Milestone 2 must add: reading the option back
-(`getsockopt`), as the reference's test does; and a run against a peer that stops
-acknowledging, to see the connection fail after the timeout. Whether the simulated network
-can stand in for this was not examined; most likely it cannot, and the test needs a real
-socket.
+The kernel checks the limit when it retransmits, so a connection ends somewhat after the
+timeout and not at it. The simulated network knows nothing of the option. The behaviour was
+seen on one kernel, that of the development machine.
 
 ## Conditions to revisit
 

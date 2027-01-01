@@ -1,17 +1,36 @@
-/// Tests of `nfspulse.summary`. The expected figures are worked out by hand.
+/// Tests of `nfspulse.summary`. The expected figures are worked out by hand from the rules of
+/// the reference's statistics: a percentile is the value at its rank, to within the
+/// histogram's precision of a thousandth, and never above the highest value. That the rules
+/// are the reference's is shown by `statistics_vectors_tests.blood`, against its own code.
 namespace nfspulse.summary
 
 priv const MS: u64 = 1_000_000
+
+/// The timeout that the tallies of these tests are made for.
+priv const TIMEOUT_NS: u64 = 2_000 * MS
 
 priv fn answered(latency_ns: u64) -> nfspulse.prober.Sample {
     nfspulse.prober.Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome: .Answered { latency_ns } }
 }
 
+priv fn lost() -> nfspulse.prober.Sample {
+    nfspulse.prober.Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome: .Lost }
+}
+
 /// A tally of answered probes with these latencies in milliseconds.
 priv fn tally_of_ms(latencies_ms: [u64]) -> Tally {
-    let samples: Vec<nfspulse.prober.Sample> = []
-    for latency in latencies_ms { samples.push(answered(latency * MS)) }
-    Tally.of(samples)
+    let tally = Tally.new(TIMEOUT_NS)
+    for latency in latencies_ms { tally.record(answered(latency * MS)) }
+    tally
+}
+
+/// A tally of handshakes that were answered with these latencies in nanoseconds.
+priv fn handshakes_of(latencies_ns: [u64]) -> Tally {
+    let tally = Tally.new(TIMEOUT_NS)
+    for latency_ns in latencies_ns {
+        tally.record_handshake(nfspulse.handshake.Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome: .Answered { latency_ns } })
+    }
+    tally
 }
 
 test "every outcome is counted once, and a loss is in no latency" {
@@ -23,7 +42,7 @@ test "every outcome is counted once, and a loss is in no latency" {
         nfspulse.prober.Sample { slot: 3, scheduled_ns: 0, sent_late: true, outcome: .Answered { latency_ns: 1 * MS } },
         nfspulse.prober.Sample { slot: 4, scheduled_ns: 0, sent_late: false, outcome: .ErrorReply { why: refused } },
     ]
-    let t = Tally.of(samples)
+    let t = Tally.of(samples, TIMEOUT_NS)
     assert t.probes == 5
     assert t.answered() == 2
     assert t.lost == 2
@@ -34,39 +53,74 @@ test "every outcome is counted once, and a loss is in no latency" {
     assert t.slowest() == .Some(3 * MS)
 }
 
+test "a handshake is counted like a probe, and a refusal where the error replies are" {
+    let t = Tally.new(TIMEOUT_NS)
+    t.record_handshake(nfspulse.handshake.Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome: .Answered { latency_ns: 250_000 } })
+    t.record_handshake(nfspulse.handshake.Sample { slot: 1, scheduled_ns: 0, sent_late: true, outcome: .Lost })
+    t.record_handshake(nfspulse.handshake.Sample { slot: 2, scheduled_ns: 0, sent_late: false, outcome: .Refused })
+    t.record_handshake(nfspulse.handshake.Sample { slot: 3, scheduled_ns: 0, sent_late: true, outcome: .Answered { latency_ns: 310_000 } })
+    assert t.probes == 4
+    assert t.answered() == 2
+    assert t.lost == 1
+    assert t.error_replies == 1
+    assert t.late_sends == 2
+    // A refusal has no latency, and a loss has none.
+    assert t.fastest() == .Some(250_000)
+    assert t.slowest() == .Some(310_000)
+}
+
 test "without an answer there is no latency of any kind" {
-    let samples: Vec<nfspulse.prober.Sample> = [nfspulse.prober.Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome: .Lost }]
-    let t = Tally.of(samples)
+    let samples: Vec<nfspulse.prober.Sample> = [lost()]
+    let t = Tally.of(samples, TIMEOUT_NS)
     assert t.fastest() == .None
     assert t.slowest() == .None
     assert t.percentile(500) == .None
     assert t.percentile(990) == .None
+    assert t.median() == .None
 }
 
-test "a percentile is the value at its rank, counted from one and rounded up" {
+test "a percentile is the value at its rank, counted from one and rounded up, to within a thousandth" {
     // 1 ms to 100 ms, given out of order.
     let latencies: Vec<u64> = []
     for n in 0..100 { latencies.push(1 + (n * 37) % 100) }
     let t = tally_of_ms(latencies)
-    assert t.percentile(500) == .Some(50 * MS)
-    assert t.percentile(900) == .Some(90 * MS)
-    assert t.percentile(990) == .Some(99 * MS)
-    // ceil(100 * 0.999) = 100.
+    // Rank 50 is 50 ms. The histogram holds it in a bucket of 32,768 ns, and gives the
+    // bucket's upper edge, 1526 * 32,768 - 1.
+    assert t.percentile(500) == .Some(50_003_967)
+    // Ranks 90 and 99: buckets of 65,536 ns.
+    assert t.percentile(900) == .Some(90_046_463)
+    assert t.percentile(990) == .Some(99_024_895)
+    // ceil(100 * 0.999) = 100, the highest: the edge of its bucket lies above it, and no
+    // percentile is above the slowest answer.
     assert t.percentile(999) == .Some(100 * MS)
     assert t.percentile(1000) == .Some(100 * MS)
-    assert t.percentile(0) == .Some(1 * MS)
     assert t.fastest() == .Some(1 * MS)
     assert t.slowest() == .Some(100 * MS)
+    // No figure is off by more than a thousandth.
+    assert 50_003_967 - 50 * MS < 50 * MS / 1_000
 }
 
 test "the median of two values is the lower, and of three the middle" {
-    assert tally_of_ms([7, 5]).percentile(500) == .Some(5 * MS)
-    assert tally_of_ms([9, 5, 7]).percentile(500) == .Some(7 * MS)
+    // 5 ms is in a bucket of 4,096 ns that ends at 5,001,215; 7 ms in one that ends at
+    // 7,000,063, which is above the highest of its list.
+    assert tally_of_ms([7, 5]).percentile(500) == .Some(5_001_215)
+    assert tally_of_ms([9, 5, 7]).percentile(500) == .Some(7_000_063)
+    assert tally_of_ms([7, 5]).percentile(990) == .Some(7 * MS)
     assert tally_of_ms([4]).percentile(500) == .Some(4 * MS)
     assert tally_of_ms([4]).percentile(990) == .Some(4 * MS)
     // ceil(3 * 0.9) = 3 and ceil(10 * 0.9) = 9.
     assert tally_of_ms([1, 2, 3]).percentile(900) == .Some(3 * MS)
-    assert tally_of_ms([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).percentile(900) == .Some(9 * MS)
+    assert tally_of_ms([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).percentile(900) == .Some(9_003_007)
+    assert tally_of_ms([9, 5, 7]).median() == .Some(7_000_063)
+}
+
+test "a latency below two microseconds is kept to the nanosecond" {
+    let t = Tally.new(TIMEOUT_NS)
+    for latency_ns in [1_999u64, 3, 2_047, 700] { t.record(answered(latency_ns)) }
+    assert t.percentile(500) == .Some(700)
+    assert t.percentile(750) == .Some(1_999)
+    assert t.percentile(1000) == .Some(2_047)
+    assert t.fastest() == .Some(3)
 }
 
 test "a latency prints in milliseconds with three decimals" {
@@ -76,12 +130,14 @@ test "a latency prints in milliseconds with three decimals" {
     assert milliseconds(.Some(45_000)) == "0.045"
     assert milliseconds(.Some(1_234_567)) == "1.235"
     assert milliseconds(.Some(60_000 * MS)) == "60000.000"
-    // Rounded to the nearest microsecond, a half going up.
     assert milliseconds(.Some(499)) == "0.000"
-    assert milliseconds(.Some(500)) == "0.001"
+    assert milliseconds(.Some(501)) == "0.001"
     assert milliseconds(.Some(999_499)) == "0.999"
-    assert milliseconds(.Some(999_500)) == "1.000"
+    assert milliseconds(.Some(999_501)) == "1.000"
     assert milliseconds(.None) == "n/a"
+    // A latency that ends in exactly half a microsecond goes the way its nearest
+    // floating-point number lies, as in the reference; `statistics_vectors_tests.blood` has
+    // what the reference prints for a hundred of them.
 }
 
 test "the heading is the reference's, column for column" {
@@ -89,106 +145,145 @@ test "the heading is the reference's, column for column" {
 }
 
 test "a row lines up under the heading" {
-    // Twenty probes: 18 answered between 0.130 ms and 0.482 ms, one lost, one refused.
+    // Twenty-one probes: 19 answered between 0.130 ms and 0.482 ms, one lost, one refused.
     let samples: Vec<nfspulse.prober.Sample> = []
     for n in 0..18 { samples.push(answered(130_000 + n * 20_000)) }
     samples.push(answered(482_000))
     samples.push(nfspulse.prober.Sample { slot: 0, scheduled_ns: 0, sent_late: true, outcome: .Lost })
     samples.push(nfspulse.prober.Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome: .ErrorReply { why: .Rejected { why: .SystemError } } })
-    let t = Tally.of(samples)
+    let t = Tally.of(samples, TIMEOUT_NS)
     // 19 answers: 0.130, 0.150, ..., 0.470, and 0.482. The median is the 10th (0.310), the 90th
-    // percentile the 18th (0.470), the 99th the 19th (0.482).
+    // percentile the 18th (0.470), the 99th the 19th (0.482). At these sizes a bucket is 256 ns
+    // wide, which the three decimals do not show.
     let expected = "  null            21       1       1       1     0.130     0.310     0.470     0.482       n/a     0.482"
     assert row("null", t) == expected
     assert row("null", t).len() == heading().len()
+    assert row("handshake", t).len() == heading().len()
 }
 
 test "a row without answers shows n/a in every latency" {
     let samples: Vec<nfspulse.prober.Sample> = []
-    for _ in 0..3 { samples.push(nfspulse.prober.Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome: .Lost }) }
-    assert row("null", Tally.of(samples)) == "  null             3       3       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
+    for _ in 0..3 { samples.push(lost()) }
+    assert row("null", Tally.of(samples, TIMEOUT_NS)) == "  null             3       3       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
 }
 
 test "the 99.9th percentile appears from ten thousand answers on" {
-    let below: Vec<nfspulse.prober.Sample> = []
-    for n in 0..9_999 { below.push(answered((n + 1) * 1_000)) }
-    assert row("null", Tally.of(below)).contains("       n/a")
-    let enough: Vec<nfspulse.prober.Sample> = []
-    for n in 0..10_000 { enough.push(answered((n + 1) * 1_000)) }
-    // Latencies of 0.001 ms to 10.000 ms. ceil(10000 * 0.999) = 9990, which is 9.990 ms.
-    assert row("null", Tally.of(enough)) == "  null         10000       0       0       0     0.001     5.000     9.000     9.900     9.990    10.000"
+    let below = Tally.new(TIMEOUT_NS)
+    for n in 0..9_999u64 { below.record(answered((n + 1) * 1_000)) }
+    assert row("null", below).contains("       n/a")
+    let enough = Tally.new(TIMEOUT_NS)
+    for n in 0..10_000u64 { enough.record(answered((n + 1) * 1_000)) }
+    // Latencies of 0.001 ms to 10.000 ms. Ranks 5,000, 9,000 and 9,900 are 5 ms, 9 ms and
+    // 9.9 ms, shown by the upper edges of their buckets: 5,001,215, 9,003,007 and 9,904,127.
+    // The 99.9th percentile is at rank 9,991 and not 9,990: the reference works out the rank
+    // with floating-point numbers, and 0.999 as such a number is a little above 0.999, so
+    // that 10,000 times it is a little above 9,990. Rank 9,991 is 9.991 ms, in the bucket
+    // that ends at 9,994,239.
+    assert row("null", enough) == "  null         10000       0       0       0     0.001     5.001     9.003     9.904     9.994    10.000"
 }
 
 test "a count too long for its column is printed in full" {
-    let t = Tally { probes: 1_234_567_890, lost: 1_234_567_890, error_replies: 0, late_sends: 0, latencies: [] }
+    let t = Tally.new(TIMEOUT_NS)
+    t.probes = 1_234_567_890
+    t.lost = 1_234_567_890
     assert row("null", t).starts_with("  null      12345678901234567890       0       0")
 }
 
-test "the summary names the run, the endpoint and what this build leaves out" {
-    let text = render(10, 2000, [Part { label: "nfs1 (192.0.2.7)", null: tally_of_ms([1, 2, 3]) }])
+test "the layers are the handshake's median and what the null median adds to it" {
+    assert layers_of(.Some(300_000), .Some(700_000)) == Layers { network: .Some(300_000), rpc: .Some(400_000) }
+    // Noise can put the handshake's median above NULL's. The network layer is then the whole,
+    // and the RPC layer nothing: never a negative time.
+    assert layers_of(.Some(700_000), .Some(300_000)) == Layers { network: .Some(300_000), rpc: .Some(0) }
+    // A layer that rests on a probe without a median is unknown, and not zero.
+    assert layers_of(.None, .Some(700_000)) == Layers { network: .None, rpc: .None }
+    assert layers_of(.Some(300_000), .None) == Layers { network: .Some(300_000), rpc: .None }
+    assert layers_of(.None, .None) == Layers { network: .None, rpc: .None }
+    assert layers_row(layers_of(.Some(300_000), .Some(700_000))) == "  layers    network 0.300   rpc 0.400"
+    assert layers_row(layers_of(.None, .Some(700_000))) == "  layers    network n/a   rpc n/a"
+}
+
+test "the summary is the reference's: the run, and for each endpoint its label, the two rows and the layers" {
+    let text = render(10, 2000, [Part { label: "nfs1 (192.0.2.7)", handshake: handshakes_of([300_000, 340_000]), null: tally_of_ms([1, 2, 3]) }])
     let lines = text.split("\n")
     assert lines[0] == "nfspulse summary: NFSv3 over TCP, interval 10 ms, timeout 2000 ms"
-    assert lines[1].contains("Experimental Blood build")
-    assert lines[2] == ""
-    assert lines[3] == "nfs1 (192.0.2.7)"
-    assert lines[4] == heading()
-    assert lines[5] == "  null             3       0       0       0     1.000     2.000     3.000     3.000       n/a     3.000"
-    assert lines[6] == ""
-    assert lines[7] == "Latencies are in milliseconds and cover answered probes only."
-    assert text.contains("no handshake probe yet")
-    assert text.ends_with("histogram.\n")
+    assert lines[1] == ""
+    assert lines[2] == "nfs1 (192.0.2.7)"
+    assert lines[3] == heading()
+    // The median of two is the lower, 0.300 ms, and of three the middle, 2 ms, which its
+    // bucket shows as 2.001.
+    assert lines[4] == "  handshake        2       0       0       0     0.300     0.300     0.340     0.340       n/a     0.340"
+    assert lines[5] == "  null             3       0       0       0     1.000     2.001     3.000     3.000       n/a     3.000"
+    // 2,000,895 less 300,031: the two medians as the histogram has them.
+    assert lines[6] == "  layers    network 0.300   rpc 1.701"
+    assert lines[7] == ""
+    assert lines[8] == "Latencies are in milliseconds and cover answered probes only."
+    assert lines[9] == "'late' counts probes sent more than 1 ms behind schedule, which means the"
+    assert lines[10] == "client was short of CPU. A probe further behind than the timeout is not"
+    assert lines[11] == "sent: it counts as lost and as late."
+    assert lines[12] == "Layers are estimates: network is the handshake's median (p50), rpc is what"
+    assert lines[13] == "the null median adds to it, and metadata is what the getattr median adds to"
+    assert lines[14] == "that."
+    assert lines[15] == ""
+    assert lines.len() == 16
 }
 
 test "every endpoint has its table, in the order given, with a blank line before each" {
-    // The shape of the reference's summary: a title, and for each endpoint a blank line, its
-    // label, the heading and its rows. Then a blank line and the explanation.
     let text = render(100, 2000, [
-        Part { label: "192.0.2.7", null: tally_of_ms([1, 2, 3]) },
-        Part { label: "nfs2.example (192.0.2.8)", null: tally_of_ms([]) },
-        Part { label: "2001:db8::7", null: tally_of_ms([5]) },
+        Part { label: "192.0.2.7", handshake: handshakes_of([200_000]), null: tally_of_ms([1, 2, 3]) },
+        Part { label: "nfs2.example (192.0.2.8)", handshake: handshakes_of([]), null: tally_of_ms([]) },
+        Part { label: "2001:db8::7", handshake: handshakes_of([]), null: tally_of_ms([5]) },
     ])
     let lines = text.split("\n")
-    assert lines[2] == ""
-    assert lines[3] == "192.0.2.7"
-    assert lines[4] == heading()
+    assert lines[1] == ""
+    assert lines[2] == "192.0.2.7"
+    assert lines[3] == heading()
+    assert lines[4].starts_with("  handshake        1       0")
     assert lines[5].starts_with("  null             3       0")
-    assert lines[6] == ""
-    assert lines[7] == "nfs2.example (192.0.2.8)"
-    assert lines[8] == heading()
-    assert lines[9] == "  null             0       0       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
-    assert lines[10] == ""
-    assert lines[11] == "2001:db8::7"
-    assert lines[12] == heading()
-    assert lines[13].starts_with("  null             1       0")
-    assert lines[14] == ""
-    assert lines[15].starts_with("Latencies are in milliseconds")
-    // Six lines of explanation, and the text ends with the end of the last one.
-    assert lines.len() == 22
-    assert lines[21] == ""
+    assert lines[6].starts_with("  layers    network 0.200   rpc ")
+    assert lines[7] == ""
+    assert lines[8] == "nfs2.example (192.0.2.8)"
+    assert lines[9] == heading()
+    assert lines[10] == "  handshake        0       0       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
+    assert lines[11] == "  null             0       0       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
+    assert lines[12] == "  layers    network n/a   rpc n/a"
+    assert lines[13] == ""
+    assert lines[14] == "2001:db8::7"
+    assert lines[15] == heading()
+    assert lines[16].starts_with("  handshake        0       0")
+    assert lines[17].starts_with("  null             1       0")
+    // Without a handshake's median nothing is known of either layer.
+    assert lines[18] == "  layers    network n/a   rpc n/a"
+    assert lines[19] == ""
+    assert lines[20].starts_with("Latencies are in milliseconds")
+    // Seven lines of explanation, and the text ends with the end of the last one.
+    assert lines.len() == 28
+    assert lines[27] == ""
 }
 
 test "no line of the explanation is longer than 80 columns" {
     let text = render(100, 2000, [])
     let lines = text.split("\n")
-    for position in 3..lines.len() { assert lines[position].len() <= 80 }
+    for position in 2..lines.len() { assert lines[position].len() <= 80 }
 }
 
-test "samples counted one by one come to the same as samples counted together, whatever their order" {
-    let counting = Counting.new()
-    let samples: Vec<nfspulse.prober.Sample> = []
-    for latency_ms in [9u64, 2, 7, 2, 5] {
-        counting.record(answered(latency_ms * MS))
-        samples.push(answered(latency_ms * MS))
+test "a tally takes the same memory after a million probes as after the first thousand" {
+    // Latencies of one healthy server: 200 to 900 microseconds, and now and then 30 ms.
+    let t = Tally.new(TIMEOUT_NS)
+    let state = 7u64
+    for n in 0..1_000u64 {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+        t.record(answered(if n % 97 == 0 { 30 * MS } else { 200_000 + (state >> 40) % 700_000 }))
     }
-    let lost = nfspulse.prober.Sample { slot: 5, scheduled_ns: 0, sent_late: true, outcome: .Lost }
-    counting.record(lost)
-    samples.push(lost)
-    assert counting.probes() == 6
-    let one_by_one = counting.tally()
-    assert row("null", one_by_one) == row("null", Tally.of(samples))
-    assert one_by_one.fastest() == .Some(2 * MS)
-    assert one_by_one.percentile(500) == .Some(5 * MS)
-    assert one_by_one.slowest() == .Some(9 * MS)
-    assert one_by_one.lost == 1
-    assert one_by_one.late_sends == 1
+    let after_a_thousand = t.bytes()
+    for n in 1_000..1_000_000u64 {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+        t.record(answered(if n % 97 == 0 { 30 * MS } else { 200_000 + (state >> 40) % 700_000 }))
+    }
+    assert t.probes == 1_000_000
+    assert t.answered() == 1_000_000
+    assert t.bytes() == after_a_thousand
+    // Four pieces of 8 KiB: the usual latencies lie between 2^17 and 2^20, which is three
+    // powers of two, and 30 ms is in a fourth. And the tables that name the 22 pieces.
+    assert t.bytes() == 4 * 8 * 1024 + 22 * 32
+    assert t.bytes() <= nfspulse.histogram.most_bytes(TIMEOUT_NS)
 }

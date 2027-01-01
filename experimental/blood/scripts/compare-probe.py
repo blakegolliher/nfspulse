@@ -16,18 +16,30 @@ Beside the statistics there is a check of the slots one by one (`shifted_slots`)
 was left out and made up for later leaves the totals, the middle values and the shares as they
 were, and shows only in which slots the calls arrived.
 
-    scripts/compare-probe.py [--runs N] [--strict] [REFERENCE [BLOOD [FAKENFS]]]
+    scripts/compare-probe.py [--runs N] [--accounting | --strict] [REFERENCE [BLOOD [FAKENFS]]]
     scripts/compare-probe.py --self-test
 
-Exit status 0 if every check passed, 1 if not.
+Exit status 0 if every check that counts passed, 1 if not.
 
-There are two sets of timing checks. The ordinary ones use statistics that one delayed wake-up
-cannot move (a median, a share of the calls), so they hold on a machine that is doing other
-work, for a correct program. The strict ones use single measurements (the one span from the
-first call to the last, the highest latency, the latest call): they are sharper, and they fail
-for a correct program whenever the machine held it up once. Without --strict the strict checks
-are run and shown as notes, and counted apart for each program; with --strict they count. Use
---strict on a machine that is otherwise idle.
+There are three kinds of checks, and the options say which of them count:
+
+  * Exact ones: exit statuses, how many probes were reported and what became of them, how
+    many calls the server saw and with which credential. They say nothing about when anything
+    happened, so they hold however the machine schedules the programs. They always count.
+  * Timing checks on statistics that one delayed wake-up cannot move (a median, a share of
+    the calls). For a correct program they hold on a machine that is doing other work, but
+    not on one that is overloaded. They count unless --accounting is given.
+  * Strict timing checks on single measurements (the one span from the first call to the
+    last, the highest latency, the latest call). They are sharper, and they fail for a correct
+    program whenever the machine held it up once. They count with --strict only. One of them
+    is the limit of 5 ms on the highest latency of replies that a server gives at once.
+
+A check that does not count is run all the same and shown as a note, and the notes that did
+not hold are counted apart for each program.
+
+--accounting is for the correctness suite (scripts/validate.sh), which must pass whatever else
+the machine is doing. --strict is for the performance suite (scripts/validate-performance.sh),
+on a machine that is otherwise idle.
 
 --self-test runs the timetable checks on made-up arrival times with known defects (a slot left
 out, a drifting interval, a client that waits for each reply) and says whether each was judged
@@ -71,6 +83,13 @@ DRIFT_TOLERANCE_MS = 1.0
 # sends more than 1 ms late, and a few per cent more than 3 ms.
 ON_TIME_MS = 3.0
 ON_TIME_SHARE = 0.85
+# The highest latency of a run in which every second reply comes at once and the others after
+# the timeout: only the quick ones count. 5 ms is many times what a reply on loopback takes,
+# and far below the timeout of that run. It is one measurement, the worst of fifty, so it is a
+# strict check: see the three kinds of checks at the top.
+QUICK_REPLY_LIMIT_MS = 5.0
+# The timeout of that run, which no latency that counts can be above.
+HALF_LOST_TIMEOUT_MS = 100.0
 # The share does not see a slip within the last 15 % of a run, nor a jump ahead within the
 # first 15 %. So the most punctual of the first few calls, and of the last few, must be on time
 # as well. That leaves a slip within the last four calls unseen, and only a stall of more than
@@ -262,29 +281,42 @@ def one_run(program, fakenfs, server_arguments, client_arguments):
 
 
 class Report:
-    def __init__(self, strict):
-        self.strict = strict
+    """`mode` is "accounting", "ordinary" or "strict": which kinds of checks count."""
+
+    def __init__(self, mode):
+        self.mode = mode
         self.failures = 0
         self.checks = 0
-        # Strict checks that were run as notes, and how many of them did not hold, by program.
-        self.notes = {"reference": 0, "Blood": 0}
-        self.notes_not_held = {"reference": 0, "Blood": 0}
+        # Checks that were run as notes, and how many of them did not hold, by kind and program.
+        self.notes = {kind: {"reference": 0, "Blood": 0, "both": 0} for kind in ("timing", "strict")}
+        self.notes_not_held = {kind: {"reference": 0, "Blood": 0, "both": 0} for kind in ("timing", "strict")}
 
     def check(self, passed, text):
+        """An exact check: it always counts."""
         self.checks += 1
         if not passed:
             self.failures += 1
         print(f"    {'ok  ' if passed else 'FAIL'}  {text}")
 
+    def note(self, kind, passed, text, who):
+        self.notes[kind][who] += 1
+        if not passed:
+            self.notes_not_held[kind][who] += 1
+        print(f"    note  {text} ({kind}: {'holds' if passed else 'does not hold'})")
+
+    def timed(self, passed, text, who="both"):
+        """A timing check on a statistic: it counts unless only the accounting does."""
+        if self.mode == "accounting":
+            self.note("timing", passed, text, who)
+        else:
+            self.check(passed, text)
+
     def strict_check(self, passed, text, who):
         """A check on a single measurement: counted with --strict, shown as a note without."""
-        if self.strict:
+        if self.mode == "strict":
             self.check(passed, f"{who} {text} (strict)")
-            return
-        self.notes[who] += 1
-        if not passed:
-            self.notes_not_held[who] += 1
-        print(f"    note  {who} {text} (strict: {'holds' if passed else 'does not hold'})")
+        else:
+            self.note("strict", passed, f"{who} {text}", who)
 
     def same(self, what, reference, blood):
         self.check(reference == blood, f"{what}: reference {reference}, Blood {blood}")
@@ -292,12 +324,17 @@ class Report:
     def near(self, what, value, target, tolerance, who):
         passed = value is not None and abs(value - target) <= tolerance
         shown = "none" if value is None else f"{value:.3f}"
-        self.check(passed, f"{who} {what}: {shown} ms, expected {target:.3f} +/- {tolerance} ms")
+        self.timed(passed, f"{who} {what}: {shown} ms, expected {target:.3f} +/- {tolerance} ms", who)
 
     def within(self, what, value, low, high, who):
         passed = value is not None and low <= value <= high
         shown = "none" if value is None else f"{value:.3f}"
-        self.check(passed, f"{who} {what}: {shown} ms, expected {low:.3f} to {high:.3f} ms")
+        self.timed(passed, f"{who} {what}: {shown} ms, expected {low:.3f} to {high:.3f} ms", who)
+
+    def strict_within(self, what, value, low, high, who):
+        passed = value is not None and low <= value <= high
+        shown = "none" if value is None else f"{value:.3f}"
+        self.strict_check(passed, f"{what}: {shown} ms, expected {low:.3f} to {high:.3f} ms", who)
 
 
 def both(report, results, check):
@@ -319,8 +356,9 @@ def counts_agree(report, r, count, lost):
 def schedule_holds(report, r, count):
     for who in ("reference", "Blood"):
         ordinary, strict = timetable_verdicts(r[who]["arrivals"], count)
+        # How many calls arrived is exact, and `counts_agree` has it. When they arrived is not.
         for passed, text in ordinary:
-            report.check(passed, f"{who} {text}")
+            report.timed(passed, f"{who} {text}", who)
         for passed, text in strict:
             report.strict_check(passed, text, who)
 
@@ -329,7 +367,7 @@ def scenario_fast(report, r):
     counts_agree(report, r, 200, 0)
     schedule_holds(report, r, 200)
     difference = abs(r["reference"]["p50"] - r["Blood"]["p50"])
-    report.check(difference <= MEDIAN_DIFFERENCE_TOLERANCE_MS,
+    report.timed(difference <= MEDIAN_DIFFERENCE_TOLERANCE_MS,
                  f"middle latencies {r['reference']['p50']:.3f} and {r['Blood']['p50']:.3f} ms differ by {difference:.3f} ms, at most {MEDIAN_DIFFERENCE_TOLERANCE_MS} allowed")
 
 
@@ -370,7 +408,14 @@ def scenario_half_lost(report, r):
     counts_agree(report, r, 100, 50)
     schedule_holds(report, r, 100)
     for who in ("reference", "Blood"):
-        report.within("highest latency (only quick replies count)", r[who]["max"], 0.0, 5.0, who)
+        # One measurement, the highest of fifty, so a strict check: a machine that holds the
+        # program up once for 5 ms fails it. The limit is the one this check always had.
+        report.strict_within("highest latency (only quick replies count)", r[who]["max"], 0.0, QUICK_REPLY_LIMIT_MS, who)
+        # What holds on any machine: no reply that counted took as long as the timeout.
+        # The reference reports the upper edge of a histogram bucket, which can be that much
+        # above the latency itself.
+        report.check(r[who]["max"] is not None and r[who]["max"] <= HALF_LOST_TIMEOUT_MS * (1 + HISTOGRAM_WIDTH),
+                     f"{who} highest latency {r[who]['max']} ms, and no answered probe can have taken longer than the timeout of {HALF_LOST_TIMEOUT_MS} ms")
 
 
 def scenario_stall(report, r):
@@ -379,10 +424,10 @@ def scenario_stall(report, r):
         report.check(x["status"] == 0 and x["probes"] == 150 and x["errors"] == 0 and x["null_calls"] == 150,
                      f"{who}: status {x['status']}, probes {x['probes']}, errors {x['errors']}, NULL calls at the server {x['null_calls']}; expected 0, 150, 0, 150")
         # 400 ms without a reply and a timeout of 200 ms: the probes of the first 200 ms are lost.
-        report.check(abs(x["lost"] - 20) <= STALL_LOSS_TOLERANCE, f"{who} lost {x['lost']} probes, expected 20 +/- {STALL_LOSS_TOLERANCE}")
+        report.timed(abs(x["lost"] - 20) <= STALL_LOSS_TOLERANCE, f"{who} lost {x['lost']} probes, expected 20 +/- {STALL_LOSS_TOLERANCE}", who)
         report.within("highest latency (the first probe that was answered after the stall)", x["max"], 180.0, 200.0 * (1 + HISTOGRAM_WIDTH), who)
     schedule_holds(report, r, 150)
-    report.check(abs(r["reference"]["lost"] - r["Blood"]["lost"]) <= STALL_LOSS_TOLERANCE,
+    report.timed(abs(r["reference"]["lost"] - r["Blood"]["lost"]) <= STALL_LOSS_TOLERANCE,
                  f"lost probes: reference {r['reference']['lost']}, Blood {r['Blood']['lost']}, at most {STALL_LOSS_TOLERANCE} apart")
 
 
@@ -404,16 +449,19 @@ def scenario_server_closes(report, r):
         x = r[who]
         report.check((x["status"], x["probes"], x["errors"]) == (0, 50, 0),
                      f"{who}: status {x['status']}, probes {x['probes']}, errors {x['errors']}; expected 0, 50, 0")
-        report.check(abs(x["lost"] - 40) <= CLOSE_LOSS_TOLERANCE, f"{who} lost {x['lost']} probes, expected 40 +/- {CLOSE_LOSS_TOLERANCE}")
+        report.timed(abs(x["lost"] - 40) <= CLOSE_LOSS_TOLERANCE, f"{who} lost {x['lost']} probes, expected 40 +/- {CLOSE_LOSS_TOLERANCE}", who)
         report.check(x["null_calls"] == x["probes"] - x["lost"],
                      f"{who}: the server saw {x['null_calls']} NULL calls, and {x['probes'] - x['lost']} probes were answered; every call that was sent was answered")
-        report.check(x["null_connections"] == 2, f"{who}: NULL calls arrived on {x['null_connections']} connections, expected 2")
+        # Two connections and two closes when the waits of 250 ms fall where the comment above
+        # says, which a machine that holds the program up can move.
+        report.timed(x["null_connections"] == 2, f"{who}: NULL calls arrived on {x['null_connections']} connections, expected 2", who)
         said = x["stderr"].count(note)
-        report.check(said == 2, f"{who} says {said} times on standard error that the server closed the connection and that it reconnects in 250 ms; expected 2")
+        report.timed(said == 2, f"{who} says {said} times on standard error that the server closed the connection and that it reconnects in 250 ms; expected 2", who)
+        report.check(said >= 1 and x["null_connections"] >= 2, f"{who} says at least once that the server closed the connection ({said}), and went on with another ({x['null_connections']} connections carried NULL calls)")
         arrivals = x["arrivals"]
         pause = arrivals[5] - arrivals[4] if len(arrivals) > 5 else None
         report.within("from the last call of the first connection to the first of the second", pause, 250.0, 260.0 + ON_TIME_MS, who)
-    report.check(abs(r["reference"]["lost"] - r["Blood"]["lost"]) <= CLOSE_LOSS_TOLERANCE,
+    report.timed(abs(r["reference"]["lost"] - r["Blood"]["lost"]) <= CLOSE_LOSS_TOLERANCE,
                  f"lost probes: reference {r['reference']['lost']}, Blood {r['Blood']['lost']}, at most {CLOSE_LOSS_TOLERANCE} apart")
 
 
@@ -542,10 +590,10 @@ def main():
     if arguments == ["--self-test"]:
         return 0 if self_test() else 1
     runs = 1
-    strict = False
-    while arguments[:1] in (["--runs"], ["--strict"]):
-        if arguments[0] == "--strict":
-            strict = True
+    mode = "ordinary"
+    while arguments[:1] in (["--runs"], ["--strict"], ["--accounting"]):
+        if arguments[0] in ("--strict", "--accounting"):
+            mode = arguments[0][2:]
             arguments = arguments[1:]
         else:
             runs = int(arguments[1])
@@ -560,7 +608,7 @@ def main():
             print(f"{program} is not there; build it first (see README.md)", file=sys.stderr)
             return 1
 
-    report = Report(strict)
+    report = Report(mode)
     for run in range(runs):
         if runs > 1:
             print(f"===== run {run + 1} of {runs} =====")
@@ -575,10 +623,12 @@ def main():
                       f" | server: {x['null_calls']} NULL calls, gap {f(x['gap_median'])} (off by p99 {f(x['gap_off_p99'])}, max {f(x['gap_off_max'])}), latest {f(x['late_max'])} behind, span {f(x['span'])}, {x['connections']} connections")
             check(report, results)
 
-    print(f"\n{report.checks} checks, {report.failures} failed")
-    if not strict:
-        print("strict checks, run as notes: "
-              + "; ".join(f"{who}: {report.notes_not_held[who]} of {report.notes[who]} did not hold" for who in ("reference", "Blood")))
+    counted = {"accounting": "the exact checks", "ordinary": "the exact checks and the timing checks", "strict": "every check"}[mode]
+    print(f"\n{counted} counted: {report.checks} checks, {report.failures} failed")
+    for kind in ("timing", "strict"):
+        if sum(report.notes[kind].values()):
+            print(f"{kind} checks, run as notes: "
+                  + "; ".join(f"{who}: {report.notes_not_held[kind][who]} of {report.notes[kind][who]} did not hold" for who in ("reference", "Blood", "both") if report.notes[kind][who]))
     return 1 if report.failures else 0
 
 

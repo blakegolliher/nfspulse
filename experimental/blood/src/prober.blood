@@ -154,38 +154,44 @@ pub fn LinkLoss.message(l: LinkLoss) -> str {
 /// what the reference reports for as long as a server stays down.
 ///
 /// The XIDs of the calls count up from `first_xid`.
+///
+/// This fails when the loop itself cannot go on (`nfspulse.reactor.Failure`). The samples
+/// appended until then stand, and the probes without a sample were not measured: they are not
+/// reported as lost, because no server lost them.
 pub fn probe(move fd: std.os.Fd, plan: Plan, first_xid: u32, mut samples: Vec<Sample>) -> Option<LinkLoss>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
+    fails { nfspulse.reactor.Failure }
     requires plan.interval_ns > 0
 {
-    run_alone(.Some(move fd), plan, first_xid, mut samples)
+    run_alone(.Some(move fd), plan, first_xid, mut samples)?
 }
 
 /// Reports every probe of `plan` as lost at the moment it comes due, without sending anything.
 pub fn probe_without_link(plan: Plan, mut samples: Vec<Sample>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
+    fails { nfspulse.reactor.Failure }
     requires plan.interval_ns > 0
 {
-    let _ = run_alone(.None, plan, 0, mut samples)
+    let _ = run_alone(.None, plan, 0, mut samples)?
 }
 
 /// A run of one endpoint that cannot connect by itself: it has the connection `fd`, or none.
 priv fn run_alone(move fd: Option<std.os.Fd>, plan: Plan, first_xid: u32, mut samples: Vec<Sample>) -> Option<LinkLoss>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
+    fails { nfspulse.reactor.Failure }
     requires plan.interval_ns > 0
 {
     let timetable = nfspulse.schedule.Timetable { first_offset_ns: 0, interval_ns: plan.interval_ns, limit: .Some(plan.count) }
     let opened = try nfspulse.reactor.Reactor.open()
     let reactor = match move opened {
         .Ok(reactor) => reactor,
-        .Err(cause) => {
+        .Err(failure) => {
             // Without a poller there is no waiting for replies, so there is no probing.
             match move fd {
                 .Some(socket) => std.sys.Net.close_quiet(move socket),
                 .None => {},
             }
-            lose_every_slot(timetable, plan, mut samples)
-            return .Some(LinkLoss.CannotWait { cause })
+            fail failure
         },
     }
     let events: Vec<nfspulse.endpoint.Event> = []
@@ -196,41 +202,33 @@ priv fn run_alone(move fd: Option<std.os.Fd>, plan: Plan, first_xid: u32, mut sa
         .None => {},
     }
     let loss: Option<LinkLoss> = .None
+    let failure: Option<nfspulse.reactor.Failure> = .None
     loop {
         for event in move events {
             match move event.what {
-                .Probe { sample } => samples.push(sample),
+                .Probe { sample, .. } => samples.push(sample),
                 .Disconnected { why, .. } => if loss.is_none() { loss = .Some(move why) },
                 .Connected => {},
                 .CannotConnect { .. } => {},
+                // This endpoint has no address, so it makes no handshakes.
+                .Handshake { .. } => {},
             }
         }
         events = []
-        if reactor.is_finished() { break }
-        reactor.turn(mut events)
+        if reactor.is_finished() || failure.is_some() { break }
+        match try reactor.turn(mut events) {
+            .Ok(_) => {},
+            // What the turn reported before it failed is still taken in above.
+            .Err(why) => failure = .Some(move why),
+        }
         continue
     }
     reactor.close()
-    loss
-}
-
-/// Reports every slot as a lost probe at the moment it comes due, by sleeping from one to the
-/// next. Only a machine that cannot give the program a poller comes here.
-priv fn lose_every_slot(timetable: nfspulse.schedule.Timetable, plan: Plan, mut samples: Vec<Sample>) needs { std.sys.Clock } {
-    let schedule = nfspulse.schedule.Schedule.new(timetable, plan.start_ns)
-    loop {
-        let now_ns = std.sys.Clock.now()
-        loop {
-            let .Some(slot) = schedule.take_due(now_ns) else { break }
-            let sent_late = is_too_late_to_send(slot.due_ns, now_ns, plan.timeout_ns)
-            samples.push(Sample { slot: slot.number, scheduled_ns: slot.offset_ns, sent_late, outcome: .Lost })
-            continue
-        }
-        let .Some(next) = schedule.next_slot() else { break }
-        let wait_ns = next.due_ns.saturating_sub(std.sys.Clock.now())
-        std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() })
-        continue
+    match move failure {
+        .Some(why) => fail why,
+        .None => {},
     }
+    loss
 }
 
 /// Decides what a reply makes of its probe.

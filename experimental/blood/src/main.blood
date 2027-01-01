@@ -4,19 +4,12 @@
 /// root of the repository; see `README.md` beside `package.blood`.
 namespace nfspulse
 
-/// The program: reads the command line, carries out the run, and returns the exit status. The
-/// status is 0 for a run that printed its summary and for `--help` and `--version`, 2 for a
-/// command line that was refused, and 1 for any other failure, which is told on standard error
-/// after the program's name.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns } {
+/// The program: reads the command line, carries out the run, and returns the exit status:
+/// 0 for a run that printed its summary and for `--help` and `--version`, 2 for a command
+/// line that was refused, 3 for a run whose probing loop failed, and 1 for any other failure.
+/// `nfspulse.headless` has the whole table. What went wrong is told on standard error after
+/// the program's name.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Fs, std.sys.Threads, std.sys.Signals, nfspulse.sockopt.UserTimeout } {
     let options = nfspulse.options.parse(std.os.args()) catch { usage => return cli.report(move usage) }
-    try {
-        nfspulse.headless.run(options)?
-        0
-    } catch {
-        failure => {
-            std.sys.Stdio.eprintln("nfspulse: ${failure.message()}")
-            1
-        },
-    }
+    nfspulse.headless.run(options)
 }

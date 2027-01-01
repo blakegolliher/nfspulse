@@ -2,7 +2,7 @@
 
 What may make this experiment fail or mislead, how likely that looks today, what is done
 about it, and what would show that the risk has come true. Reviewed at the end of each
-milestone or phase. Last review: end of phase A1.
+milestone or phase. Last review: end of phase A2.
 
 Likelihood and impact are each low, medium or high. Evidence is in
 [feasibility.md](feasibility.md) unless another place is named.
@@ -51,6 +51,14 @@ system calls, or what the loop does when a real kernel behaves less kindly.
   samples on the simulated clock, where decoding takes no time, and different ones on a real
   machine. No simulated test can tell them apart; the mutation check says so where it leaves
   that defect out, and the measurements on real sockets are what stands for it.
+- **Phase A2 showed it a fourth time.** What a turn's work costs is invisible on a clock that
+  stands still, so a test was added that charges for it
+  ([decisions/0008](decisions/0008-concurrency-model.md)). Threads, pipes and signals are not
+  simulated at all, and there the scripts that run the program itself found what no test in
+  the package had: notes that were left out without being counted, and a signal that the
+  reference handles and this build did not
+  ([decisions/0015](decisions/0015-output-isolation.md),
+  [0018](decisions/0018-continuous-runs.md)).
 - **Still missing:** a comparison against a real NFS server over a real network (phase D3,
   with the owner's endpoints), and a run under CPU pressure (phase D2).
 - **Would show as:** latencies that differ from the reference's by more than the stated
@@ -107,27 +115,6 @@ one.
   wanted and does not block it ([decisions/0012](decisions/0012-owner-decisions-for-beta.md)).
   Phase D4 tests the build on each distribution it claims.
 - **Would show as:** `scripts/build.sh` output failing to start on an older distribution.
-
-### R6. `TCP_USER_TIMEOUT` needs the foreign-call service
-
-The standard library sets no socket option that it does not already know.
-
-- Likelihood certain if the option is kept, impact low: one call of `std.os.set_option`
-  under the `std.os.Libc` service, shown to work in `experiments/tcp.blood`. It needs
-  `ffi: Ffi {}` in the manifest, and no C code of our own.
-- **Done about it:** [decisions/0009](decisions/0009-tcp-user-timeout.md). The project owner
-  has approved the approach: a narrowly scoped foreign-call permission is acceptable and
-  must be documented. Phase A2 implements it.
-
-### R7. The summary's percentiles cannot match to the last digit
-
-The reference reads them from an HDR histogram with three significant digits. There is no
-such histogram among Blood's packages.
-
-- Likelihood high, impact medium: either the bucket rule is implemented here, or the output
-  changes by up to 0.1 %, which needs the owner's approval.
-- **Done about it:** the difference is stated in the summary's own text and in
-  [compatibility.md](compatibility.md). Decided in milestone 4.
 
 ### R8. The terminal UI needs its own drawing loop
 
@@ -212,6 +199,10 @@ wrong arithmetic, and it is also a way for a rare input to stop a long-running m
 - **Done about it:** all times are unsigned 64-bit nanoseconds; every subtraction of times is
   guarded by a comparison or follows from an ordering that a test checks; the random scripts
   of `prober_tests` run the loop through 300 schedules of delays, stalls and hang-ups.
+- **It came close to true in phase A2.** The sum of the client's own latenesses would have
+  overflowed in three and a half days on a machine that is a minute behind, and ended the
+  monitor for a figure about itself. Every counter was gone through for it, and that one
+  stops at its highest value now ([decisions/0018](decisions/0018-continuous-runs.md)).
 - **Would show as:** exit status 101. `experiments/tcp.blood` shows one (a disposable
   program that traps on a fragmented reply); the product's assembler has tests for it.
 
@@ -229,38 +220,30 @@ can stop seeing the defect the check was written for.
   their results are counted for each program in every run.
 - **Would show as:** a self-test case that is judged wrong after a change to a tolerance.
 
-### R15. The single reactor's output can hold up every endpoint
+### R17. A monitor that stops by its own judgement
 
-The reactor's thread is also the one that writes: a sentence on standard error when a
-connection is lost or made, and from phase B3 the JSON lines and the display. A write to a
-pipe whose reader has stopped, or to a terminal that is paused, blocks, and while it blocks
-no endpoint is probed. The reference has the same exposure in its one main thread, but its
-probes are sent by other threads and go on.
+Since phase A2 the run ends, with status 3, when the probing loop fails: no poller, no moment
+to wait for, or 1,024 turns without progress. Each is a defect or a broken system and not an
+event of a network. If one of them can after all be brought about from outside, a monitor is
+stopped by what it monitors.
 
-- Likelihood low in a terminal, medium when the output is piped to a slow consumer. Impact
-  high: every endpoint's probes are late together, and the run would report the client's own
-  stall as late sends and, after it, lost probes.
-- **Done about it:** nothing yet. Phase A1 writes only the sentences about connections, once
-  for each change of state, between two turns. **Proposed for phase A2 or B3:** output goes
-  through a bounded buffer and a non-blocking descriptor registered in the reactor's poller;
-  when the buffer is full, sentences are counted and dropped, and the count is reported,
-  since a monitor that stops measuring to keep its log complete has its priorities wrong.
-  This is a question for the review.
-- **Would show as:** late sends on every endpoint at once while standard output or standard
-  error is not being read.
+- Likelihood low, impact high.
+- **Done about it:** the tests of `reactor_a2_tests.blood` try what a server or the kernel can
+  do to the loop (2,000 interrupted waits in a row, stale and repeated events, sockets that
+  are ready with nothing to read), and the soak run counts idle turns: the most in a row is
+  reported and may not exceed 8.
+- **Would show as:** exit status 3, with the reason on standard error.
 
-### R16. A contract failure ends a long run
+### R18. The behaviour on other kernels is not known
 
-Since phase A1 a turn of the reactor that has work ahead and no moment to wait for stops the
-program with a contract failure (`a_moment_to_wait_for`). The alternative is a loop that
-spins on a whole processor in silence, reporting nothing. No state of a correct reactor gets
-there.
+Every run so far was on the development machine's Linux 5.14. `scripts/platform-check.sh` has
+the C library, linker and tools of the three systems of the beta, in containers, and the same
+kernel. Ubuntu 22.04 and 24.04 ship 5.15 and 6.8.
 
-- Likelihood low, impact medium: a monitor that stops. The same kind of risk as R13.
-- **Done about it:** the mutation check plants the defects that lead there and the tests
-  fail at that line; every phase that adds something an endpoint can wait for (phase A2: the
-  handshake probe) must add it to `Endpoint.wake_ns`, and `AGENTS.md` says so.
-- **Would show as:** exit status 101 with `requires_violation` and the function's name.
+- Likelihood of a difference low, impact medium. What is used (epoll, `epoll_pwait2` since
+  5.11, signalfd, `TCP_USER_TIMEOUT`) is old and stable.
+- **Needed:** the same script's steps on a machine or virtual machine with each system. It
+  stays outstanding for the beta until then.
 
 ## Closed in milestone 0 or 1
 
@@ -282,3 +265,12 @@ there.
 | --- | --- |
 | A loop that waits without time passing never ends on the simulated clock, and the suite hangs | A watchdog in the tests' world stops the test within seconds; a run that hangs fails the mutation check ([decisions/0013](decisions/0013-liveness-watchdog.md)) |
 | The ledger's ring could grow beyond its documented size | It did: the documented size was too small, twice. The bound for a client held up anywhere is derived, documented and tested three ways ([decisions/0007](decisions/0007-flight-ledger.md)). Whether the argument is sound is a question for the review |
+
+## Closed in phase A2
+
+| Risk | How it was closed |
+| --- | --- |
+| R6. `TCP_USER_TIMEOUT` needs the foreign-call service | Built with the one call, tested on the socket and by a server that vanishes ([decisions/0009](decisions/0009-tcp-user-timeout.md)) |
+| R7. The summary's percentiles cannot match to the last digit | The reference's histogram was written in Blood. It gives the same percentiles, by vectors made with the reference's own ([decisions/0018](decisions/0018-continuous-runs.md)) |
+| R15. The single reactor's output can hold up every endpoint | Each stream has a writer thread and a bounded queue ([decisions/0015](decisions/0015-output-isolation.md)) |
+| R16. A contract failure ends a long run | It is a typed failure now, with a summary, a sentence and a status ([decisions/0016](decisions/0016-engine-failure.md)). What is left of it is R17 |

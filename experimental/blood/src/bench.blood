@@ -1,27 +1,49 @@
-/// The program with its measurements: a counted run as `nfspulse.main` carries it out, and
-/// then one line on standard error with what the reactor counted on the way.
+/// The program with its measurements: a run as `nfspulse.main` carries it out, and then one
+/// line on standard error with what the reactor counted on the way.
 ///
 /// This is a second entry point and no part of the product. `scripts/measure-reactor.py`
 /// builds it beside the program and runs it where it wants those figures: the turns and waits
-/// of the reactor, how far behind its slot each request was written, the most calls a ledger
-/// held, and what the run allocated. The run itself is `nfspulse.headless.carry_out`, the same
-/// code the program runs, so what is measured here is what the program does.
+/// of the reactor, how far behind its slot each request was written, how often a turn's
+/// budget ran out, the most calls a ledger held, and what the run allocated. The run itself
+/// is `nfspulse.headless.run_and`, the same code the program runs, so what is measured here
+/// is what the program does.
 namespace nfspulse.bench
 
 /// The figures of one endpoint as a JSON object.
-pub fn endpoint_figures(counters: nfspulse.endpoint.Counters, most_in_flight: u64) -> str {
-    "{\"sent\":${counters.sent},\"behind_total_ns\":${counters.behind_total_ns},\"behind_most_ns\":${counters.behind_most_ns},\"connections\":${counters.connections},\"lost_links\":${counters.lost_links},\"failed_attempts\":${counters.failed_attempts},\"reads\":${counters.reads},\"stray_replies\":${counters.stray_replies},\"most_in_flight\":$most_in_flight}"
+pub fn endpoint_figures(counters: nfspulse.endpoint.Counters, handshakes: nfspulse.handshake.Counters, most_in_flight: u64, most_seats: u64) -> str {
+    let text = std.text.Builder.new()
+    text.push_str("{\"sent\":${counters.sent},\"behind_total_ns\":${counters.behind_total_ns},\"behind_most_ns\":${counters.behind_most_ns}")
+    text.push_str(",\"connections\":${counters.connections},\"lost_links\":${counters.lost_links},\"failed_attempts\":${counters.failed_attempts}")
+    text.push_str(",\"reads\":${counters.reads},\"stray_replies\":${counters.stray_replies},\"stale_slots\":${counters.stale_slots}")
+    text.push_str(",\"sends_cut\":${counters.sends_cut},\"slots_cut\":${counters.slots_cut},\"settles_cut\":${counters.settles_cut}")
+    text.push_str(",\"reads_cut\":${counters.reads_cut},\"repeated_events\":${counters.repeated_events}")
+    text.push_str(",\"most_in_flight\":$most_in_flight,\"most_seats\":$most_seats")
+    text.push_str(",\"handshakes_started\":${handshakes.started},\"handshake_behind_total_ns\":${handshakes.behind_total_ns},\"handshake_behind_most_ns\":${handshakes.behind_most_ns}")
+    text.push_str(",\"handshakes_without_socket\":${handshakes.without_socket},\"handshake_slots_cut\":${handshakes.slots_cut}}")
+    text.finish()
+}
+
+/// Why the run stopped, as a word.
+pub fn stop_word(stop: nfspulse.headless.Stop) -> str {
+    match stop {
+        .Finished => "finished",
+        .Signal { .. } => "signal",
+        .Engine { .. } => "engine",
+        .Deaf { .. } => "deaf",
+    }
 }
 
 /// The figures of a run as one JSON object on one line.
 pub fn figures(outcome: nfspulse.headless.Outcome, heap_allocations: u64, heap_bytes: u64, peak_rss_bytes: Option<u64>) -> str {
     let stats = outcome.stats
     let text = std.text.Builder.new()
-    text.push_str("{\"turns\":${stats.turns},\"waits\":${stats.waits},\"waits_without_sleep\":${stats.waits_without_sleep},\"waits_with_events\":${stats.waits_with_events},\"events\":${stats.events},\"stale_events\":${stats.stale_events},\"most_events\":${stats.most_events}")
-    text.push_str(",\"heap_allocations\":$heap_allocations,\"heap_bytes\":$heap_bytes,\"peak_rss_bytes\":${peak_rss_bytes ?? 0},\"endpoints\":[")
+    text.push_str("{\"stop\":\"${stop_word(outcome.stop)}\",\"turns\":${stats.turns},\"waits\":${stats.waits},\"waits_without_sleep\":${stats.waits_without_sleep},\"waits_with_events\":${stats.waits_with_events}")
+    text.push_str(",\"waits_interrupted\":${stats.waits_interrupted},\"waits_early\":${stats.waits_early},\"events\":${stats.events},\"stale_events\":${stats.stale_events},\"most_events\":${stats.most_events},\"most_idle_turns\":${stats.most_idle_turns},\"most_reported\":${stats.most_reported}")
+    text.push_str(",\"behind_p50_ns\":${outcome.lateness.p50_ns},\"behind_p99_ns\":${outcome.lateness.p99_ns},\"behind_p999_ns\":${outcome.lateness.p999_ns}")
+    text.push_str(",\"statistics_bytes\":${outcome.statistics_bytes},\"heap_allocations\":$heap_allocations,\"heap_bytes\":$heap_bytes,\"peak_rss_bytes\":${peak_rss_bytes ?? 0},\"endpoints\":[")
     for position in 0..outcome.counters.len() {
         if position > 0 { text.push_str(",") }
-        text.push_str(endpoint_figures(outcome.counters[position], outcome.most_in_flight[position]))
+        text.push_str(endpoint_figures(outcome.counters[position], outcome.handshakes[position], outcome.most_in_flight[position], outcome.most_seats[position]))
     }
     text.push_str("]}")
     text.finish()
@@ -29,22 +51,11 @@ pub fn figures(outcome: nfspulse.headless.Outcome, heap_allocations: u64, heap_b
 
 /// Carries out the run, prints its summary to standard output and its figures to standard
 /// error, after the words `nfspulse-bench:`. The exit status is the program's.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Fs, std.sys.Threads, std.sys.Signals, nfspulse.sockopt.UserTimeout } {
     let options = nfspulse.options.parse(std.os.args()) catch { usage => return cli.report(move usage) }
     let allocations_before = std.perf.heap_allocs()
     let bytes_before = std.perf.heap_bytes()
-    try {
-        let outcome = nfspulse.headless.carry_out(options)?
-        let allocations = std.perf.heap_allocs() - allocations_before
-        let bytes = std.perf.heap_bytes() - bytes_before
-        let text = nfspulse.summary.render(outcome.request.interval_ms, outcome.request.timeout_ms, outcome.parts)
-        std.sys.Stdio.write_out(text) catch { cause => fail nfspulse.headless.Failure.CannotWrite { cause } }
-        std.sys.Stdio.eprintln("nfspulse-bench: ${figures(outcome, allocations, bytes, std.perf.peak_rss_bytes())}")
-        0
-    } catch {
-        failure => {
-            std.sys.Stdio.eprintln("nfspulse: ${failure.message()}")
-            1
-        },
-    }
+    nfspulse.headless.run_and(options, |outcome: nfspulse.headless.Outcome| -> Option<str> {
+        .Some("nfspulse-bench: ${figures(outcome, std.perf.heap_allocs() - allocations_before, std.perf.heap_bytes() - bytes_before, std.perf.peak_rss_bytes())}")
+    })
 }

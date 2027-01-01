@@ -1,36 +1,55 @@
-/// The calls in flight on one connection: sent, and not yet answered or given up.
+/// The calls in flight on one endpoint: sent, and not yet answered or given up.
 ///
 /// A server answers calls in whatever order it finishes them, so a reply is matched to its call
 /// by transaction identifier (XID) and never by order.
 ///
-/// The calls of one connection get consecutive XIDs, so the XID of a reply says how many calls
-/// after the oldest one its call was sent. `Flights` keeps the calls in a ring in that order and
-/// finds a reply's call by position: no search, and no hashing. The reference searches a queue
-/// from the front instead, which costs as much as there are calls in flight.
+/// The calls of an endpoint get consecutive XIDs, so the XID of a reply says how many calls
+/// after the oldest one its call was sent. `Flights` keeps the calls in that order and finds a
+/// reply's call by position: no search, and no hashing. The reference searches a queue from
+/// the front instead, which costs as much as there are calls in flight.
 ///
-/// The ring holds every call from the oldest one still open to the newest. It grows when it is
-/// full, and goes back to its first size when it is empty, so a ring that grew for a burst does
-/// not keep that memory for the rest of the run.
+/// # No step takes long
 ///
-/// How large the ring can get follows from what the reactor does for an endpoint in every turn
+/// One endpoint must not keep the reactor from the others (`nfspulse.reactor`), so every
+/// operation here does a bounded amount of work, whatever the number of calls in flight:
+///
+/// * The seats are kept in chunks of `CHUNK_SEATS`. A ledger that needs more room gets one
+///   more chunk, and nothing that it holds is moved. An array that doubles would copy every
+///   call in one step, and would hold both arrays while it does.
+/// * A seat whose call was answered is given back when every seat before it has been. After an
+///   old call has kept thousands of answered ones behind it, giving them all back is work for
+///   thousands of seats, so `land` and `settle` each give back at most a chunk's worth and
+///   leave the rest for the next `settle`.
+/// * A connection that ends takes every call in flight with it. `doom` only marks them, and
+///   `settle` then gives them up one at a time, as it does with a call whose deadline has
+///   come. The endpoint settles a limited number of calls in each turn.
+///
+/// # How many calls it can hold
+///
+/// That follows from what the reactor does for an endpoint in every turn
 /// (`nfspulse.endpoint`): it writes the calls that are due, at most `SENDS_PER_TURN` of them
-/// and none further behind its slot than the timeout, and then takes out the calls whose
-/// deadline has come. With `q = timeout / interval` in whole numbers and `B = SENDS_PER_TURN`:
+/// and none whose slot is further behind the moment of the write than the timeout, and then
+/// settles the calls whose deadline has come. With `q = timeout / interval` in whole numbers
+/// and `B = SENDS_PER_TURN`:
 ///
-/// * While the client keeps up, the ring holds the calls of one timeout: `q + 1`.
-/// * When the client is held up, whenever and for however long, the ring holds at most
-///   `3 * q + 3 + B` calls. The reactor gives up overdue calls after every `B` writes, so a
-///   backlog of overdue slots adds no more than `B` to what was in flight before.
+/// * While the client keeps up, the ledger holds the calls of one timeout: `q + 1`.
+/// * When the client is held up, whenever and for however long, it holds at most
+///   `2 * q + 2 + B` calls: a call in the ledger was written less than a timeout before the
+///   calls were last settled, and its slot was no more than a timeout behind then, so the
+///   slots of all of them lie within two timeouts. The `B` are what one turn writes before it
+///   settles.
 /// * With a second timetable on the same connection, as the GETATTR probes of a later phase
-///   will be, it is at most `6 * q + 6 + B`.
+///   will be, it is at most `4 * q + 4 + B`.
+///
+/// Settling a limited number of calls in a turn does not add to this, as long as the limit is
+/// above `B`: a turn that leaves calls unsettled has taken more out than it has put in.
 ///
 /// `nfspulse.capacity` has these figures as functions and the memory they come to.
 /// `scripts/ring-bound-search.py` finds them by visiting every placement of stalls on a model
 /// of the reactor's turn, and `prober_tests.blood` drives the worst case it finds through the
 /// reactor. With the default timeout and interval (2 s and 100 ms) the three figures are 21
-/// calls, 67 and 130, in 32, 128 and 256 seats. With the longest timeout and the shortest
-/// interval the command line takes (60 s and 1 ms) they are 60,001 calls, 180,007 and 360,010,
-/// in 65,536, 262,144 and 524,288 seats.
+/// calls, 46 and 88. With the longest timeout and the shortest interval the command line takes
+/// (60 s and 1 ms) they are 60,001 calls, 120,006 and 240,008.
 namespace nfspulse.flights
 
 /// One call that was sent: what the prober must know to report its outcome.
@@ -48,76 +67,136 @@ pub struct Flight {
     sent_late: bool
 }
 
+@derive(Copy)
 priv struct Seat {
     flight: Flight
-    /// False once the call was answered. Such a seat is given back when every seat before it
-    /// has been.
+    /// False once the call was answered or given up, and for an XID that was used up without a
+    /// call. Such a seat is given back when every seat before it has been.
     open: bool
 }
 
 priv const NO_FLIGHT: Flight = Flight { slot: 0, scheduled_ns: 0, sent_ns: 0, deadline_ns: 0, sent_late: false }
 
-/// Seats in a new ring. The default interval and timeout put 21 calls in the ring when the
-/// server answers nothing at all and the client keeps up.
-pub const INITIAL_SEATS: u64 = 32
+/// Seats in one chunk, a power of two. The default interval and timeout put 21 calls in the
+/// ledger when the server answers nothing at all and the client keeps up, so one chunk holds
+/// them, or two when they lie across the end of one.
+pub const CHUNK_SEATS: u64 = 64
 
-/// Bytes of memory that one seat of the ring takes.
+/// Places in a new table of chunks, a power of two.
+priv const FIRST_TABLE: u64 = 4
+
+/// Bytes of memory that one seat takes.
 pub fn seat_bytes() -> u64 {
     std.mem.size_of<Seat>()
 }
 
-/// Seats of the ring once it has held `calls` calls at the same time: the ring doubles from
-/// its first size until they fit.
-pub fn seats_for(calls: u64) -> u64 {
-    let seats = INITIAL_SEATS
-    while seats < calls { seats = seats * 2 }
-    seats
+/// Bytes of memory that one chunk takes.
+pub fn chunk_bytes() -> u64 {
+    CHUNK_SEATS * seat_bytes()
+}
+
+/// The most chunks that a ledger has when it holds `calls` calls at once: the chunks that the
+/// calls lie in, where the first and the last may each be used in part only, and one chunk
+/// that was emptied and is kept for the next time one is needed.
+pub fn chunks_for(calls: u64) -> u64 {
+    (calls + CHUNK_SEATS - 1) / CHUNK_SEATS + 2
+}
+
+/// Places in the table of chunks once it has had to name `chunks` chunks in use: the table
+/// doubles from its first size until they fit.
+pub fn table_places_for(chunks: u64) -> u64 {
+    let places = FIRST_TABLE
+    while places < chunks { places = places * 2 }
+    places
+}
+
+/// The most bytes of memory that a ledger takes while it holds at most `calls` calls at once:
+/// its chunks and the table that names them. Nothing of it is allocated in a larger piece than
+/// a chunk or the table.
+pub fn bytes_for(calls: u64) -> u64 {
+    let chunks = chunks_for(calls)
+    chunks * chunk_bytes() + table_places_for(chunks) * std.mem.size_of<Vec<Seat>>()
+}
+
+/// What one call of `settle` did.
+@derive(Copy, Eq, Show)
+pub enum Settled {
+    /// Nothing: no call is to be given up at this moment, and no seat to be given back.
+    Nothing
+    /// Seats of calls that were answered before were given back.
+    Tidied
+    /// The oldest call was given up: its deadline has come, or its connection is gone.
+    GivenUp { flight: Flight }
 }
 
 pub struct Flights {
-    /// The ring. Its length is a power of two, so a position wraps with a mask.
-    priv seats: Vec<Seat>
-    /// Position in `seats` of the oldest call. That call is open whenever `count` is not zero.
-    priv head: u64
-    /// Seats in use: every call from the oldest one still open to the newest.
+    /// The chunks, by number: chunk `n` holds the seats with the sequence numbers from
+    /// `n * CHUNK_SEATS` on, and is at position `n` modulo the length of the table, which is a
+    /// power of two. A chunk that is not in use is an empty vector.
+    priv chunks: Vec<Vec<Seat>>
+    /// A chunk that was emptied, kept so that the next one needed is not allocated. Empty if
+    /// there is none.
+    priv spare: Vec<Seat>
+    /// Chunks that are allocated, the spare one included.
+    priv allocated: u64
+    /// Sequence number of the oldest seat in use. Seats are numbered from zero in the order
+    /// their XIDs were handed out, for the whole run.
+    priv oldest_seq: u64
+    /// Seats in use: every seat from the oldest one to the newest.
     priv count: u64
-    /// XID of the call at `head`, and with an empty ring the XID of the next call.
+    /// XID of the seat `oldest_seq`, and with no seat in use the XID of the next call.
     priv oldest_xid: u32
     /// Calls that are open.
     priv open_count: u64
+    /// The oldest `doomed` seats in use are those of a connection that is gone.
+    priv doomed: u64
     /// The most seats that were ever in use at once.
     priv peak: u64
+    /// The most chunks that were ever allocated at once.
+    priv peak_allocated: u64
 }
 
 /// No calls in flight. The first call gets the XID `first_xid`.
 pub fn Flights.starting_at(first_xid: u32) -> Flights {
     Flights {
-        seats: Vec.filled(INITIAL_SEATS, Seat { flight: NO_FLIGHT, open: false }),
-        head: 0,
+        chunks: empty_table(FIRST_TABLE),
+        spare: [],
+        allocated: 0,
+        oldest_seq: 0,
         count: 0,
         oldest_xid: first_xid,
         open_count: 0,
+        doomed: 0,
         peak: 0,
+        peak_allocated: 0,
     }
+}
+
+priv fn empty_table(places: u64) -> Vec<Vec<Seat>> {
+    let table: Vec<Vec<Seat>> = Vec.with_capacity(places)
+    for _ in 0..places { table.push([]) }
+    table
 }
 
 /// The XID that the next call must carry. `launch` gives the call this XID.
 pub fn Flights.next_xid(f: Flights) -> nfspulse.rpc.Xid {
-    // `count` is far below 2^32: a ring of that many seats does not fit in memory.
+    // `count` is far below 2^32: that many seats do not fit in memory.
     nfspulse.rpc.Xid { raw: f.oldest_xid.wrapping_add(f.count.to_u32()) }
+}
+
+/// The XID of the oldest seat in use: of the call that `settle` gives up next, when it gives
+/// one up. With no seat in use, the XID of the next call.
+pub fn Flights.oldest_xid(f: Flights) -> nfspulse.rpc.Xid {
+    nfspulse.rpc.Xid { raw: f.oldest_xid }
 }
 
 /// Records a call that was just written with the XID `next_xid()`.
 ///
 /// Calls must be launched in the order of their deadlines, which holds when each deadline is
-/// the time of sending plus one fixed timeout: `take_overdue` looks at the oldest call only.
+/// the time of sending plus one fixed timeout: `settle` looks at the oldest call only.
 pub fn Flights.launch(mut f: Flights, flight: Flight) {
-    if f.count == f.seats.len() { f.grow() }
-    let at = (f.head + f.count) & (f.seats.len() - 1)
-    f.seats[at] = Seat { flight, open: true }
-    f.count += 1
+    f.seat_next(Seat { flight, open: true })
     f.open_count += 1
-    if f.count > f.peak { f.peak = f.count }
 }
 
 /// Uses up the XID that `next_xid()` names without recording a call for it.
@@ -125,59 +204,70 @@ pub fn Flights.launch(mut f: Flights, flight: Flight) {
 /// A request that could not be written, or was written in part, may have reached the server
 /// all the same. Its XID must not go to another call, least of all to one on the connection
 /// that replaces this one: a reply to the first would then be taken for a reply to the second.
-/// The caller has given up every call in flight before this, because a connection that failed
-/// to take a request is over.
-pub fn Flights.skip_xid(mut f: Flights)
-    requires f.count == 0
-{
-    f.oldest_xid = f.oldest_xid.wrapping_add(1)
+pub fn Flights.skip_xid(mut f: Flights) {
+    // A seat without a call keeps every later call at the position its XID says.
+    f.seat_next(Seat { flight: NO_FLIGHT, open: false })
+    f.tidy(1)
+}
+
+/// Marks every call in flight as one of a connection that is gone. No reply can answer such a
+/// call any more, and `settle` gives each of them up, whatever its deadline.
+pub fn Flights.doom(mut f: Flights) {
+    f.doomed = f.count
 }
 
 /// Takes out the call that a reply with this XID answers. `None` if there is none: the call was
-/// given up or answered before, or no call of this connection had that XID.
+/// given up or answered before, it was sent on a connection that is gone, or no call of this
+/// endpoint had that XID.
 pub fn Flights.land(mut f: Flights, xid: nfspulse.rpc.Xid) -> Option<Flight> {
     // How many calls after the oldest this one was sent. An XID from before the oldest call
     // wraps to a huge number, which the comparison refuses like any other stranger.
     let age = xid.raw.wrapping_sub(f.oldest_xid).to_u64()
     if age >= f.count { return .None }
-    let at = (f.head + age) & (f.seats.len() - 1)
-    if !f.seats[at].open { return .None }
-    let flight = f.seats[at].flight
-    f.seats[at].open = false
+    // A reply on the connection of today cannot answer a call of the connection before it,
+    // whatever XID it carries.
+    if age < f.doomed { return .None }
+    let seq = f.oldest_seq + age
+    let place = f.place_of(seq)
+    let at = seq & (CHUNK_SEATS - 1)
+    if !f.chunks[place][at].open { return .None }
+    let flight = f.chunks[place][at].flight
+    f.chunks[place][at].open = false
     f.open_count -= 1
-    f.give_back_seats()
+    f.tidy(CHUNK_SEATS)
     .Some(flight)
 }
 
-/// The oldest open call, which stays in flight.
-pub fn Flights.oldest(f: Flights) -> Option<Flight> {
-    if f.count == 0 { return .None }
-    .Some(f.seats[f.head].flight)
-}
-
-/// Takes out the oldest open call, whatever its deadline. A caller that loses its connection
-/// empties the ring with this.
-pub fn Flights.take_oldest(mut f: Flights) -> Option<Flight> {
-    let .Some(flight) = f.oldest() else { return .None }
-    f.seats[f.head].open = false
-    f.open_count -= 1
-    f.give_back_seats()
-    .Some(flight)
-}
-
-/// Takes out the oldest open call if its deadline has come: at `now_ns` or before.
-pub fn Flights.take_overdue(mut f: Flights, now_ns: u64) -> Option<Flight> {
-    let .Some(flight) = f.oldest() else { return .None }
-    if now_ns < flight.deadline_ns { return .None }
-    f.take_oldest()
-}
-
-/// The earliest deadline among the open calls.
-pub fn Flights.next_deadline(f: Flights) -> Option<u64> {
-    match f.oldest() {
-        .Some(flight) => .Some(flight.deadline_ns),
-        .None => .None,
+/// Does the next piece of what is to be done at `now_ns`, and says what it was: gives up the
+/// oldest call if its deadline has come, at `now_ns` or before, or if its connection is gone;
+/// or gives back seats of calls that were answered. The caller goes on until this answers
+/// `Nothing`, or until it has done enough for one turn.
+pub fn Flights.settle(mut f: Flights, now_ns: u64) -> Settled {
+    if f.count == 0 { return .Nothing }
+    let place = f.place_of(f.oldest_seq)
+    let at = f.oldest_seq & (CHUNK_SEATS - 1)
+    if !f.chunks[place][at].open {
+        f.tidy(CHUNK_SEATS)
+        return .Tidied
     }
+    let flight = f.chunks[place][at].flight
+    if f.doomed == 0 && now_ns < flight.deadline_ns { return .Nothing }
+    f.chunks[place][at].open = false
+    f.open_count -= 1
+    f.tidy(CHUNK_SEATS)
+    .GivenUp { flight }
+}
+
+/// The moment at which `settle` next has something to do: zero, which is to say at once, while
+/// calls of a lost connection or seats of answered calls are waiting for it, and otherwise the
+/// deadline of the oldest call. `None` with nothing in the ledger.
+pub fn Flights.next_due(f: Flights) -> Option<u64> {
+    if f.count == 0 { return .None }
+    if f.doomed > 0 { return .Some(0) }
+    let place = f.place_of(f.oldest_seq)
+    let at = f.oldest_seq & (CHUNK_SEATS - 1)
+    if !f.chunks[place][at].open { return .Some(0) }
+    .Some(f.chunks[place][at].flight.deadline_ns)
 }
 
 /// Number of open calls.
@@ -185,41 +275,101 @@ pub fn Flights.open(f: Flights) -> u64 {
     f.open_count
 }
 
-/// Number of seats the ring has, in use or not.
-pub fn Flights.seats(f: Flights) -> u64 {
-    f.seats.len()
+/// Calls of a lost connection that `settle` has still to give up, and seats among them to be
+/// given back.
+pub fn Flights.doomed(f: Flights) -> u64 {
+    f.doomed
 }
 
-/// The most seats that were ever in use at once: what the ring had to hold at its fullest.
+/// Number of seats the ledger has at this moment, in use or not.
+pub fn Flights.seats(f: Flights) -> u64 {
+    f.allocated * CHUNK_SEATS
+}
+
+/// The most seats the ledger ever had at once.
+pub fn Flights.most_seats(f: Flights) -> u64 {
+    f.peak_allocated * CHUNK_SEATS
+}
+
+/// The most seats that were ever in use at once: what the ledger had to hold at its fullest.
 pub fn Flights.most_in_use(f: Flights) -> u64 {
     f.peak
 }
 
-/// Gives back the seats at the head whose calls are no longer open, so that the head is at an
-/// open call again or the ring is empty.
-priv fn Flights.give_back_seats(mut f: Flights) {
-    while f.count > 0 && !f.seats[f.head].open {
-        f.head = (f.head + 1) & (f.seats.len() - 1)
+/// Position in the table of the chunk that holds seat `seq`.
+priv fn Flights.place_of(f: Flights, seq: u64) -> u64 {
+    (seq / CHUNK_SEATS) & (f.chunks.len() - 1)
+}
+
+/// Puts `seat` in the next seat, which belongs to the XID `next_xid()`.
+priv fn Flights.seat_next(mut f: Flights, seat: Seat) {
+    let seq = f.oldest_seq + f.count
+    // The chunks in use after this, from the one of the oldest seat to the one of this seat.
+    let span = seq / CHUNK_SEATS - f.oldest_seq / CHUNK_SEATS + 1
+    if span > f.chunks.len() { f.widen_table() }
+    let place = f.place_of(seq)
+    if f.chunks[place].len() == 0 {
+        if f.spare.len() == 0 {
+            f.chunks[place] = Vec.filled(CHUNK_SEATS, Seat { flight: NO_FLIGHT, open: false })
+            f.allocated += 1
+            if f.allocated > f.peak_allocated { f.peak_allocated = f.allocated }
+        } else {
+            f.chunks[place] = std.mem.take(mut f.spare)
+        }
+    }
+    f.chunks[place][seq & (CHUNK_SEATS - 1)] = seat
+    f.count += 1
+    if f.count > f.peak { f.peak = f.count }
+}
+
+/// Doubles the table. Each chunk moves to the place of its number in the new table, and no
+/// seat is touched.
+priv fn Flights.widen_table(mut f: Flights) {
+    let old_places = f.chunks.len()
+    let wider = empty_table(old_places * 2)
+    let first = f.oldest_seq / CHUNK_SEATS
+    for step in 0..old_places {
+        let number = first + step
+        wider[number & (old_places * 2 - 1)] = std.mem.take(mut f.chunks[number & (old_places - 1)])
+    }
+    f.chunks = wider
+}
+
+/// Gives back seats from the oldest on whose calls are no longer open, at most `most` of them,
+/// and with them the chunks that they leave empty.
+priv fn Flights.tidy(mut f: Flights, most: u64) {
+    let given_back = 0u64
+    loop {
+        if f.count == 0 || given_back == most { break }
+        let place = f.place_of(f.oldest_seq)
+        if f.chunks[place][f.oldest_seq & (CHUNK_SEATS - 1)].open { break }
+        f.oldest_seq += 1
         f.count -= 1
         f.oldest_xid = f.oldest_xid.wrapping_add(1)
+        if f.doomed > 0 { f.doomed -= 1 }
+        given_back += 1
+        // The seat was the last of its chunk: the chunk is empty now.
+        if f.oldest_seq & (CHUNK_SEATS - 1) == 0 { f.give_back_chunk(place) }
+        continue
     }
-    // A ring that grew for a burst does not keep that memory for the rest of the run. With a
-    // server that answers, the ring is empty after every reply, so a run of many endpoints
-    // holds the small ring for each and not the largest one each ever needed.
-    if f.count == 0 && f.seats.len() > INITIAL_SEATS {
-        f.seats = Vec.filled(INITIAL_SEATS, Seat { flight: NO_FLIGHT, open: false })
-        f.head = 0
+    // A ledger that grew for a burst does not keep that memory for the rest of the run: its
+    // chunks went as the seats were given back, and here the table goes back to its first
+    // size. With nothing in use at most one chunk is left, the one of the next seat.
+    if f.count == 0 && f.chunks.len() > FIRST_TABLE {
+        let small = empty_table(FIRST_TABLE)
+        let place = f.place_of(f.oldest_seq)
+        small[(f.oldest_seq / CHUNK_SEATS) & (FIRST_TABLE - 1)] = std.mem.take(mut f.chunks[place])
+        f.chunks = small
     }
 }
 
-/// Doubles the ring. The calls keep their order and the oldest moves to position zero.
-priv fn Flights.grow(mut f: Flights) {
-    let old_length = f.seats.len()
-    let bigger: Vec<Seat> = Vec.filled(old_length * 2, Seat { flight: NO_FLIGHT, open: false })
-    for index in 0..f.count {
-        let from = (f.head + index) & (old_length - 1)
-        bigger[index] = Seat { flight: f.seats[from].flight, open: f.seats[from].open }
+/// The chunk at `place` holds no seat in use any more. It becomes the spare one, or is freed
+/// if there is a spare one already.
+priv fn Flights.give_back_chunk(mut f: Flights, place: u64) {
+    let chunk = std.mem.take(mut f.chunks[place])
+    if f.spare.len() == 0 {
+        f.spare = chunk
+    } else {
+        f.allocated -= 1
     }
-    f.seats = bigger
-    f.head = 0
 }

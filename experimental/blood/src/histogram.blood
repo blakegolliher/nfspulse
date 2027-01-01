@@ -1,0 +1,169 @@
+/// A histogram of latencies in bounded memory, which answers with the reference's percentiles.
+///
+/// A run without end cannot keep every latency it measures. The reference keeps them in a
+/// histogram from the `hdrhistogram` crate, with three significant digits between one
+/// nanosecond and the probe timeout, and reads the percentiles of its summary off it. This is
+/// the same histogram: the same buckets, and the same rule for which value a percentile is.
+/// The two programs therefore print the same percentile for the same latencies, to the
+/// nanosecond, which `statistics_vectors_tests.blood` checks against the reference's own code.
+///
+/// # The buckets
+///
+/// Values below 2048 each have a bucket of their own. From there on a bucket is 2 wide up to
+/// 4095, 4 wide up to 8191, and so on: every octave has 1024 buckets, so a bucket is never
+/// wider than a 1024th of the values in it, which is what three significant digits ask for.
+/// The buckets are numbered from the smallest values up, and the count of bucket `i` is kept
+/// in piece `i / 1024` of the histogram.
+///
+/// # Memory
+///
+/// A piece is 8 KiB, and a histogram up to the default timeout of 2 s has 22 of them, 176 KiB,
+/// which the reference allocates whole for every kind of probe of every endpoint. Here a piece
+/// is allocated when a latency first falls into it. The latencies of one server lie within a
+/// few octaves, so a histogram usually has a handful of pieces. `most_bytes` is what it can
+/// come to.
+///
+/// A count is a `u64`: at one probe a millisecond it overflows after 584 million years.
+namespace nfspulse.histogram
+
+/// Buckets in one octave, and in one piece.
+priv const PIECE: u64 = 1024
+
+/// Below this every value has a bucket of its own.
+priv const EXACT_BELOW: u64 = 2 * PIECE
+
+pub struct Histogram {
+    /// The counts, in pieces of `PIECE` buckets. A piece that no value has fallen into is an
+    /// empty vector.
+    priv pieces: Vec<Vec<u64>>
+    /// The values counted in each piece.
+    priv in_piece: Vec<u64>
+    /// Values counted in all.
+    priv total: u64
+    /// Pieces that are allocated.
+    priv allocated: u64
+    /// The highest value the histogram was made for.
+    priv highest: u64
+}
+
+/// The number of pieces of a histogram for values up to `highest`.
+pub fn pieces_for(highest: u64) -> u64 {
+    // The crate's `buckets_to_cover`: one octave after the other until `highest` is inside.
+    let buckets = 1u64
+    let smallest_outside = EXACT_BELOW
+    loop {
+        if smallest_outside > highest { break }
+        if smallest_outside > std.u64.MAX / 2 {
+            buckets += 1
+            break
+        }
+        smallest_outside = smallest_outside * 2
+        buckets += 1
+        continue
+    }
+    buckets + 1
+}
+
+/// The most bytes of memory that a histogram for values up to `highest` can take: every piece
+/// allocated, and the two tables that name and count the pieces.
+pub fn most_bytes(highest: u64) -> u64 {
+    let pieces = pieces_for(highest)
+    pieces * (PIECE * 8 + std.mem.size_of<Vec<u64>>() + 8)
+}
+
+/// An empty histogram for values from zero to `highest`. The buckets reach a little further,
+/// to the end of the octave of `highest`. A value beyond them is counted as `highest`.
+pub fn Histogram.up_to(highest: u64) -> Histogram {
+    // The crate refuses an upper bound below 2, and the reference asks for at least that.
+    let top = std.num.max(highest, 2)
+    let pieces = pieces_for(top)
+    let table: Vec<Vec<u64>> = Vec.with_capacity(pieces)
+    for _ in 0..pieces { table.push([]) }
+    Histogram { pieces: table, in_piece: Vec.filled(pieces, 0u64), total: 0, allocated: 0, highest: top }
+}
+
+/// Counts one value.
+pub fn Histogram.record(mut h: Histogram, value: u64) {
+    // No latency of a run is above its timeout, so the second case does not come up there.
+    // It is what the crate's `saturating_record` does, and the count stays right.
+    let own = index_of(value)
+    let index = if own < h.pieces.len() * PIECE { own } else { index_of(h.highest) }
+    let piece = index / PIECE
+    if h.pieces[piece].len() == 0 {
+        h.pieces[piece] = Vec.filled(PIECE, 0u64)
+        h.allocated += 1
+    }
+    h.pieces[piece][index % PIECE] += 1
+    h.in_piece[piece] += 1
+    h.total += 1
+}
+
+/// Values counted.
+pub fn Histogram.len(h: Histogram) -> u64 {
+    h.total
+}
+
+/// Bytes of memory that the histogram takes at this moment.
+pub fn Histogram.bytes(h: Histogram) -> u64 {
+    h.allocated * PIECE * 8 + h.pieces.len() * (std.mem.size_of<Vec<u64>>() + 8)
+}
+
+/// The value that `per_mille` thousandths of the counted values do not exceed, as the
+/// reference's histogram gives it: the highest value of the first bucket at which the count
+/// of all buckets up to it reaches `ceil(quantile * total)`, with `quantile` and the product
+/// in floating point as the crate has them. Zero if nothing was counted.
+pub fn Histogram.value_at(h: Histogram, per_mille: u64) -> u64
+    requires per_mille <= 1000
+{
+    // The reference asks for `percentile / 100.0`: 50.0, 90.0, 99.0 and 99.9.
+    let quantile = per_mille.to_f64() / 10.0 / 100.0
+    let wanted = std.num.max(std.f64.ceil(quantile * h.total.to_f64()).to_u64(), 1)
+    let before = 0u64
+    for piece in 0..h.pieces.len() {
+        if before + h.in_piece[piece] < wanted {
+            before += h.in_piece[piece]
+            continue
+        }
+        for at in 0..PIECE {
+            before += h.pieces[piece][at]
+            if before >= wanted {
+                let value = value_of(piece * PIECE + at)
+                return if per_mille == 0 { lowest_equal(value) } else { highest_equal(value) }
+            }
+        }
+    }
+    0
+}
+
+/// The octave of `value`: zero for the values that have a bucket each, and one more for every
+/// doubling from there.
+priv fn octave_of(value: u64) -> u64 {
+    // The position of the highest bit of the value, or of 2047 if that is higher.
+    (63 - std.u64.leading_zeros(value | (EXACT_BELOW - 1))) - 10
+}
+
+/// The number of the bucket that counts `value`.
+pub fn index_of(value: u64) -> u64 {
+    let octave = octave_of(value)
+    // Within its octave a value is told apart by its eleven highest bits, which lie between
+    // 1024 and 2047, or below 1024 in the first octave.
+    (octave + 1) * PIECE + (value >> octave) - PIECE
+}
+
+/// The lowest value that bucket `index` counts.
+pub fn value_of(index: u64) -> u64 {
+    if index < EXACT_BELOW { return index }
+    let octave = index / PIECE - 1
+    (index % PIECE + PIECE) << octave
+}
+
+/// The lowest value that is counted in the same bucket as `value`.
+pub fn lowest_equal(value: u64) -> u64 {
+    let octave = octave_of(value)
+    (value >> octave) << octave
+}
+
+/// The highest value that is counted in the same bucket as `value`.
+pub fn highest_equal(value: u64) -> u64 {
+    lowest_equal(value) + (1 << octave_of(value)) - 1
+}

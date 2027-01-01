@@ -12,8 +12,8 @@ The phases cover what M2 to M7 covered.
 | M0 | Research and feasibility | Done. Not yet approved by the independent review |
 | M1 | Protocol and single-endpoint spike | Done. Not yet approved by the independent review |
 | A0 | Readiness of M1 for review: the open correctness questions | Done. Accepted by the independent review for progression to A1, with four follow-ups |
-| A1 | A working multi-endpoint reactor | Done, waits for review |
-| A2 | The complete probe engine | Not started |
+| A1 | A working multi-endpoint reactor | Done. Conditionally accepted by the independent review for progression to A2 |
+| A2 | The complete probe engine | Built and in review. The final validation is outstanding: see [validation-a2.md](validation-a2.md) |
 | B1 | NFS metadata: portmapper, MOUNT, AUTH_SYS, GETATTR, reserved ports | Not started |
 | B2 | Statistics and aggregation in bounded memory | Not started |
 | B3 | JSON Lines and summaries | Not started |
@@ -79,7 +79,7 @@ are open (risks R4 and R5).
 | NFSv3 NULL procedure | Done | `src/nfs3.blood` |
 | TCP connection to a single endpoint | Done | `src/headless.blood` |
 | A measured NULL probe | Done | `src/prober.blood` |
-| Deterministic protocol tests | Done | `*_tests.blood`; 160 tests (186 since phase A0, 259 since phase A1) |
+| Deterministic protocol tests | Done | `*_tests.blood`; 160 tests (186 since phase A0, 259 since phase A1, 372 since phase A2) |
 | A comparison against the Rust reference | Done | `scripts/compare-cli.py`, `scripts/compare-probe.py`, `src/reference_vectors_tests.blood` |
 
 Beyond what was required, because the spike needed it to be comparable with the reference:
@@ -153,7 +153,7 @@ The follow-ups of the review of phase A0:
 
 | Follow-up | Result | Where |
 | --- | --- | --- |
-| 1. Accounting after a failed write | **The difference from the reference was real and is removed.** A batch of due slots has one clock reading, kept when a write fails in the middle and when the batch takes several turns. Two tests, each of which fails when the engine takes a fresh reading for each slot. Slots lost during an attempt to reconnect are lost and not late, as in the reference | `prober_tests`: "after a write fails in the middle of a batch...", "a batch that takes several turns..."; `reactor_tests`: "a connection that takes 30 ms to open..." |
+| 1. Accounting after a failed write | **The difference from the reference was real and is removed.** A batch of due slots has one clock reading, kept when a write fails in the middle and when the batch takes several turns. Two tests, each of which fails when the engine takes a fresh reading for each slot. Slots lost during an attempt to reconnect are lost and not late, as in the reference | `prober_tests`: "after a write fails in the middle of a batch...", "a batch that takes several turns..." (since phase A2: "no request is written further behind its slot than the timeout..."); `reactor_tests`: "a connection that takes 30 ms to open..." |
 | 2. The ledger's capacity | Established anew for the reactor by an exhaustive search and a test that drives the worst case: `3q + 3 + 4` calls for one timetable, `6q + 6 + 4` for two. A capacity model for 1 to 256 endpoints with measured allocation and resident memory. An explicit budget of 1 GiB, checked before a run starts, that refuses and never truncates | [decisions/0014](decisions/0014-resource-policy.md); [capacity.md](capacity.md); `capacity_tests`; `scripts/ring-bound-search.py` |
 | 3. The life of an XID | XIDs go on across reconnection, and the XID of a request that could not be written is not used again. Tested together with a wrap. The rest is for phase A2 (below) | `reactor_tests`: "the XIDs go on across a reconnect that falls on their wrap", "a server that has stopped reading..." |
 | 4. Deadlines and receive times | The rules of milestone 1 are kept, and every test of them now runs through the reactor: the send time just before the write, the receive time just after the read, one receive time for every record of a read, the reference's rule for a tie | `prober_tests`; `reactor_tests` |
@@ -175,40 +175,52 @@ section 4; [risk-register.md](risk-register.md), R3 and R12):
   where the reference did in two. With a processor to itself it kept up. This is the
   reason the decision for one reactor is recorded as provisional.
 
-## What phase A1 leaves for phase A2
+## A2: the complete probe engine
 
-Recommended scope for the complete probe engine:
+The assignment: close the findings of the review of phase A1, add the handshake probe and
+`TCP_USER_TIMEOUT`, isolate the output, run without an end and stop on a signal, test all of it
+with servers that react and misbehave by a seed, and separate what must hold on any machine
+from what only a quiet one can show. [validation-a2.md](validation-a2.md) has the commands
+and results.
 
-- **The handshake probe**: a non-blocking connect once a second for each endpoint, capped
-  at 900 ms, placed in the middle of the endpoint's part of the interval. It is the one part
-  of the reference's load that the comparisons of this phase lack.
-- **`TCP_USER_TIMEOUT`** on every RPC connection
-  ([decisions/0009](decisions/0009-tcp-user-timeout.md)). Without it a peer that vanishes
-  is not reconnected to until the kernel gives up.
-- **The rest of follow-up 3**: tests of a wrap of the XIDs together with reconnection and
-  duplicate replies, of a reply to a call of the connection before that arrives on the new
-  connection's numbers (it cannot by TCP, and the test should say why), and of the ledger's
-  growth across reconnections.
-- **Output that cannot hold up the reactor** ([risk-register.md](risk-register.md), R15):
-  notes, and later JSON lines, through a bounded buffer written when the descriptor is
-  ready, with a count of what had to wait.
-- **Signals**: stop on Ctrl-C and SIGTERM through the poller, with a summary.
-- **A run without end**, with every part of its state bounded: the counts and the events
-  are already; the latencies are not until phase B2.
-- **A server inside the simulation that reacts** to what it receives. The tests of phase A1
-  write each reply ahead of time, which cannot express a server that answers only what
-  reaches it after a reconnection.
-- **The simulation's random fault injection** (resets, short reads, partitions) over many
-  endpoints, with the one invariant that every slot gets one outcome.
-- **The second timetable on a connection** is phase B1's, and the resource check must then
-  count two ([decisions/0014](decisions/0014-resource-policy.md)).
+| Item of the brief | Result | Where |
+| --- | --- | --- |
+| A2.1 Stale requests | The clock is read again before each write; a slot that has grown older than the timeout is not written, is lost and late once, and uses no XID. No burst follows a pause, since the writes of a turn stay at four | `prober_tests`, the section on slots that grow old; `reactor_a2_tests` |
+| A2.1 Fairness | Giving up calls is bounded at 256 to a turn, a ledger grows by a chunk and copies no call, and each budget is counted when it is reached | [0007](decisions/0007-flight-ledger.md); [0008](decisions/0008-concurrency-model.md), "Phase A2" |
+| A2.1 Runtime failures | A typed failure, a summary of what was measured, a sentence, and exit status 3 | [0016](decisions/0016-engine-failure.md) |
+| A2.1 Resources | Peak ledger, statistics, events, buffers and open files; refusal before the start for memory and for open files | [0014](decisions/0014-resource-policy.md); [capacity.md](capacity.md) |
+| A2.2 Handshakes and `TCP_USER_TIMEOUT` | A state machine beside each endpoint, in the same reactor; the option set, read back, and seen at work | [0017](decisions/0017-handshake-probe.md); [0009](decisions/0009-tcp-user-timeout.md) |
+| A2.3 The life of an XID | Wrap, duplicates, strangers, late replies, lost connections, failed writes and ledger growth, together and by the hundred reconnections, each slot followed by its number | `reactor_a2_tests`, `flights_tests` |
+| A2.4 Output | A writer thread and a bounded queue for each stream; notes left out are counted to the last one; an undelivered summary is a failed run | [0015](decisions/0015-output-isolation.md) |
+| A2.5 Runs without an end | Probes until SIGINT, SIGTERM or SIGHUP; nothing that is kept grows with the run | [0018](decisions/0018-continuous-runs.md) |
+| A2.6 Servers that react | Servers inside the simulation that answer what reaches them, and 120 that misbehave at random by a seed, beside healthy ones | `reactor_tests` (`Farm`, `Fickle`), `reactor_a2_tests` |
+| A2.7 Two suites | `scripts/validate.sh` must pass on any machine; `scripts/validate-performance.sh` keeps the strict limits and says PENDING where a host cannot decide them. **The performance qualification is pending**: no controlled host was available | [validation-a2.md](validation-a2.md) |
+| A2.8 Platforms | The three systems' libraries and tools in containers. **Their kernels are outstanding** | [validation-a2.md](validation-a2.md); [risk-register.md](risk-register.md), R18 |
+
+Found on the way, each with a test that failed first:
+
+- a poller that returned at once every time would have spun the loop for ever, since a wait
+  with time in it counted as progress;
+- the last count of notes that were left out was itself left out when the queue was full at
+  the end of a run;
+- SIGHUP ended the program without a summary, where the reference handles it;
+- the sum of the client's latenesses could overflow within days on a machine far behind, and
+  would have ended the monitor.
+
+## What phase A2 leaves
+
+For phase B1, the metadata path:
+
+- **The port mapper, MOUNT and GETATTR with AUTH_SYS**, and the reserved source port.
+- **The second timetable on a connection.** `capacity.most_calls` takes the number of
+  timetables already and has been searched for two; `check_limits` must pass 2, and a test
+  must drive the worst case of two through the reactor.
+- **The metadata layer** of the summary.
+- **Endpoints and an export of the owner's** for the first probes of a real server.
+
+Not tied to a phase:
+
+- **The performance qualification on a controlled host**, with four processors or more and the
+  servers on another machine. The decision for one reactor stays provisional until then.
+- **The kernels** of Ubuntu 22.04 and 24.04.
 - **Scoped IPv6 link-local addresses** as targets.
-- **The measurements still needed** on a machine that does nothing else, with four or more
-  processors and the servers on another machine: the matrix of
-  `scripts/measure-reactor.py`, above all 32 endpoints at 1 ms without a processor set
-  aside, which is where the reactor fell behind here, and the settings that this machine
-  cannot carry at all (a hundred endpoints at 1 ms). The servers for it should not be the
-  reference's test server, whose cost grows with the calls it has not answered.
-- **The batch's clock reading when the reactor is starved**: whether a batch that has been
-  spread over many turns should be judged again ([validation-a1.md](validation-a1.md),
-  question 2).

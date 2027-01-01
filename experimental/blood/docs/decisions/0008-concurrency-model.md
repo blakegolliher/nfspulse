@@ -1,10 +1,11 @@
 # 0008. One reactor for all endpoints
 
-State: **selected in phase A1 and built; provisional.** The multi-endpoint NULL probe runs on
-it, and its tests and measurements are below. What is provisional is one question that this
-machine cannot settle: at what rate one thread stops keeping its timetables when it does not
-have a processor to itself. "Known limitations" says what was seen, and "Conditions to
-revisit" what would change the decision.
+State: **selected in phase A1 and built; retained by the project owner for phase A2;
+provisional until it is measured on a controlled host.** The RPC probes, the handshakes and
+the signals run on it. What is provisional is one question that this machine cannot settle:
+at what rate one thread stops keeping its timetables when it does not have a processor to
+itself. "Known limitations" says what was seen, "Conditions to revisit" what would change the
+decision, and "Phase A2" what has changed since. The sections between describe phase A1.
 
 ## Problem
 
@@ -98,8 +99,6 @@ some runs and not in others, so it is no answer on this machine either. Both are
 - **A stall of the one thread delays every endpoint at once.** In the reference the
   scheduler can still run some threads. Both programs then report late sends, and neither
   hides the stall.
-- **The thread that probes is the thread that writes.** A sentence on standard error that
-  blocks would hold up every endpoint ([risk-register.md](../risk-register.md), R15).
 - **Fairness is the program's job.** It is a rule to keep with every change, not a property
   of the platform (`AGENTS.md`).
 
@@ -164,6 +163,32 @@ of it is provisional: two processors, shared with the servers and with other wor
   other processor in these runs. The reference failed it in three of its six. Sharing both
   processors with the servers, the reactor does not keep up; see "Known limitations".
 
+## Phase A2
+
+The brief of phase A2 keeps the one reactor and rules out several, and asks for what follows
+from that to be finished.
+
+- **Every step of a turn has a bound now.** Phase A1 bounded writes, slots and reads. Giving
+  up the calls of a lost connection or after a stall was one step of any length, and growing
+  a ledger copied it. Both are done in pieces ([0007](0007-flight-ledger.md)). The list of
+  bounds is in [architecture.md](../architecture.md); how often each was reached is counted
+  and shown by `scripts/measure-reactor.py`.
+- **A batch spread over turns no longer sends requests that are too old.** This was the last
+  of the limitations below, and the review's first finding.
+- **The simulated clock cannot show what work costs.** It stands still while the program
+  computes, so a reactor that did all of its work in one turn would pass the tests of phase
+  A1. `reactor_a2_tests.blood` therefore has a test that charges the client's clock for each
+  event. It shows both: without the charge the clock sees no difference between one turn and
+  six, and with it the healthy endpoint waits for 256 of a neighbour's 1,500 lost calls and
+  not for all.
+- **Output is no longer written by this thread** ([0015](0015-output-isolation.md)), which
+  takes back one of the tradeoffs below. The two writer threads hold no state of the run.
+- **A failure of the loop is an outcome of its own** ([0016](0016-engine-failure.md)).
+- **The handshakes did not need a thread** ([0017](0017-handshake-probe.md)).
+
+[validation-a2.md](../validation-a2.md) has the measurements of this phase, and what they can
+and cannot say on a machine with two processors.
+
 ## Known limitations
 
 - **At 32,000 probes a second on a shared machine the reactor falls behind, and the
@@ -198,19 +223,13 @@ of it is provisional: two processors, shared with the servers and with other wor
   measurements used about 4 % of a processor throughout, and in some runs up to 3.6 s of
   processor time went to programs that started and ended within the run. The script marks
   every run in which others used more than a twentieth of a processor, and it marked most.
-- **A stall of the one thread delays every endpoint at once**, and a batch of overdue slots
-  keeps the clock reading it began with while it is spread over turns. After a long stall,
-  or when the thread gets too little of a processor, a call can therefore be written long
-  after the reading that found it less than a timeout overdue. Each such call is counted as
-  a late send, and each slot still gets one outcome. The reference has the same rule inside
-  a batch, but a thread of its own finishes a batch sooner.
+- **A stall of the one thread delays every endpoint at once.** In phase A1 a call could
+  moreover be written long after the clock reading that had found it in time; phase A2 reads
+  the clock again before each write.
 - **What the simulated clock cannot see.** Time stands still in the tests while the reactor
   computes. That replies are read from every ready socket before any is decoded is tested
   through the clock readings of the reads, with a simulated cost for a read; the cost of
   decoding itself is not in any test.
-- **The thread that probes also writes the sentences on standard error** (R15), and a turn
-  that finds work ahead and no moment to wait for ends the program through a contract (R16).
-  Both are in [risk-register.md](../risk-register.md).
 - `SENDS_PER_TURN = 4` and `SLOTS_PER_TURN = 256` are reasoned, not tuned: the first is
   part of the ledger's bound ([0014](0014-resource-policy.md)), the second keeps a turn
   short after a stall. No measurement here says that other values would do better or worse.
@@ -235,9 +254,6 @@ of it is provisional: two processors, shared with the servers and with other wor
    would keep driving one reactor at a time, and what the threads add would need tests of
    its own on real sockets. `--split` of the measuring script runs the program as K
    processes and gives a first figure for what K reactors could gain.
-4. **Phase A2 adds the handshake probes** to the same wait. If a handshake cannot be made
-   without blocking (`connect_start` and `connect_finish` have served so far), this is
-   reopened.
-5. **The terminal display** of phase B3 reads the keyboard and draws in the same thread. If
+4. **The terminal display** of phase B3 reads the keyboard and draws in the same thread. If
    drawing can hold up a turn for longer than the shortest interval allows, the display
    gets a thread and the hand-over of item 3.

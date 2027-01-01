@@ -265,6 +265,40 @@ on a real host, where the processor can be taken away anywhere. A bound on the l
 was derived and tested on that host, and was too small; the test that found the rest holds
 the client up between two writes (`StalledWrite`).
 
+One more, from phase A2. The simulated clock also stands still while the program *works*. A reactor that gives up fifteen hundred calls in one turn and one that
+takes six turns for them are the same to it. A test about the amount of work in a turn has
+to charge for it: it advances the clock by a price for each event the program reports
+(`play_at_a_cost` in `reactor_a2_tests.blood`), and only then does a neighbour's latency show
+who held up whom.
+
+### A service of our own for the one foreign call
+
+`TCP_USER_TIMEOUT` is set by `std.os.set_option`, which needs `std.os.Libc`. If the endpoint
+called it directly, that service would stand in the signature of everything above the endpoint,
+and every simulated test would need it. So there is a service of one function with two layers
+(`sockopt.blood`):
+
+```blood
+pub service nfspulse.sockopt.UserTimeout default nfspulse.sockopt.Live {
+    fn set(fd: std.os.Fd, timeout_ms: u32) fails { std.sys.IoError };
+}
+```
+
+The program gets `Live`, the only code that names `std.os.Libc`. The tests provide a layer that
+takes any value, or one that writes down what it was asked.
+
+### A thread behind a bounded channel
+
+The two output streams are written by threads (`outbox.blood`), and the pattern is short: a
+`std.sync.Channel<str>` with a capacity, `lines.with_receiver { queue => std.sys.Thread.spawn(queue.share(), ...) }`
+to give the thread its end, `try_send` on the side that must not wait, `recv` in the thread
+until the channel is closed, and `Thread.join` once `is_finished()` says it will not block. It is a
+plain thread and no task, because a scope joins its tasks and this one may have to be left
+behind ([decisions/0015](decisions/0015-output-isolation.md)).
+
+With one producer, `len()` followed by `try_send` is safe: the consumer only makes room. That
+is how the last place of the queue is kept for the last line.
+
 ### The command line and JSON are derived
 
 `@derive(cli.Command)` on a struct of options gives the parser, the help page and the usage
@@ -464,19 +498,89 @@ Each of these cost a failed build or a failed test.
   used here: it needs a number for each test.
 - `blood test --release` runs the tests as an optimized build.
 
+**Threads, channels and signals (phase A2)**
+
+- The closure of `std.sys.Thread.spawn` takes its argument and nothing else: it cannot capture
+  a local. What it needs goes in the argument, and what cannot (here, which stream to write)
+  gets an entry of its own.
+- A thread that is spawned under a layer with state or with a parameter is refused
+  (`worker_violation: a dedicated thread cannot reach a layer with state`). Stateless layers
+  such as `Stdio.Null`, `Stdio.BrokenPipe` and `Threads.Denied` are fine. So a thread's work
+  can be tested against a stream that takes everything or nothing, and against one that is
+  slow only with a real pipe.
+- `std.sys.Thread.spawn` gives the argument back when it fails (`SpawnError { arg, error }`).
+  The receiver in it is linear and must be released.
+- A thread inherits the blocked signals of its creator. Open `std.sys.Signals` before the first
+  thread, or the signal may be delivered to a thread that does not expect it, which ends the
+  program.
+- `Signals.open` blocks its signals, and a blocked signal is delivered to the descriptor even
+  if the program was started with it ignored. That is how SIGHUP arrives under `nohup`.
+- `std.sys.Stdio.write_out_no_sigpipe` and `write_err_bytes_no_sigpipe` report a reader that
+  has gone as an error, and the process gets no SIGPIPE.
+- `Signals.Test.inject(signal)` and `is_watching(signal)` belong to the test layer of the
+  service.
+
+**Failures and matches, continued (phase A2)**
+
+- `if try f() is .Err(cause)` does not bind `cause`. Bind the result with `let` first, and
+  `if result is .Err(cause)` does.
+- `try` wraps a call that fails with exactly one type. For two, annotate, or catch one of
+  them nearer to the call.
+- A `catch` that no failure can reach is an error (`unreachable_catch_arm`), and so is a
+  failure that nothing handles (`unhandled_failure`). Between them they say exactly what a
+  call can do, which differs between the real service and a test layer.
+- `.None` needs an expected type also as the value of a `match` arm. Annotate the `let`.
+
+**Visibility (phase A2)**
+
+- A `priv` item is for its file and, by its bare name, for the other files of its namespace. A
+  private *method* (`priv fn T.f`) is for its file alone. Two test files of one namespace
+  that share a fixture need plain private functions around its methods.
+- A `priv` field can be read anywhere in the package, and written only in its namespace.
+
+**Values and ownership, continued (phase A2)**
+
+- A view of one field of a vector's element and a `mut` of another field of the same element
+  are refused together (`live_view`), though both are allowed on a struct that is not in a
+  vector. Do the work in a method of the element, where they are fields of one parameter.
+- There is no `std.mem.forget`. A linear value is consumed by a function that takes it, or not
+  at all.
+- `std.mem.take(mut place)` moves a vector out and leaves an empty one. A table of chunks
+  moves its chunks that way without copying a seat.
+
+**The simulated network, continued (phase A2)**
+
+- A connection attempt stays in the listener's queue until somebody accepts it, also after the
+  client has closed its end. A test that counts sockets at the end has to let its servers run
+  once more.
+- `std.sim.NetCtrl.reset_socket(raw_fd)` resets a connection, and takes with it what was
+  written and has not arrived.
+- Descriptor numbers are given out again from the lowest free one, as on Linux. Tests of stale
+  events rely on that.
+- A layer with state counts from zero each time it is provided. Provided in two places around
+  two calls, it is two layers. Provide it once around the whole run.
+- `std.sys.test_poll_set_interrupted(mut p, true)` makes `Poller.was_interrupted()` true, which
+  is how a test layer plays a wait that a signal cut short.
+
+**Found in the program and worth knowing as a user of the language (phase A2)**
+
+- Checked arithmetic is a trap also where a figure is only a statistic. A sum of times that can
+  overflow in days ends the program in days. `saturating_add` says what is meant.
+- On a kernel with transparent huge pages set to `always`, the stack of a thread may get one
+  page of 2 MiB or not, depending on its address. Two runs of one program then differ by
+  2 MiB of resident memory.
+- Blood compiles its output with Clang, and needs version 16 or newer. Ubuntu 22.04 ends at 15.
+
 ## Part 3: what we chose not to use
 
 - **A service of our own for events or samples.** One caller and one consumer do not need an
-  abstraction; a `Vec` passed by `mut` does the job in milestone 1. If milestone 2 gives the
-  samples several consumers, a service is the natural form, and that is the time to add it.
-- **Tasks and channels.** They work (see `experiments/tasks_tests.blood`). Phase A1 put every
-  endpoint in one reactor on one thread. Its tests gave no reason to split it. Its
-  measurements gave one that a better machine has to confirm or dismiss: at 32,000 probes a
-  second, on two processors shared with the servers, the one thread fell behind where the
-  reference's threads mostly did not ([decisions/0008](decisions/0008-concurrency-model.md)).
-  Several reactors as tasks in one scope are the fallback recorded there. A writer task for
-  output that must not hold up the reactor is the other place they may be wanted (phase B3).
-- **`verify`'s model checking.** The state space of one connection is covered by the
-  simulated scenarios and the random scripts. It becomes interesting for the reconnecting
-  state machine of milestone 2.
-- **FFI.** None in the product.
+  abstraction; a `Vec` passed by `mut` does the job.
+- **Tasks and scopes.** They work (see `experiments/tasks_tests.blood`) and were evaluated in
+  three places. For endpoints: one reactor does without them, and the owner has retained it
+  ([decisions/0008](decisions/0008-concurrency-model.md)). For output: a scope would wait for
+  a writer that is stuck ([decisions/0015](decisions/0015-output-isolation.md)). For signals:
+  the descriptor in the poller needs no one to wait for it.
+- **`verify`'s model checking.** The states of one connection are covered by the simulated
+  scenarios and the random scripts, and the ledger's bound by a search of our own over a model
+  (`scripts/ring-bound-search.py`), which can state the order of steps within a turn.
+- **More FFI than one call.**

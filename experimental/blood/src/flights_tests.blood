@@ -10,6 +10,34 @@ priv fn call(slot: u64, sent_ns: u64) -> Flight {
     Flight { slot, scheduled_ns: slot * 10, sent_ns, deadline_ns: sent_ns + 100, sent_late: false }
 }
 
+/// The call that `settle` gives up at `now_ns`, if it gives one up. Seats that it gives back
+/// on the way are not counted, but there may be no more of those than the ledger has seats.
+priv fn give_up(mut f: Flights, now_ns: u64) -> Option<Flight> {
+    for _ in 0..(f.count + 2) {
+        match f.settle(now_ns) {
+            .Nothing => return .None,
+            .Tidied => {},
+            .GivenUp { flight } => return .Some(flight),
+        }
+    }
+    assert false
+    .None
+}
+
+/// Settles until there is nothing left to do at `now_ns`, and returns the calls given up.
+priv fn settle_all(mut f: Flights, now_ns: u64) -> Vec<Flight> {
+    let given_up: Vec<Flight> = []
+    for _ in 0..(f.count + 2) {
+        match f.settle(now_ns) {
+            .Nothing => return given_up,
+            .Tidied => {},
+            .GivenUp { flight } => given_up.push(flight),
+        }
+    }
+    assert false
+    given_up
+}
+
 test "calls get consecutive identifiers from the first" {
     let f = Flights.starting_at(7)
     assert f.next_xid() == xid(7)
@@ -29,7 +57,7 @@ test "a reply takes out its own call, in any order" {
     assert f.land(xid(102)) == .Some(call(2, 20))
     assert f.land(xid(100)) == .Some(call(0, 0))
     assert f.open() == 0
-    assert f.oldest() == .None
+    assert f.next_due() == .None
 }
 
 test "a second reply with the same identifier answers nothing" {
@@ -55,50 +83,40 @@ test "an identifier that no call in flight has answers nothing" {
     assert f.open() == 1
 }
 
-test "a call is overdue from its deadline on, oldest first" {
+test "a call is given up from its deadline on, oldest first" {
     let f = Flights.starting_at(1)
     f.launch(call(0, 0))
     f.launch(call(1, 10))
-    assert f.next_deadline() == .Some(100)
-    assert f.take_overdue(99) == .None
-    assert f.take_overdue(100) == .Some(call(0, 0))
-    assert f.next_deadline() == .Some(110)
-    assert f.take_overdue(100) == .None
-    assert f.take_overdue(500) == .Some(call(1, 10))
-    assert f.take_overdue(500) == .None
-    assert f.next_deadline() == .None
+    assert f.next_due() == .Some(100)
+    assert f.settle(99) == .Nothing
+    assert f.settle(100) == .GivenUp { flight: call(0, 0) }
+    assert f.next_due() == .Some(110)
+    assert f.settle(100) == .Nothing
+    assert f.settle(500) == .GivenUp { flight: call(1, 10) }
+    assert f.settle(500) == .Nothing
+    assert f.next_due() == .None
 }
 
 test "a reply after its call was given up answers nothing" {
     let f = Flights.starting_at(1)
     f.launch(call(0, 0))
-    assert f.take_overdue(100).is_some()
+    assert f.settle(100) == .GivenUp { flight: call(0, 0) }
     assert f.land(xid(1)) == .None
 }
 
-test "an answered call is skipped when the oldest is asked for" {
+test "an answered call is passed over when the oldest is given up" {
     let f = Flights.starting_at(1)
     f.launch(call(0, 0))
     f.launch(call(1, 10))
     f.launch(call(2, 20))
-    // The middle call is answered first. The oldest is still the first.
+    // The middle call is answered first. The next to be given up is still the first.
     assert f.land(xid(2)).is_some()
-    assert f.oldest() == .Some(call(0, 0))
-    // When the first goes, the oldest is the third: the second was answered.
-    assert f.take_overdue(100) == .Some(call(0, 0))
-    assert f.oldest() == .Some(call(2, 20))
-    assert f.next_deadline() == .Some(120)
-}
-
-test "taking the oldest empties the ring in order" {
-    let f = Flights.starting_at(1)
-    f.launch(call(0, 0))
-    f.launch(call(1, 10))
-    f.launch(call(2, 20))
-    assert f.land(xid(2)).is_some()
-    assert f.take_oldest() == .Some(call(0, 0))
-    assert f.take_oldest() == .Some(call(2, 20))
-    assert f.take_oldest() == .None
+    assert f.next_due() == .Some(100)
+    // When the first goes, the seat of the second goes with it, and the third is next.
+    assert f.settle(100) == .GivenUp { flight: call(0, 0) }
+    assert f.next_due() == .Some(120)
+    assert f.settle(120) == .GivenUp { flight: call(2, 20) }
+    assert f.settle(120) == .Nothing
     assert f.open() == 0
 }
 
@@ -122,7 +140,7 @@ test "a reply for a call that left before the identifiers wrapped answers nothin
     f.launch(call(1, 10))
     f.launch(call(2, 20))
     // The call with the highest identifier is given up. The oldest call now has identifier 0.
-    assert f.take_overdue(100) == .Some(call(0, 0))
+    assert f.settle(100) == .GivenUp { flight: call(0, 0) }
     // Its reply is 4,294,967,295 calls "after" the oldest by the arithmetic of identifiers,
     // which is no call in flight.
     assert f.land(xid(0xffff_ffff)) == .None
@@ -147,54 +165,314 @@ test "a reply for a call that is not sent yet answers nothing, on either side of
     assert f.land(xid(0xffff_fffe)) == .Some(call(0, 0))
 }
 
-test "the ring grows while its calls span the wrap of the identifiers, and keeps them all" {
-    // Sixteen calls before the wrap and the rest after it, three times as many as the ring has
-    // seats, with the head moved away from position zero first.
-    let first = 0xffff_fff0u32 - 5
+test "a second reply around the wrap of the identifiers answers nothing, before the seat is given back and after" {
+    let f = Flights.starting_at(0xffff_ffff)
+    f.launch(call(0, 0))
+    f.launch(call(1, 10))
+    f.launch(call(2, 20))
+    // The call at zero is answered while the one before the wrap keeps its seat in use.
+    assert f.land(xid(0)) == .Some(call(1, 10))
+    assert f.land(xid(0)) == .None
+    // The call before the wrap is answered: both seats are given back.
+    assert f.land(xid(0xffff_ffff)) == .Some(call(0, 0))
+    assert f.land(xid(0xffff_ffff)) == .None
+    assert f.land(xid(0)) == .None
+    assert f.open() == 1
+    assert f.land(xid(1)) == .Some(call(2, 20))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chunks
+// ---------------------------------------------------------------------------------------------
+
+test "a ledger gets a chunk at a time, keeps every call where it is, and finds each by its identifier across the wrap" {
+    // Calls on both sides of the wrap of the identifiers, in more chunks than the first table
+    // names, with the oldest seat moved away from the start of its chunk first.
+    let first = 0xffff_ff00u32 - 5
     let f = Flights.starting_at(first)
-    let seats = f.seats()
+    assert f.seats() == 0
     for slot in 0..5 { f.launch(call(slot, slot)) }
+    assert f.seats() == CHUNK_SEATS
     for slot in 0..5 { assert f.land(xid(first.wrapping_add(slot.to_u32()))) == .Some(call(slot, slot)) }
-    for slot in 5..(5 + 3 * seats) { f.launch(call(slot, slot)) }
-    assert f.seats() == 4 * seats
-    assert f.next_xid() == xid(first.wrapping_add((5 + 3 * seats).to_u32()))
-    // Answered from the newest to the oldest, so that every seat is found by its position.
-    for back in 0..(3 * seats) {
-        let slot = 4 + 3 * seats - back
+    let calls = 9 * CHUNK_SEATS
+    for slot in 5..(5 + calls) {
+        f.launch(call(slot, slot))
+        // Never more than the calls need: the chunks they lie in.
+        assert f.seats() <= (chunks_for(slot - 4) - 1) * CHUNK_SEATS
+    }
+    assert f.seats() == 10 * CHUNK_SEATS
+    assert f.next_xid() == xid(first.wrapping_add((5 + calls).to_u32()))
+    // Answered from the newest to the oldest, so that every seat is found by its position and
+    // none is given back before the last.
+    for back in 0..calls {
+        let slot = 4 + calls - back
         assert f.land(xid(first.wrapping_add(slot.to_u32()))) == .Some(call(slot, slot))
     }
     assert f.open() == 0
 }
 
-test "the ring grows when more calls are in flight than it has seats, and keeps them all" {
-    let f = Flights.starting_at(1000)
-    let seats = f.seats()
-    // Move the head away from position zero first, so that growing has to unwrap the ring.
-    for slot in 0..5 { f.launch(call(slot, slot)) }
-    for slot in 0..5 { assert f.land(xid(1000 + slot.to_u32())) == .Some(call(slot, slot)) }
-    for slot in 5..(5 + 3 * seats) { f.launch(call(slot, slot)) }
-    assert f.seats() == 4 * seats
-    assert f.open() == 3 * seats
-    for slot in 5..(5 + 3 * seats) {
-        assert f.land(xid(1000 + slot.to_u32())) == .Some(call(slot, slot))
+test "a ledger that is emptied as fast as it fills stays at one chunk, and at two across the end of one" {
+    let f = Flights.starting_at(0)
+    for slot in 0..(10 * CHUNK_SEATS) {
+        f.launch(call(slot, slot))
+        assert f.land(xid(slot.to_u32())) == .Some(call(slot, slot))
+        // The chunk that was just emptied is kept for the next seat, and no other.
+        assert f.seats() <= 2 * CHUNK_SEATS
     }
+    assert f.most_seats() <= 2 * CHUNK_SEATS
+    assert f.most_in_use() == 1
+}
+
+test "a ledger that grew gives its chunks back as it empties, and allocates nothing in a larger piece than a chunk" {
+    let f = Flights.starting_at(7)
+    let calls = 100 * CHUNK_SEATS
+    let largest = 0u64
+    for slot in 0..calls {
+        let before = std.perf.heap_bytes()
+        f.launch(call(slot, slot))
+        let took = std.perf.heap_bytes() - before
+        if took > largest { largest = took }
+    }
+    assert f.seats() == 100 * CHUNK_SEATS
+    assert f.most_in_use() == calls
+    // The largest piece is a chunk, or the table that names 128 chunks. Nothing was ever
+    // allocated that holds every call. The allocator counts eight bytes for each piece.
+    assert largest <= std.num.max(chunk_bytes(), 128 * std.mem.size_of<Vec<Seat>>()) + 2 * chunk_bytes()
+    assert largest < calls * seat_bytes() / 8
+    // Given up in order, each call gives its seat back at once.
+    for slot in 0..calls {
+        assert f.settle(1_000_000) == .GivenUp { flight: call(slot, slot) }
+        assert f.seats() <= (chunks_for(calls - slot - 1)) * CHUNK_SEATS
+    }
+    assert f.open() == 0
+    // One chunk is kept for the next call, and the table is as small as it began.
+    assert f.seats() <= 2 * CHUNK_SEATS
+    assert f.chunks.len() == FIRST_TABLE
+    assert f.most_seats() == 100 * CHUNK_SEATS
+    // The ledger goes on where it was.
+    assert f.next_xid() == xid(7 + calls.to_u32())
+    f.launch(call(calls, 5))
+    assert f.land(xid(7 + calls.to_u32())) == .Some(call(calls, 5))
+}
+
+test "a ledger remembers the most seats it had, through a smaller burst after it" {
+    let f = Flights.starting_at(0)
+    let sent = 0u64
+    for burst in [10 * CHUNK_SEATS, 3 * CHUNK_SEATS] {
+        for _ in 0..burst {
+            f.launch(call(sent, sent))
+            sent += 1
+        }
+        for _ in 0..burst {
+            let settled = f.settle(1_000_000)
+            assert settled is .GivenUp { .. }
+        }
+        assert f.open() == 0
+        assert f.seats() <= 2 * CHUNK_SEATS
+        // The second burst allocates chunks too, and fewer of them.
+        assert f.most_seats() == 10 * CHUNK_SEATS
+        assert f.most_in_use() == 10 * CHUNK_SEATS
+    }
+}
+
+test "a ledger whose table went back to its first size goes on in the chunk it was in" {
+    // 330 calls lie in six chunks, which takes a table of eight. When they are all given up,
+    // the next seat is the eleventh of chunk 5, and that chunk and a spare one are left.
+    let f = Flights.starting_at(0)
+    for slot in 0..330u64 { f.launch(call(slot, slot)) }
+    assert f.chunks.len() == 8
+    for slot in 0..330u64 { assert f.settle(1_000_000) == .GivenUp { flight: call(slot, slot) } }
+    assert f.chunks.len() == FIRST_TABLE
+    assert f.seats() == 2 * CHUNK_SEATS
+    // The next 60 calls take the rest of chunk 5 and a part of chunk 6: the two that are there.
+    for slot in 330..390u64 { f.launch(call(slot, slot)) }
+    assert f.seats() == 2 * CHUNK_SEATS
+    for slot in 330..390u64 { assert f.land(xid(slot.to_u32())) == .Some(call(slot, slot)) }
+}
+
+test "what a ledger takes at the most is what capacity says for its calls" {
+    for calls in [1u64, 21, 46, 64, 65, 88, 130, 6_007] {
+        // The worst placement: the first call in the last seat of a chunk.
+        let f = Flights.starting_at(0)
+        for slot in 0..(CHUNK_SEATS - 1) {
+            f.launch(call(slot, slot))
+            assert f.land(xid(slot.to_u32())).is_some()
+        }
+        let bytes_before = std.perf.heap_bytes()
+        for slot in 0..calls { f.launch(call(slot, slot)) }
+        assert f.most_in_use() == calls
+        assert f.seats() <= chunks_for(calls) * CHUNK_SEATS
+        assert f.chunks.len() <= table_places_for(chunks_for(calls))
+        // What it allocated on the way, old tables included, is no more than twice the figure.
+        assert std.perf.heap_bytes() - bytes_before <= 2 * bytes_for(calls)
+    }
+    // The 21 calls of the default settings: two chunks when they lie across the end of one,
+    // and the spare one.
+    assert bytes_for(21) == 3 * chunk_bytes() + 4 * std.mem.size_of<Vec<Seat>>()
+    assert chunks_for(1) == 3
+    assert chunks_for(64) == 3
+    assert chunks_for(65) == 4
+    assert table_places_for(3) == 4
+    assert table_places_for(5) == 8
+    assert table_places_for(96) == 128
+}
+
+test "giving back the seats behind an old call is done a chunk's worth at a time" {
+    // A thousand calls, all answered but the oldest, which keeps every seat in use.
+    let f = Flights.starting_at(50)
+    for slot in 0..1_000u64 { f.launch(call(slot, slot)) }
+    for slot in 1..1_000u64 { assert f.land(xid(50 + slot.to_u32())).is_some() }
+    assert f.open() == 1
+    assert f.count == 1_000
+    // The oldest is answered. Its reply gives back a chunk's worth of seats and no more.
+    assert f.land(xid(50)) == .Some(call(0, 0))
+    assert f.count == 1_000 - CHUNK_SEATS
+    // The rest is waiting, and the ledger says so: there is something to do at once.
+    assert f.next_due() == .Some(0)
+    let steps = 0u64
+    loop {
+        if steps > 100 { break }
+        let before = f.count
+        match f.settle(0) {
+            .Nothing => break,
+            .Tidied => assert before - f.count <= CHUNK_SEATS,
+            .GivenUp { .. } => assert false,
+        }
+        steps += 1
+        continue
+    }
+    assert steps == (1_000 - CHUNK_SEATS + CHUNK_SEATS - 1) / CHUNK_SEATS
+    assert f.count == 0
+    assert f.next_due() == .None
+    assert f.next_xid() == xid(1_050)
+}
+
+// ---------------------------------------------------------------------------------------------
+// A connection that is gone, and an identifier that was used up
+// ---------------------------------------------------------------------------------------------
+
+test "the calls of a lost connection are given up one at a time whatever their deadlines, and no reply answers one" {
+    let f = Flights.starting_at(10)
+    for slot in 0..5u64 { f.launch(call(slot, slot)) }
+    assert f.land(xid(12)) == .Some(call(2, 2))
+    f.doom()
+    assert f.doomed() == 5
+    // There is something to do at once, long before any deadline.
+    assert f.next_due() == .Some(0)
+    // A reply with the identifier of a call of the old connection answers nothing, whatever
+    // connection it arrives on.
+    assert f.land(xid(10)) == .None
+    assert f.land(xid(13)) == .None
+    assert f.open() == 4
+    assert f.settle(0) == .GivenUp { flight: call(0, 0) }
+    assert f.settle(0) == .GivenUp { flight: call(1, 1) }
+    // The seat of the call that was answered before goes with the second.
+    assert f.settle(0) == .GivenUp { flight: call(3, 3) }
+    assert f.doomed() == 1
+    assert f.settle(0) == .GivenUp { flight: call(4, 4) }
+    assert f.doomed() == 0
+    assert f.settle(0) == .Nothing
+    assert f.next_due() == .None
+    assert f.next_xid() == xid(15)
+}
+
+test "calls of the next connection are answered while those of the lost one are still being given up" {
+    let f = Flights.starting_at(0)
+    for slot in 0..300u64 { f.launch(call(slot, slot)) }
+    f.doom()
+    // A new connection, and two calls on it, before the old ones are all reported.
+    assert f.settle(0) == .GivenUp { flight: call(0, 0) }
+    f.launch(call(300, 500))
+    f.launch(call(301, 510))
+    assert f.doomed() == 299
+    assert f.open() == 301
+    // The new calls are answered by their identifiers. The old ones are not.
+    assert f.land(xid(299)) == .None
+    assert f.land(xid(301)) == .Some(call(301, 510))
+    assert f.land(xid(301)) == .None
+    // The old ones go first, each exactly once, and then the ledger waits for the deadline of
+    // the new call that is left.
+    for slot in 1..300u64 { assert f.settle(0) == .GivenUp { flight: call(slot, slot) } }
+    assert f.doomed() == 0
+    assert f.settle(0) == .Nothing
+    assert f.next_due() == .Some(600)
+    assert f.land(xid(300)) == .Some(call(300, 500))
     assert f.open() == 0
 }
 
-test "a ring that is emptied as fast as it fills does not grow" {
+test "a connection lost twice in a row dooms what the first loss left and what came after" {
     let f = Flights.starting_at(0)
-    let seats = f.seats()
-    for slot in 0..(10 * seats) {
-        f.launch(call(slot, slot))
-        assert f.land(xid(slot.to_u32())) == .Some(call(slot, slot))
-    }
-    assert f.seats() == seats
+    for slot in 0..3u64 { f.launch(call(slot, slot)) }
+    f.doom()
+    assert f.settle(0) == .GivenUp { flight: call(0, 0) }
+    f.launch(call(3, 50))
+    f.doom()
+    assert f.doomed() == 3
+    assert f.land(xid(3)) == .None
+    assert settle_all(mut f, 0) == [call(1, 1), call(2, 2), call(3, 50)]
+    assert f.open() == 0
+}
+
+test "the identifier of the oldest call is that of the call which is given up next, through answers, lost connections, identifiers used up and the wrap" {
+    let f = Flights.starting_at(0xffff_fffe)
+    // Nothing in flight: the oldest is the one the next call will carry.
+    assert f.oldest_xid() == xid(0xffff_fffe)
+    assert f.oldest_xid() == f.next_xid()
+    for slot in 0..5u64 { f.launch(call(slot, slot)) }
+    assert f.oldest_xid() == xid(0xffff_fffe)
+    assert f.next_xid() == xid(3)
+    // An answer to a call that is not the oldest leaves the oldest where it is.
+    assert f.land(xid(0)) == .Some(call(2, 2))
+    assert f.oldest_xid() == xid(0xffff_fffe)
+    // Each call that is given up carried the identifier that was the oldest just before.
+    assert f.settle(1_000) == .GivenUp { flight: call(0, 0) }
+    assert f.oldest_xid() == xid(0xffff_ffff)
+    // The seat of the answered call goes with the one before it, across the wrap.
+    assert f.settle(1_000) == .GivenUp { flight: call(1, 1) }
+    assert f.oldest_xid() == xid(1)
+    // An answer to the oldest call moves it on as well.
+    assert f.land(xid(1)) == .Some(call(3, 3))
+    assert f.oldest_xid() == xid(2)
+    // An identifier that is used up without a call, behind a call in flight, is passed over
+    // when that call goes.
+    f.skip_xid()
+    assert f.next_xid() == xid(4)
+    assert f.oldest_xid() == xid(2)
+    f.doom()
+    assert f.settle(0) == .GivenUp { flight: call(4, 4) }
+    assert f.oldest_xid() == xid(4)
+    assert f.oldest_xid() == f.next_xid()
+    assert f.settle(0) == .Nothing
+}
+
+test "an identifier that was used up without a call is never given to a call, with calls in flight or without" {
+    let f = Flights.starting_at(0xffff_fffe)
+    // With nothing in flight the next call simply gets the identifier after it.
+    f.skip_xid()
+    assert f.next_xid() == xid(0xffff_ffff)
+    assert f.open() == 0
+    assert f.next_due() == .None
+    f.launch(call(0, 0))
+    // With a call in flight the identifier keeps its place among them.
+    f.skip_xid()
+    assert f.next_xid() == xid(1)
+    f.launch(call(1, 10))
+    assert f.open() == 2
+    // A reply with the identifier that was used up answers nothing.
+    assert f.land(xid(0)) == .None
+    assert f.land(xid(1)) == .Some(call(1, 10))
+    assert f.land(xid(0xffff_ffff)) == .Some(call(0, 0))
+    assert f.land(xid(0)) == .None
+    assert f.open() == 0
+    assert f.next_xid() == xid(2)
 }
 
 /// What `Flights` must do, written the plain way: a list that is searched.
 priv struct Model {
     xids: Vec<u32>
     calls: Vec<Flight>
+    /// True for a call of a connection that is gone.
+    doomed: Vec<bool>
     next: u32
 }
 
@@ -209,56 +487,76 @@ priv fn Model.take(mut m: Model, index: u64) -> Flight {
     let flight = m.calls[index]
     let _ = try m.xids.remove(index)
     let _ = try m.calls.remove(index)
+    let _ = try m.doomed.remove(index)
     flight
 }
 
-test "the ring answers like a searched list, whatever is done to it" (seed: u64, mut random: std.Tape) {
-    let first = if random.pick(2) == 0 { 0xffff_fff0u32 } else { random.pick(0x1_0000_0000).to_u32() }
+test "the ledger answers like a searched list, whatever is done to it" (seed: u64, mut random: std.Tape) {
+    let first = if random.pick(2) == 0 { 0xffff_ff00u32 + random.pick(256).to_u32() } else { random.pick(0x1_0000_0000).to_u32() }
     let f = Flights.starting_at(first)
-    let model = Model { xids: [], calls: [], next: first }
+    let model = Model { xids: [], calls: [], doomed: [], next: first }
     let now = 0u64
-    for step in 0..200 {
+    for step in 0..400 {
         now += random.pick(40)
-        match random.pick(6) {
-            0 | 1 | 2 => {
+        match random.pick(16) {
+            0 | 1 | 2 | 3 | 4 | 5 | 6 => {
                 let flight = call(step, now)
                 assert f.next_xid() == xid(model.next)
                 f.launch(flight)
                 model.xids.push(model.next)
                 model.calls.push(flight)
+                model.doomed.push(false)
                 model.next = model.next.wrapping_add(1)
             },
-            3 | 4 => {
+            7 | 8 | 9 | 10 => {
                 // A reply: for a call in flight, for one that left, or for none at all.
                 let wanted = match random.pick(4) {
                     0 => random.pick(0x1_0000_0000).to_u32(),
-                    1 => model.next.wrapping_sub(1 + random.pick(80).to_u32()),
+                    1 => model.next.wrapping_sub(1 + random.pick(300).to_u32()),
                     _ => if model.xids.len() == 0 { model.next } else { model.xids[random.pick(model.xids.len())] },
                 }
                 let expected: Option<Flight> = match model.position(wanted) {
-                    .Some(index) => .Some(model.take(index)),
+                    .Some(index) => if model.doomed[index] { .None } else { .Some(model.take(index)) },
                     .None => .None,
                 }
                 assert f.land(xid(wanted)) == expected
             },
-            _ => {
-                // The deadlines have come for every call sent 100 ns ago or longer.
+            11 | 12 | 13 => {
+                // Everything there is to give up at this moment: the calls of a lost
+                // connection, and those sent 100 ns ago or longer.
+                let given_up = settle_all(mut f, now)
+                let expected: Vec<Flight> = []
                 loop {
-                    let expected: Option<Flight> = if model.calls.len() > 0 && model.calls[0].deadline_ns <= now { .Some(model.take(0)) } else { .None }
-                    assert f.take_overdue(now) == expected
-                    if expected.is_none() { break }
+                    if model.calls.len() == 0 { break }
+                    if !model.doomed[0] && model.calls[0].deadline_ns > now { break }
+                    expected.push(model.take(0))
                     continue
                 }
+                assert given_up == expected
+            },
+            14 => {
+                // The connection is lost.
+                f.doom()
+                for index in 0..model.doomed.len() { model.doomed[index] = true }
+            },
+            _ => {
+                // A request that could not be written uses up its identifier.
+                assert f.next_xid() == xid(model.next)
+                f.skip_xid()
+                model.next = model.next.wrapping_add(1)
             },
         }
         assert f.open() == model.calls.len()
-        let oldest: Option<Flight> = if model.calls.len() > 0 { .Some(model.calls[0]) } else { .None }
-        assert f.oldest() == oldest
+        assert f.next_xid() == xid(model.next)
+        // The seats in use never outnumber the identifiers from the oldest call in flight to
+        // the newest, and the chunks are no more than those seats need.
+        if model.xids.len() > 0 { assert f.count <= model.next.wrapping_sub(model.xids[0]).to_u64() + CHUNK_SEATS + 400 }
+        assert f.seats() <= chunks_for(f.count) * CHUNK_SEATS
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// How large the ring can get
+// How many calls the ledger can hold
 // ---------------------------------------------------------------------------------------------
 //
 // What the reactor does for an endpoint in one turn, as far as the ring sees it
@@ -267,19 +565,21 @@ test "the ring answers like a searched list, whatever is done to it" (seed: u64,
 //  1. If no batch is unfinished, it reads the clock. The slots due by that reading are the
 //     batch.
 //  2. It goes through the batch in the order of the slots. A slot further behind the batch's
-//     reading than the timeout is not sent. For each of the others it writes a call, until
-//     it has written `SENDS_PER_TURN` of them. What is left of the batch waits for the next
-//     turn, which follows at once and keeps the reading.
-//  3. It reads the clock again and takes out every call whose deadline has come.
+//     reading than the timeout is not sent. For each of the others it reads the clock again
+//     and writes a call, unless the slot is further behind that reading than the timeout,
+//     until it has written `SENDS_PER_TURN` of them. What is left of the batch waits for the
+//     next turn, which follows at once and keeps the batch's reading.
+//  3. It reads the clock again and takes out the calls whose deadline has come, at most
+//     `SETTLES_PER_TURN` of them.
 //
 // The client can be held up before any of these. `scripts/ring-bound-search.py` visits every
-// placement of stalls on a model of this turn and finds that the ring never holds more than
-// `3 * q + 3 + SENDS_PER_TURN` calls, with `q = timeout / interval` in whole numbers, which is
-// what `nfspulse.capacity.most_calls` says. The tests below put a ring through the same turn:
-// the steady state, a backlog, the worst case that the search finds, and stalls at random.
-// `prober_tests.blood` drives the worst case through the reactor itself.
+// placement of stalls on a model of this turn and finds that the ledger never holds more than
+// `2 * q + 2 + SENDS_PER_TURN` calls, with `q = timeout / interval` in whole numbers, which is
+// what `nfspulse.capacity.most_calls` says. The tests below put a ledger through the same
+// turn: the steady state, a backlog, the worst case that the search finds, and stalls at
+// random. `prober_tests.blood` drives the worst case through the reactor itself.
 
-/// The part of an endpoint that decides what goes into the ring. Slot `n` is due at
+/// The part of an endpoint that decides what goes into the ledger. Slot `n` is due at
 /// `n * interval_ns`.
 priv struct Turns {
     interval_ns: u64
@@ -316,7 +616,8 @@ priv fn Turns.turn(mut t: Turns, mut f: Flights, read_ns: u64, write_ns: u64, ex
     loop {
         if !t.has_batch() || written == nfspulse.endpoint.SENDS_PER_TURN { break }
         let due_ns = t.next_slot * t.interval_ns
-        if t.batch_read_ns - due_ns <= t.timeout_ns {
+        // In time by the batch's reading, and still in time at the moment of the write.
+        if t.batch_read_ns - due_ns <= t.timeout_ns && write_ns - due_ns <= t.timeout_ns {
             f.launch(Flight { slot: t.next_slot, scheduled_ns: due_ns, sent_ns: write_ns, deadline_ns: write_ns + t.timeout_ns, sent_late: false })
             written += 1
         }
@@ -324,8 +625,8 @@ priv fn Turns.turn(mut t: Turns, mut f: Flights, read_ns: u64, write_ns: u64, ex
         continue
     }
     let in_use = f.count
-    for _ in 0..in_use {
-        if f.take_overdue(expire_ns).is_none() { break }
+    for _ in 0..nfspulse.endpoint.SETTLES_PER_TURN {
+        if f.settle(expire_ns) == .Nothing { break }
     }
     in_use
 }
@@ -335,7 +636,7 @@ priv fn Turns.prompt_turn(mut t: Turns, mut f: Flights, now_ns: u64) -> u64 {
     t.turn(mut f, now_ns, now_ns, now_ns)
 }
 
-test "a steady client against a silent server keeps one timeout's worth of calls in the ring" {
+test "a steady client against a silent server keeps one timeout's worth of calls in the ledger" {
     // A probe every 10 ns with 100 ns to be answered, and a server that answers nothing.
     let f = Flights.starting_at(0)
     let turns = Turns.new(10, 100)
@@ -344,12 +645,13 @@ test "a steady client against a silent server keeps one timeout's worth of calls
         let in_use = turns.prompt_turn(mut f, n * 10)
         if in_use > most { most = in_use }
     }
-    // Calls sent at t - 100 to t are in the ring when the call of t has just been sent: the
+    // Calls sent at t - 100 to t are in the ledger when the call of t has just been sent: the
     // one sent at t - 100 is overdue, and is taken out in the same turn.
     assert most == 11
     assert most == nfspulse.capacity.calls_in_step(10, 100, 1)
     assert f.open() == 10
-    assert f.seats() == 32
+    // Eleven calls lie in one chunk, or across the end of one in two, and one chunk is spare.
+    assert f.most_seats() <= 3 * CHUNK_SEATS
 }
 
 test "a backlog adds no more than one turn's writes to the calls that were in flight before it" {
@@ -366,42 +668,43 @@ test "a backlog adds no more than one turn's writes to the calls that were in fl
     for n in 0..9u64 { assert turns.prompt_turn(mut f, 110 + n * 10) == 12 + n }
     assert turns.prompt_turn(mut f, 199) == 20
     // Held up again, until 300. Eleven slots are due, from 200 to 300, and all twenty calls in
-    // the ring are overdue. The turn writes four calls and then takes the twenty out: 24 in
-    // the ring at the most, and not 31, which is what a turn that wrote its whole batch first
-    // would come to.
+    // the ledger are overdue. The turn writes four calls and then takes the twenty out: 24 in
+    // the ledger at the most, and not 31, which is what a turn that wrote its whole batch
+    // first would come to.
     assert turns.prompt_turn(mut f, 300) == 24
     assert turns.prompt_turn(mut f, 300) == 8
     assert turns.prompt_turn(mut f, 300) == 11
     assert f.open() == 11
-    assert f.seats() == 32
+    assert f.most_seats() <= 3 * CHUNK_SEATS
 }
 
-test "the stalls that fill the ring most leave 3q + 3 calls and one turn's writes in it" {
-    // A probe every 10 ns with 59 ns to be answered, and no answers: q = 5. This is the way
-    // to the most calls that `scripts/ring-bound-search.py` finds for such settings.
+test "a batch that is written late loses the slots that are too old by then, and the stalls that fill the ledger most leave 2q + 2 calls and one turn's writes in it" {
+    // A probe every 10 ns with 59 ns to be answered, and no answers: q = 5.
     let f = Flights.starting_at(0)
     let turns = Turns.new(10, 59)
     // Held up until 59, the client reads the clock: the six slots from 0 to 50 are due, none
-    // more than 59 behind. Held up again before the first write, until 117. The six calls
-    // leave then, four in one turn and two in the next, with their deadlines at 176.
-    assert turns.turn(mut f, 59, 117, 117) == 4
-    assert turns.turn(mut f, 117, 117, 117) == 6
+    // more than 59 behind. Held up again before the first write, until 117. By then only the
+    // slot of 60 or later would be in time: none of the six is written. Before the write was
+    // judged by its own moment, all six left here, 117 behind the first of them.
+    assert turns.turn(mut f, 59, 117, 117) == 0
+    assert f.open() == 0
     // The next batch is read at 117: the six slots from 60 to 110, none more than 59 behind.
-    assert turns.prompt_turn(mut f, 117) == 10
-    assert turns.prompt_turn(mut f, 117) == 12
-    // The slots from 120 to 170 are served on time: eighteen calls, none overdue yet.
-    for n in 0..6u64 { assert turns.prompt_turn(mut f, 120 + n * 10) == 13 + n }
+    // Four leave in one turn and two in the next, with their deadlines at 176.
+    assert turns.prompt_turn(mut f, 117) == 4
+    assert turns.prompt_turn(mut f, 117) == 6
+    // The slots from 120 to 170 are served on time: twelve calls, none overdue yet.
+    for n in 0..6u64 { assert turns.prompt_turn(mut f, 120 + n * 10) == 7 + n }
     // Held up from before 176 until 210: the four slots from 180 to 210 are due, and the turn
-    // writes their calls before it looks for overdue ones.
-    assert turns.prompt_turn(mut f, 210) == 22
-    assert nfspulse.capacity.most_calls(10, 59, 1) == 22
-    // The turn then took out the twelve with their deadline at 176 and the four that were
-    // sent from 120 to 150. The ring never had to grow: 22 calls fit in 32 seats.
+    // writes their calls before it looks for overdue ones. That is the most there can be.
+    assert turns.prompt_turn(mut f, 210) == 16
+    assert nfspulse.capacity.most_calls(10, 59, 1) == 16
+    // The turn then took out the six with their deadline at 176 and the four that were sent
+    // from 120 to 150.
     assert f.open() == 6
-    assert f.seats() == 32
+    assert f.most_in_use() == 16
 }
 
-test "the ring never holds more than 3q + 3 calls and one turn's writes, wherever the client is held up and whatever the replies" (seed: u64, mut random: std.Tape) {
+test "the ledger never holds more than 2q + 2 calls and one turn's writes, wherever the client is held up and whatever the replies" (seed: u64, mut random: std.Tape) {
     let interval_ns = 1 + random.pick(20)
     let timeout_ns = 1 + random.pick(200)
     let limit = nfspulse.capacity.most_calls(interval_ns, timeout_ns, 1)
@@ -424,11 +727,12 @@ test "the ring never holds more than 3q + 3 calls and one turn's writes, whereve
         if random.pick(4) == 0 { now_ns += random.pick(2 * timeout_ns + 1) }
         let in_use = turns.turn(mut f, read_ns, write_ns, now_ns)
         assert in_use <= limit
-        // The ring doubles from 32 seats, so it is never twice as large as what it had to hold.
-        assert f.seats() <= std.num.max(32, 2 * limit)
-        // After the turn nothing overdue is left.
-        if f.next_deadline() is .Some(deadline_ns) { assert deadline_ns > now_ns }
+        // The chunks are what the limit's calls can lie in, and never more.
+        assert f.seats() <= chunks_for(limit) * CHUNK_SEATS
+        // After the turn nothing overdue is left, unless the turn has given up all it may.
+        if f.next_due() is .Some(due_ns) { assert due_ns > now_ns || in_use > nfspulse.endpoint.SETTLES_PER_TURN }
     }
+    assert f.most_in_use() <= limit
 }
 
 /// The server answers some of the calls in flight, in no particular order. A seat whose call

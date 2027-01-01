@@ -1,4 +1,9 @@
 /// Tests of `nfspulse.headless`.
+///
+/// The runs here are carried out on a simulated host, by the program's own functions from
+/// `probe_and_tell` down. What is above that in `run_and` starts threads and blocks signals,
+/// which a simulated host has neither of: `scripts/output-and-signals.py` tests that part on
+/// the program itself.
 namespace nfspulse.headless
 
 priv const MS: u64 = 1_000_000
@@ -11,33 +16,38 @@ priv fn options(arguments: Vec<str>) -> nfspulse.options.Options fails { cli.Usa
 // What this build carries out
 // ---------------------------------------------------------------------------------------------
 
-test "a counted run against any number of targets is what this build carries out" {
-    let one = request_of(options(["--count", "50", "--interval", "20", "--timeout", "500", "--port", "12049", "192.0.2.7"])?)?
-    assert one == Request { targets: ["192.0.2.7"], port: 12049, interval_ms: 20, timeout_ms: 500, count: 50 }
-    let three = request_of(options(["--count", "1", "nfs1", "nfs2", "192.0.2.9"])?)?
+test "a run against any number of targets is what this build carries out, counted or not" {
+    let one = request_of(options(["--count", "50", "--interval", "20", "--timeout", "500", "--port", "12049", "192.0.2.7"])?, false)?
+    assert one == Request { targets: ["192.0.2.7"], port: 12049, interval_ms: 20, timeout_ms: 500, count: .Some(50) }
+    // A counted run prints a summary at its end, on a terminal as anywhere else.
+    let three = request_of(options(["--count", "1", "nfs1", "nfs2", "192.0.2.9"])?, true)?
     assert three.targets == ["nfs1", "nfs2", "192.0.2.9"]
+    // Without --count the run goes on until it is told to stop.
+    let endless = request_of(options(["nfs1"])?, false)?
+    assert endless.count == .None
 }
 
 test "the defaults are the reference's" {
-    let request = request_of(options(["--count", "1", "nfs1"])?)?
-    assert request == Request { targets: ["nfs1"], port: 2049, interval_ms: 100, timeout_ms: 2000, count: 1 }
+    let request = request_of(options(["--count", "1", "nfs1"])?, false)?
+    assert request == Request { targets: ["nfs1"], port: 2049, interval_ms: 100, timeout_ms: 2000, count: .Some(1) }
 }
 
 test "what this build does not do yet is refused, by name" {
-    assert (try request_of(options(["--count", "1", "--export", "/data", "nfs1"])?)) == .Err(NotYet.Export)
-    assert (try request_of(options(["--count", "1", "--export", "/data", "--mount-port", "20048", "nfs1"])?)) == .Err(NotYet.Export)
-    assert (try request_of(options(["--count", "1", "--reserved-port", "nfs1"])?)) == .Err(NotYet.ReservedPort)
-    assert (try request_of(options(["--count", "1", "--json", "nfs1"])?)) == .Err(NotYet.Json)
-    assert (try request_of(options(["nfs1"])?)) == .Err(NotYet.TerminalUi)
+    assert (try request_of(options(["--count", "1", "--export", "/data", "nfs1"])?, false)) == .Err(NotYet.Export)
+    assert (try request_of(options(["--count", "1", "--export", "/data", "--mount-port", "20048", "nfs1"])?, false)) == .Err(NotYet.Export)
+    assert (try request_of(options(["--count", "1", "--reserved-port", "nfs1"])?, false)) == .Err(NotYet.ReservedPort)
+    assert (try request_of(options(["--count", "1", "--json", "nfs1"])?, false)) == .Err(NotYet.Json)
+    // A run without --count shows the terminal UI when its output is a terminal, and this
+    // build has none. Anywhere else it is carried out.
+    assert (try request_of(options(["nfs1"])?, true)) == .Err(NotYet.TerminalUi)
+    assert (try request_of(options(["nfs1"])?, false)) is .Ok(_)
 }
 
 test "every refusal names this phase and the phase the feature comes with" {
-    assert NotYet.Export.message() == "this experimental Blood build is at phase A1 on its way to a beta: --export needs the MOUNT protocol and the GETATTR probe, which come with phase B1"
-    assert NotYet.TerminalUi.message().contains("phase C") && NotYet.TerminalUi.message().contains("--count N")
+    assert NotYet.Export.message() == "this experimental Blood build is at phase A2 on its way to a beta: --export needs the MOUNT protocol and the GETATTR probe, which come with phase B1"
+    assert NotYet.TerminalUi.message() == "this experimental Blood build is at phase A2 on its way to a beta: the terminal UI comes with phase C; give --count N to print a summary after N probes, or send the output to a file or a pipe to probe until Ctrl-C"
     assert NotYet.Json.message().contains("phase B3")
     assert NotYet.ReservedPort.message().contains("phase B1")
-    assert NotYet.ProbesAbove { endpoints: 1, count: 8_000_001 }.message() == "this experimental Blood build is at phase A1 on its way to a beta: --count 8000001 is above 8000000 probes in all, the most this build takes until the histograms of phase B2"
-    assert NotYet.ProbesAbove { endpoints: 2, count: 4_000_001 }.message().contains("--count 4000001 for each of 2 endpoints is above 8000000 probes in all")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -138,33 +148,63 @@ test "the first calls of the endpoints carry XIDs that are 2^24 apart, and the f
 // Limits
 // ---------------------------------------------------------------------------------------------
 
-priv fn request(interval_ms: u64, timeout_ms: u64, count: u64) -> Request {
+priv fn request(interval_ms: u64, timeout_ms: u64, count: Option<u64>) -> Request {
     Request { targets: [], port: 2049, interval_ms, timeout_ms, count }
 }
 
-priv fn refusal(r: Request, endpoints: u64) -> str {
-    try { check_limits(r, endpoints)?; "accepted" } catch { failure => failure.message() }
+priv fn refusal(r: Request, endpoints: u64, open_files: Option<u64>) -> str {
+    try { check_limits(r, endpoints, open_files)?; "accepted" } catch { failure => failure.message() }
 }
 
-test "a run may have eight million probes in all, and one more is refused by name" {
-    assert refusal(request(100, 2_000, 8_000_000), 1) == "accepted"
-    assert refusal(request(100, 2_000, 8_000_001), 1).contains("--count 8000001 is above 8000000 probes in all")
-    assert refusal(request(100, 2_000, 80_000), 100) == "accepted"
-    assert refusal(request(100, 2_000, 80_001), 100).contains("--count 80001 for each of 100 endpoints is above 8000000 probes in all")
-    // The largest count the command line takes does not overflow the sum.
-    assert refusal(request(100, 2_000, std.u64.MAX), 256).contains("above 8000000 probes in all")
+test "a run of any length is taken: nothing that a run keeps grows with it" {
+    assert refusal(request(100, 2_000, .Some(std.u64.MAX)), 256, .None) == "accepted"
+    assert refusal(request(100, 2_000, .None), 256, .None) == "accepted"
+    assert refusal(request(1, 2_000, .None), 256, .None) == "accepted"
 }
 
 test "a run whose calls in flight could take more than the budget is refused with what to change" {
-    // The shortest interval with the longest timeout: 180,007 calls in 262,144 seats of 48
-    // bytes, 12 MiB for an endpoint. 85 endpoints are 1,020 MiB and 86 are 1,032 MiB.
-    assert refusal(request(1, 60_000, 10), 85) == "accepted"
-    assert refusal(request(1, 60_000, 10), 86) == "a probe every 1 ms with 60000 ms to be answered can leave 180007 calls unanswered at an endpoint, and keeping track of them for 86 endpoints could take 1032 MiB, above the limit of 1024 MiB; give a longer --interval or a shorter --timeout, or at most 85 endpoints"
-    assert refusal(request(1, 60_000, 10), 256).contains("for 256 endpoints could take 3072 MiB")
+    // The shortest interval with the longest timeout: 120,006 calls, in 1,878 chunks of 3 KiB
+    // and a table of 2,048 places, 5,818,368 bytes for an endpoint. 184 endpoints are
+    // 1,021 MiB and 185 are 1,027 MiB.
+    assert refusal(request(1, 60_000, .Some(10)), 184, .None) == "accepted"
+    assert refusal(request(1, 60_000, .Some(10)), 185, .None) == "a probe every 1 ms with 60000 ms to be answered can leave 120006 calls unanswered at an endpoint, and keeping track of them for 185 endpoints could take 1027 MiB, above the limit of 1024 MiB; give a longer --interval or a shorter --timeout, or at most 184 endpoints"
+    assert refusal(request(1, 60_000, .None), 256, .None).contains("for 256 endpoints could take 1421 MiB")
     // Nothing the command line takes is refused for one endpoint, or for 256 at the defaults.
-    assert refusal(request(1, 60_000, 10), 1) == "accepted"
-    assert refusal(request(100, 2_000, 10), 256) == "accepted"
-    assert refusal(request(1, 2_000, 10), 256) == "accepted"
+    assert refusal(request(1, 60_000, .Some(10)), 1, .None) == "accepted"
+    assert refusal(request(100, 2_000, .Some(10)), 256, .None) == "accepted"
+}
+
+test "a run that needs more open files than the process may have is refused with what to change" {
+    // Two for each endpoint, its connection and the socket of a handshake, and sixteen more.
+    assert descriptors_for(1) == 18
+    assert descriptors_for(504) == 1_024
+    assert refusal(request(100, 2_000, .None), 504, .Some(1_024)) == "accepted"
+    assert refusal(request(100, 2_000, .None), 505, .Some(1_024)) == "505 endpoints need 1026 open files, two for each endpoint and 16 more, and this process may have 1024; raise the limit (ulimit -n 1026), or give at most 504 endpoints"
+    assert refusal(request(100, 2_000, .None), 1, .Some(17)) == "one endpoint needs 18 open files, two for each endpoint and 16 more, and this process may have 17; raise the limit (ulimit -n 18)"
+    assert refusal(request(100, 2_000, .None), 2, .Some(19)) == "2 endpoints need 20 open files, two for each endpoint and 16 more, and this process may have 19; raise the limit (ulimit -n 20), or give at most one endpoint"
+    // A system that does not say how many files a process may have refuses nothing here.
+    assert refusal(request(100, 2_000, .None), 100_000, .None) == "accepted"
+    // The sum does not overflow.
+    assert descriptors_for(std.u64.MAX) == std.u64.MAX
+    assert descriptors_for(std.u64.MAX / 2) == std.u64.MAX
+}
+
+test "the number of open files a process may have is read from the system's own table" {
+    // The text of /proc/self/limits on Linux 5.14.
+    let text = "Limit                     Soft Limit           Hard Limit           Units     
+Max cpu time              unlimited            unlimited            seconds   
+Max stack size            8388608              unlimited            bytes     
+Max processes             30446                30446                processes 
+Max open files            1024                 524288               files     
+Max locked memory         8388608              8388608              bytes     
+"
+    assert open_files_limit_in(text) == .Some(1_024)
+    assert open_files_limit_in("Max open files            65536                65536                files\n") == .Some(65_536)
+    // No limit, a table without the line, and a line without a number: nothing is known.
+    assert open_files_limit_in("Max open files            unlimited            unlimited            files\n") == .None
+    assert open_files_limit_in("Max processes             30446                30446                processes\n") == .None
+    assert open_files_limit_in("Max open files\n") == .None
+    assert open_files_limit_in("") == .None
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -186,32 +226,60 @@ test "what happens to a connection is told in the reference's words" {
     assert sentence(.Disconnected { why: .ServerClosed, retry_in_ns: .None }, address, true) == .Some("the server closed the connection; the endpoint stays down")
 }
 
-test "a probe is told about only when the server refused it" {
+test "a probe is told about only when the server refused it, and a handshake never" {
     let answered = nfspulse.prober.Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome: .Answered { latency_ns: 1 } }
     let lost = nfspulse.prober.Sample { slot: 1, scheduled_ns: 0, sent_late: true, outcome: .Lost }
     let why = nfspulse.prober.Refusal.Rejected { why: .ProgramUnavailable }
     let refused = nfspulse.prober.Sample { slot: 2, scheduled_ns: 0, sent_late: false, outcome: .ErrorReply { why } }
-    assert sentence(.Probe { sample: answered }, "", true) == .None
-    assert sentence(.Probe { sample: lost }, "", true) == .None
-    assert sentence(.Probe { sample: refused }, "", true) == .Some(why.message())
+    let xid: Option<nfspulse.rpc.Xid> = .Some(nfspulse.rpc.Xid { raw: 7 })
+    assert sentence(.Probe { sample: answered, xid }, "", true) == .None
+    assert sentence(.Probe { sample: lost, xid: .None }, "", true) == .None
+    assert sentence(.Probe { sample: refused, xid }, "", true) == .Some(why.message())
+    // What became of a handshake is in the summary, and nowhere else, as in the reference.
+    for outcome in [nfspulse.handshake.Outcome.Answered { latency_ns: 1 }, nfspulse.handshake.Outcome.Lost, nfspulse.handshake.Outcome.Refused] {
+        let sample = nfspulse.handshake.Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome }
+        assert sentence(.Handshake { sample }, "", true) == .None
+    }
+}
+
+test "the exit status says what kind of end a run had" {
+    assert STATUS_OK == 0
+    assert Failure.Unsupported { what: .Json }.status() == 1
+    assert Failure.NoAddress { target: "x" }.status() == 1
+    assert Failure.TooFewDescriptors { endpoints: 1, need: 18, limit: 17 }.status() == 1
+    // A failure of the probing loop has a status of its own: the monitor failed, and that
+    // says nothing about the servers.
+    assert Failure.Engine { failure: .NothingToWaitFor }.status() == 3
+    assert Failure.Engine { failure: .NoProgress { turns: 1_024 } }.status() == 3
+    // A run that a signal ended before it began ends as a shell reports such a program.
+    assert Failure.Interrupted { signal: .Int }.status() == 130
+    assert Failure.Interrupted { signal: .Term }.status() == 143
+    assert status_of_signal(.Int) == 130
+    // Every failure of the loop says what to do about it, or that it is a defect to report.
+    assert nfspulse.reactor.Failure.NothingToWaitFor.message().contains("please report it")
+    assert nfspulse.reactor.Failure.NoProgress { turns: 1_024 }.message().contains("1024 turns in a row")
+    assert nfspulse.reactor.Failure.NoProgress { turns: 1_024 }.message().contains("please report it")
 }
 
 // ---------------------------------------------------------------------------------------------
 // Whole runs on the simulated host
 // ---------------------------------------------------------------------------------------------
 
-/// A simulated clock, network and poller, a name table and a process of the test's own, with
-/// what the run prints kept for the test to read, and the watchdog of `nfspulse.watch`, which
-/// fails a test whose run waits without the clock moving.
+/// A simulated clock, network and poller, a name table, a process and signals of the test's
+/// own, with what the run prints kept for the test to read, and the watchdog of
+/// `nfspulse.watch`, which fails a test whose run waits without the clock moving.
 priv layer World = {
     std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
-    std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Stdio.Capture,
-    nfspulse.watch.WatchedPoll, nfspulse.watch.WatchedClock,
+    std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Signals.Test,
+    nfspulse.watch.WatchedPoll, nfspulse.watch.WatchedClock, nfspulse.watch.AnyUserTimeout,
 }
 
 priv struct Dials {
     count: u64
 }
+
+/// How long a handshake with one of `Servers` takes.
+priv const HANDSHAKE_NS: u64 = 1 * MS
 
 /// NFS servers for a whole run of the program, which a test cannot serve between the turns of
 /// a loop it does not see. The last number of an address says what is there:
@@ -226,6 +294,9 @@ priv struct Dials {
 /// `count` probes for each of `endpoints` endpoints, `interval_ns` apart, starts 50 ms after
 /// the connections. A reply that comes for a call which the program sent at any other moment
 /// shows as a different latency, or as a stray reply and a lost probe.
+///
+/// Every connection after those is a handshake probe's, or an attempt to reconnect. Where a
+/// server listens, it comes about after `HANDSHAKE_NS`, and nobody answers on it.
 priv layer Servers(endpoints: u64, count: u64, interval_ns: u64): std.sys.Net
     needs { std.sys.Net, std.sys.Clock, std.sys.Process, std.sim.NetCtrl }
 {
@@ -240,14 +311,24 @@ priv layer Servers(endpoints: u64, count: u64, interval_ns: u64): std.sys.Net
             .V4 { ip, .. } => ip.bits().to_u64() & 0xff,
             .V6 { ip, .. } => ip.lo & 0xff,
         }
-        // Only the attempts before the run find a server: a second attempt to the same place
-        // is one that follows a refusal.
-        if manner >= 200 || position >= endpoints { return std.sys.Net.connect_start(addr)? }
+        if manner >= 200 { return std.sys.Net.connect_start(addr)? }
+        if position >= endpoints {
+            std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: HANDSHAKE_NS })
+            let later = try std.sys.Net.connect_start(addr)
+            std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+            match move later {
+                .Ok(start) => return start,
+                .Err(cause) => fail cause,
+            }
+        }
 
         let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
         let started = try std.sys.Net.connect_start(addr)
         let accepted = try std.sys.Net.accept_nonblocking(listener)
-        std.sys.Net.close_quiet(move listener)
+        // The server goes on listening: the handshake probes connect to it. The simulated
+        // host keeps a socket open when its descriptor is let go of without closing it, and is
+        // itself gone when the test is over.
+        let _ = std.os.into_raw(move listener)
         match move accepted {
             .Ok(server) => {
                 if manner < 100 {
@@ -263,9 +344,7 @@ priv layer Servers(endpoints: u64, count: u64, interval_ns: u64): std.sys.Net
                     }
                     std.sim.Env.set_net_faults(std.sim.NetFaults.none())
                 }
-                // A server that closed its end would end the connection. The simulated host
-                // keeps the end open when the descriptor is let go of without closing it, and
-                // is itself gone when the test is over.
+                // A server that closed its end would end the connection.
                 let _ = std.os.into_raw(move server)
             },
             // Nobody was there to be accepted: the attempt failed, as `started` says.
@@ -275,6 +354,93 @@ priv layer Servers(endpoints: u64, count: u64, interval_ns: u64): std.sys.Net
             .Ok(start) => start,
             .Err(cause) => fail cause,
         }
+    }
+    ..
+}
+
+priv struct Once {
+    done: bool
+}
+
+/// A signal for the program at `at_ns`, seen from the poller: a wait that is under way then
+/// ends at that moment with nothing ready, as a wait does that a signal interrupts. `SignalAt`
+/// is the other half.
+priv layer WokenAt(at_ns: u64): std.sys.Poll needs { std.sys.Poll, std.sim.ClockCtrl } {
+    fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
+        let now_ns = std.sim.ClockCtrl.peek_ns()
+        if now_ns >= at_ns { return std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+        let shortened = match timeout_ns {
+            .Some(ns) => std.num.min(ns, at_ns - now_ns),
+            .None => at_ns - now_ns,
+        }
+        std.sys.Poll.wait(mut p, mut out, .Some(shortened))?
+    }
+    ..
+}
+
+/// A signal for the program at `at_ns`, seen from where signals are read: from that moment on
+/// `signal` is there to be read, once.
+priv layer SignalAt(at_ns: u64, signal: std.sys.Signal): std.sys.Signals needs { std.sys.Signals, std.sim.ClockCtrl } {
+    let once: std.sync.Shared<std.sync.Mutex<Once>> = std.sync.Shared.new_mutex<Once>(Once { done: false })
+
+    fn try_recv(w: std.sys.SignalWatcher) -> std.Option<std.sys.Signal> fails { std.sys.IoError } {
+        let due = std.sim.ClockCtrl.peek_ns() >= at_ns
+        let first = std.sync.Shared.with_mutex<Once, bool>(once, |mut o: Once| -> bool {
+            if !due || o.done { return false }
+            o.done = true
+            true
+        })
+        if first { return .Some(signal) }
+        std.sys.Signals.try_recv(w)?
+    }
+    ..
+}
+
+/// A program that can no longer read its signals from `at_ns` on.
+priv layer DeafFrom(at_ns: u64): std.sys.Signals needs { std.sys.Signals, std.sim.ClockCtrl } {
+    fn try_recv(w: std.sys.SignalWatcher) -> std.Option<std.sys.Signal> fails { std.sys.IoError } {
+        if std.sim.ClockCtrl.peek_ns() >= at_ns { fail std.sys.io(.Invalid, "") }
+        std.sys.Signals.try_recv(w)?
+    }
+    ..
+}
+
+/// A network on which every connection takes `delay_ns` to come about.
+priv layer SlowDials(delay_ns: u64): std.sys.Net needs { std.sys.Net, std.sim.NetCtrl } {
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: delay_ns })
+        let started = try std.sys.Net.connect_start(addr)
+        std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+        match move started {
+            .Ok(start) => start,
+            .Err(cause) => fail cause,
+        }
+    }
+    ..
+}
+
+/// A poller that fails every wait that begins at `from_ns` or later.
+priv layer BrokenPoller(from_ns: u64): std.sys.Poll needs { std.sys.Poll, std.sim.ClockCtrl } {
+    fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
+        if std.sim.ClockCtrl.peek_ns() >= from_ns { fail std.sys.io(.Invalid, "") }
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+/// A system that gives the program no poller.
+priv layer NoPoller: std.sys.Poll needs { std.sys.Poll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "")
+    }
+    ..
+}
+
+/// A standard output whose reader has gone: every write to it fails. Standard error is as it
+/// was.
+priv layer NoReader: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io(.BrokenPipe, "")
     }
     ..
 }
@@ -294,34 +460,85 @@ priv fn refused_words() -> str needs { std.sys.Net } {
     }
 }
 
+priv fn nothing_more(_outcome: Outcome) -> Option<str> {
+    .None
+}
+
+/// What `arguments` ask for, as the program works it out before it starts its output.
+priv fn asked(arguments: Vec<str>) -> (Request, Vec<Endpoint>)
+    needs { std.sys.Dns }
+    fails { cli.Usage, NotYet, Failure }
+{
+    let request = request_of(options(arguments)?, false)?
+    let endpoints = resolve(request.targets, request.port)?
+    check_limits(request, endpoints.len(), .Some(1_024))?
+    (request, endpoints)
+}
+
+/// Carries out the run that `arguments` ask for as the program does, with output streams that
+/// are written in the calling thread, and returns the exit status.
+priv fn run_here(arguments: Vec<str>) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Stdio, std.sys.Signals, nfspulse.sockopt.UserTimeout }
+    fails { cli.Usage, NotYet, Failure, std.sys.IoError }
+{
+    let (request, endpoints) = asked(arguments)?
+    let signals = watch_signals()?
+    let out = nfspulse.outbox.Outbox.direct(.Out)
+    let notes = nfspulse.outbox.Outbox.direct(.Err)
+    let status = probe_and_tell(request, endpoints, signals, mut out, mut notes, nothing_more)
+    let ended = end_output(move out, move notes, signals, status)
+    std.sys.Signals.close(move signals)?
+    ended
+}
+
+priv const HEADING: str = "  probe       probes    lost  errors    late       min       p50       p90       p99     p99.9       max"
+priv const HANDSHAKE_ROW: str = "  handshake        1       0       0       0     1.000     1.000     1.000     1.000       n/a     1.000"
+priv const REFUSED_HANDSHAKE_ROW: str = "  handshake        1       0       1       0       n/a       n/a       n/a       n/a       n/a       n/a"
 priv const ROW_OF_20_AT_3_MS: str = "  null            20       0       0       0     3.000     3.000     3.000     3.000       n/a     3.000"
 
-test "a run against three servers prints a table for each, and every probe has its own server's latency" {
+test "a run against three servers prints a table for each, with its handshakes, its probes and its layers" {
     // A probe every 10 ms, twenty for each endpoint. The name has two addresses, whose servers
     // answer after 5 and 7 ms; the address that was typed answers after 3 ms. Each endpoint's
-    // probes are due a third of half an interval after those of the endpoint before.
+    // probes are due a third of half an interval after those of the endpoint before. The run
+    // is 200 ms of probing, which is one handshake for each endpoint: it takes a millisecond.
     provide { World } {
         std.sys.DnsTable.set("nfs.example", ["192.0.2.7", "192.0.2.5"])
         std.sim.Env.advance_ns(1_000 * MS)
         let before = std.sys.Clock.now()
-        provide { Servers(3, 20, 10 * MS) } {
-            run(options(["--count", "20", "--interval", "10", "--timeout", "200", "192.0.2.3", "nfs.example"])?)?
+        let status = provide { Servers(3, 20, 10 * MS) } {
+            run_here(["--count", "20", "--interval", "10", "--timeout", "200", "192.0.2.3", "nfs.example"])?
         }
 
+        assert status == 0
         assert std.sys.Stdio.Capture.stderr_text()? == ""
-        let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
-        assert lines[0] == "nfspulse summary: NFSv3 over TCP, interval 10 ms, timeout 200 ms"
-        assert lines[1] == "Experimental Blood build, phase A1: NULL probes, one connection for each endpoint."
-        assert lines[2] == ""
-        assert lines[3] == "192.0.2.3"
-        assert lines[5] == ROW_OF_20_AT_3_MS
-        assert lines[6] == ""
-        assert lines[7] == "nfs.example (192.0.2.5)"
-        assert lines[9] == "  null            20       0       0       0     5.000     5.000     5.000     5.000       n/a     5.000"
-        assert lines[10] == ""
-        assert lines[11] == "nfs.example (192.0.2.7)"
-        assert lines[13] == "  null            20       0       0       0     7.000     7.000     7.000     7.000       n/a     7.000"
-        assert lines[14] == ""
+        assert std.sys.Stdio.Capture.stdout_text()? == "nfspulse summary: NFSv3 over TCP, interval 10 ms, timeout 200 ms
+
+192.0.2.3
+$HEADING
+$HANDSHAKE_ROW
+$ROW_OF_20_AT_3_MS
+  layers    network 1.000   rpc 2.000
+
+nfs.example (192.0.2.5)
+$HEADING
+$HANDSHAKE_ROW
+  null            20       0       0       0     5.000     5.000     5.000     5.000       n/a     5.000
+  layers    network 1.000   rpc 4.000
+
+nfs.example (192.0.2.7)
+$HEADING
+$HANDSHAKE_ROW
+  null            20       0       0       0     7.000     7.000     7.000     7.000       n/a     7.000
+  layers    network 1.000   rpc 6.000
+
+Latencies are in milliseconds and cover answered probes only.
+'late' counts probes sent more than 1 ms behind schedule, which means the
+client was short of CPU. A probe further behind than the timeout is not
+sent: it counts as lost and as late.
+Layers are estimates: network is the handshake's median (p50), rpc is what
+the null median adds to it, and metadata is what the getattr median adds to
+that.
+"
         // The run starts 50 ms after set-up. The third endpoint's last probe is due two parts
         // of 1,666,666 ns and nineteen intervals after that, and is answered 7 ms later.
         assert std.sys.Clock.now() - before == 50 * MS + 2 * 1_666_666 + 190 * MS + 7 * MS
@@ -331,23 +548,31 @@ test "a run against three servers prints a table for each, and every probe has i
 test "an endpoint that cannot be reached loses its probes and says so, and the table of the one beside it is as without it" {
     // A probe every 10 ms, forty for each endpoint: the run lasts 390 ms and half an interval.
     // The attempts to reach the second address are the one before the run, the one at its
-    // start and the one 250 ms later.
+    // start and the one 250 ms later. Its one handshake is refused as well, which is an answer
+    // of a kind: an error, and no latency.
     provide { World } {
         std.sim.Env.advance_ns(1_000 * MS)
         let words = refused_words()
-        provide { Servers(2, 40, 10 * MS) } {
-            run(options(["--count", "40", "--interval", "10", "192.0.2.3", "192.0.2.200"])?)?
+        let status = provide { Servers(2, 40, 10 * MS) } {
+            run_here(["--count", "40", "--interval", "10", "192.0.2.3", "192.0.2.200"])?
         }
 
+        // The run did what it was asked to: that a server is down is what it is there to show.
+        assert status == 0
         assert std.sys.Stdio.Capture.stderr_text()? == "192.0.2.200: cannot connect to 192.0.2.200:2049: $words; the endpoint starts as down
 192.0.2.200: cannot connect to 192.0.2.200:2049: $words; trying again in 250 ms
 192.0.2.200: cannot connect to 192.0.2.200:2049: $words; trying again in 500 ms
 "
         let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
-        assert lines[3] == "192.0.2.3"
+        assert lines[2] == "192.0.2.3"
+        assert lines[4] == HANDSHAKE_ROW
         assert lines[5] == "  null            40       0       0       0     3.000     3.000     3.000     3.000       n/a     3.000"
-        assert lines[7] == "192.0.2.200"
-        assert lines[9] == "  null            40      40       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
+        assert lines[6] == "  layers    network 1.000   rpc 2.000"
+        assert lines[8] == "192.0.2.200"
+        assert lines[10] == REFUSED_HANDSHAKE_ROW
+        assert lines[11] == "  null            40      40       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
+        // A layer that rests on a probe without a median is not shown as zero.
+        assert lines[12] == "  layers    network n/a   rpc n/a"
     }
 }
 
@@ -360,8 +585,9 @@ test "the same sentence about an endpoint is not printed twice in a row" {
         std.sim.Env.advance_ns(1_000 * MS)
         let words = refused_words()
         let before = std.sys.Clock.now()
-        run(options(["--count", "20", "--interval", "1000", "192.0.2.200"])?)?
+        let status = run_here(["--count", "20", "--interval", "1000", "192.0.2.200"])?
 
+        assert status == 0
         let lines = std.sys.Stdio.Capture.stderr_text()?.split("\n")
         assert lines.len() == 8
         assert lines[0] == "192.0.2.200: cannot connect to 192.0.2.200:2049: $words; the endpoint starts as down"
@@ -370,9 +596,14 @@ test "the same sentence about an endpoint is not printed twice in a row" {
             assert lines[1 + position] == "192.0.2.200: cannot connect to 192.0.2.200:2049: $words; trying again in ${waits[position]} ms"
         }
         assert lines[7] == ""
-        assert std.sys.Stdio.Capture.stdout_text()?.split("\n")[5] == "  null            20      20       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
-        // 50 ms to the start and 19 s to the last probe, which is lost when it is due.
-        assert std.sys.Clock.now() - before == 50 * MS + 19_000 * MS
+        let table = std.sys.Stdio.Capture.stdout_text()?.split("\n")
+        // Twenty seconds of probing are twenty handshakes, each refused.
+        assert table[4] == "  handshake       20       0      20       0       n/a       n/a       n/a       n/a       n/a       n/a"
+        assert table[5] == "  null            20      20       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
+        // 50 ms to the start and 19 s to the last probe, which is lost when it is due. The
+        // last handshake is due a quarter of a second after it, in the middle of the
+        // endpoint's part of the interval, and is refused there and then.
+        assert std.sys.Clock.now() - before == 50 * MS + 19_000 * MS + 250 * MS
     }
 }
 
@@ -384,8 +615,9 @@ test "what one endpoint has said does not decide what is printed about another" 
     provide { World } {
         std.sim.Env.advance_ns(1_000 * MS)
         let words = refused_words()
-        run(options(["--count", "20", "--interval", "1000", "192.0.2.200", "192.0.2.201"])?)?
+        let status = run_here(["--count", "20", "--interval", "1000", "192.0.2.200", "192.0.2.201"])?
 
+        assert status == 0
         let lines = std.sys.Stdio.Capture.stderr_text()?.split("\n")
         assert lines.len() == 15
         let waits = [250u64, 500, 1_000, 2_000, 4_000, 5_000]
@@ -403,18 +635,23 @@ test "what one endpoint has said does not decide what is printed about another" 
     }
 }
 
-test "a run against a server that never answers loses every probe at its deadline" {
+test "a run against a server that never answers loses every probe at its deadline, and its handshake is answered" {
     provide { World } {
         let before = std.sys.Clock.now()
-        provide { Servers(1, 4, 10 * MS) } {
-            run(options(["--count", "4", "--interval", "10", "--timeout", "25", "192.0.2.100"])?)?
+        let status = provide { Servers(1, 4, 10 * MS) } {
+            run_here(["--count", "4", "--interval", "10", "--timeout", "25", "192.0.2.100"])?
         }
 
+        assert status == 0
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
         assert lines[0] == "nfspulse summary: NFSv3 over TCP, interval 10 ms, timeout 25 ms"
-        assert lines[3] == "192.0.2.100"
+        assert lines[2] == "192.0.2.100"
+        // The server's kernel completes a connection whether or not the service answers.
+        assert lines[4] == HANDSHAKE_ROW
         assert lines[5] == "  null             4       4       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
+        // The network is measured, and what NULL adds to it is not.
+        assert lines[6] == "  layers    network 1.000   rpc n/a"
         // 50 ms to the start, 30 ms to the last probe, 25 ms to its deadline.
         assert std.sys.Clock.now() - before == 105 * MS
     }
@@ -423,14 +660,292 @@ test "a run against a server that never answers loses every probe at its deadlin
 test "a run that is refused for what it could need sends nothing and says why" {
     provide { World } {
         let addresses: Vec<str> = []
-        for number in 1..87u64 { addresses.push("192.0.2.$number") }
+        for number in 1..186u64 { addresses.push("192.0.2.$number") }
         std.sys.DnsTable.set("many.example", addresses)
-        let asked = options(["--count", "10", "--interval", "1", "--timeout", "60000", "many.example"])?
-        let outcome = try { run(asked)?; "ran" } catch { failure => failure.message() }
-        assert outcome.starts_with("a probe every 1 ms with 60000 ms to be answered can leave 180007 calls unanswered at an endpoint")
-        assert outcome.ends_with("or at most 85 endpoints")
+        let request = request_of(options(["--count", "10", "--interval", "1", "--timeout", "60000", "many.example"])?, false)?
+        let endpoints = resolve(request.targets, request.port)?
+        let outcome = refusal(request, endpoints.len(), .Some(1_024))
+        assert outcome.starts_with("a probe every 1 ms with 60000 ms to be answered can leave 120006 calls unanswered at an endpoint")
+        assert outcome.ends_with("or at most 184 endpoints")
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Runs that go on until they are told to stop
+// ---------------------------------------------------------------------------------------------
+
+test "a run without --count goes on until SIGINT, and then prints the summary of what it has measured" {
+    // A probe every 10 ms to a server that answers after 3 ms. The signal arrives 234.5 ms
+    // into the run: 24 probes were due by then, at 0 to 230 ms, and each has its answer.
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let before = std.sys.Clock.now()
+        let status = provide { Servers(1, 100, 10 * MS) } {
+            provide { WokenAt(before + 50 * MS + 234 * MS + 500_000) } {
+                provide { SignalAt(before + 50 * MS + 234 * MS + 500_000, .Int) } {
+                    run_here(["--interval", "10", "--timeout", "200", "192.0.2.3"])?
+                }
+            }
+        }
+
+        // Being told to stop is how such a run ends: it is no failure.
+        assert status == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
+        assert lines[0] == "nfspulse summary: NFSv3 over TCP, interval 10 ms, timeout 200 ms"
+        assert lines[4] == HANDSHAKE_ROW
+        assert lines[5] == "  null            24       0       0       0     3.000     3.000     3.000     3.000       n/a     3.000"
+        // It ended at the signal, and not at the next probe.
+        assert std.sys.Clock.now() - before == 50 * MS + 234 * MS + 500_000
+    }
+}
+
+test "the signals that end a run are the reference's three, and each is watched for" {
+    // The reference installs its handler with the `termination` feature of the ctrlc crate,
+    // which is SIGINT, SIGTERM and SIGHUP. A terminal that is closed sends the last. Unwatched,
+    // it ends the program without a summary, or under nohup does nothing at all.
+    provide { World } {
+        for signal in [std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup] {
+            let signals = watch_signals()?
+            assert std.sys.Signals.Test.is_watching(signal)
+            std.sys.Signals.Test.inject(signal)
+            let arrived: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(signals)? } catch { _ => .None }
+            std.sys.Signals.close(move signals)?
+            assert arrived == .Some(signal)
+        }
+    }
+}
+
+test "SIGTERM ends a run at once though its server has not answered for seconds, and no probe without an outcome is counted" {
+    // A probe every second with a minute to be answered, to a server that answers nothing.
+    // The signal arrives 2.5 s into the run. The probes of 0, 1 and 2 s are in flight: they
+    // have no outcome yet, and a probe without an outcome is neither answered nor lost. The
+    // handshakes of 0.25, 1.25 and 2.25 s were answered.
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let before = std.sys.Clock.now()
+        let status = provide { Servers(1, 0, 1_000 * MS) } {
+            provide { WokenAt(before + 50 * MS + 2_500 * MS) } {
+                provide { SignalAt(before + 50 * MS + 2_500 * MS, .Term) } {
+                    run_here(["--interval", "1000", "--timeout", "60000", "192.0.2.100"])?
+                }
+            }
+        }
+
+        assert status == 0
+        let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
+        assert lines[4] == "  handshake        3       0       0       0     1.000     1.000     1.000     1.000       n/a     1.000"
+        assert lines[5] == "  null             0       0       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
+        // The run did not wait for the minute that the server has to answer.
+        assert std.sys.Clock.now() - before == 50 * MS + 2_500 * MS
+    }
+}
+
+test "a signal before the first probe is due ends the program as the signal would have, without a summary" {
+    // The connections take 30 ms to come about, and the signal arrives after 10.
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let before = std.sys.Clock.now()
+        let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("192.0.2.3") ?? std.sys.Ipv4Addr.UNSPECIFIED, 2049)
+        let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let status = provide { SlowDials(30 * MS) } {
+            provide { WokenAt(before + 10 * MS) } {
+                provide { SignalAt(before + 10 * MS, .Int) } {
+                    run_here(["--count", "5", "192.0.2.3"])?
+                }
+            }
+        }
+
+        assert status == 130
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert std.sys.Clock.now() - before == 10 * MS
+        // The attempt that was under way is closed: only the test's own listener is left.
+        assert std.sim.NetCtrl.open_socket_count() == 1
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A probing loop that fails
+// ---------------------------------------------------------------------------------------------
+
+test "when the probing loop fails in the middle of a run, the summary covers what was measured, the failure is said, and the status is the monitor's own" {
+    // A probe every 10 ms, answered after 3 ms. Every wait that begins 35 ms into the run or
+    // later fails: four probes have their answers by then, and the fifth, sent at 40 ms, has
+    // no outcome.
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let before = std.sys.Clock.now()
+        let status = provide { Servers(1, 20, 10 * MS) } {
+            provide { BrokenPoller(before + 50 * MS + 35 * MS) } {
+                run_here(["--count", "20", "--interval", "10", "--timeout", "200", "192.0.2.3"])?
+            }
+        }
+
+        assert status == 3
+        assert std.sys.Stdio.Capture.stderr_text()? == "nfspulse: the probing loop cannot wait for the servers' answers: Invalid argument. Nothing is known about the servers from that moment on
+nfspulse: the run ended early. The summary covers the probes that had an outcome until then; the others were not measured and are not counted as lost
+"
+        let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
+        assert lines[4] == HANDSHAKE_ROW
+        // Four probes, and none lost: the sixteen that were not made are in no column.
+        assert lines[5] == "  null             4       0       0       0     3.000     3.000     3.000     3.000       n/a     3.000"
+        assert std.sys.Clock.now() - before == 50 * MS + 40 * MS
+        // The program's sockets are closed. What is left is the server's: its listening
+        // socket, its end of the connection, and its end of the handshake.
+        assert std.sim.NetCtrl.open_socket_count() == 3
+    }
+}
+
+test "a run that can no longer read its signals ends, with the summary of what it has measured and the monitor's status" {
+    // As above, but it is the signals that fail from 35 ms on: the run could not be stopped
+    // any more. The turn that ends at 40 ms finds that out.
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let before = std.sys.Clock.now()
+        let status = provide { Servers(1, 20, 10 * MS) } {
+            provide { DeafFrom(before + 50 * MS + 35 * MS) } {
+                run_here(["--count", "20", "--interval", "10", "--timeout", "200", "192.0.2.3"])?
+            }
+        }
+
+        assert status == 3
+        assert std.sys.Stdio.Capture.stderr_text()? == "nfspulse: cannot read the signals that would stop the run: Invalid argument; the run ends here\n"
+        let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
+        assert lines[4] == HANDSHAKE_ROW
+        assert lines[5] == "  null             4       0       0       0     3.000     3.000     3.000     3.000       n/a     3.000"
+        assert std.sys.Clock.now() - before == 50 * MS + 40 * MS
+        assert std.sim.NetCtrl.open_socket_count() == 3
+    }
+}
+
+test "a run that cannot read its signals before its first probe does not begin" {
+    // The connection takes 30 ms to come about, and the signals fail after 10.
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let before = std.sys.Clock.now()
+        let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("192.0.2.3") ?? std.sys.Ipv4Addr.UNSPECIFIED, 2049)
+        let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let status = provide { SlowDials(30 * MS) } {
+            provide { WokenAt(before + 10 * MS) } {
+                provide { DeafFrom(before + 10 * MS) } { run_here(["--count", "5", "192.0.2.3"])? }
+            }
+        }
+
+        assert status == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "nfspulse: cannot watch for Ctrl-C and the signals to stop: Invalid argument\n"
+        assert std.sys.Clock.now() - before == 10 * MS
+        assert std.sim.NetCtrl.open_socket_count() == 1
+    }
+}
+
+test "without a poller the run fails before it sends anything, with the monitor's status and no summary" {
+    provide { World } {
+        let status = provide { Servers(1, 20, 10 * MS) } {
+            provide { NoPoller } {
+                run_here(["--count", "20", "--interval", "10", "192.0.2.3"])?
+            }
+        }
+
+        assert status == 3
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "nfspulse: cannot set up the probing loop: the system gave no poller (epoll): Invalid argument\n"
         assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Readers that do not read
+// ---------------------------------------------------------------------------------------------
+
+test "a reader of standard error that has stopped reading does not hold up the probing, and the notes it missed are counted and told" {
+    // The run of the test above with an address where nothing listens: three notes about it.
+    // Standard error has room for two texts and nobody takes them out.
+    let arguments: Vec<str> = ["--count", "40", "--interval", "10", "192.0.2.3", "192.0.2.200"]
+    // What the run prints when its output is read.
+    let read = provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let status = provide { Servers(2, 40, 10 * MS) } { run_here(arguments.clone())? }
+        assert status == 0
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let words = refused_words()
+        let began = std.sys.Clock.now()
+
+        let (request, endpoints) = asked(arguments)?
+        let signals = watch_signals()?
+        let out = nfspulse.outbox.Outbox.held(.Out, 1)
+        let notes = nfspulse.outbox.Outbox.held(.Err, 2)
+        let unread = provide { Servers(2, 40, 10 * MS) } {
+            probe_and_tell(request, endpoints, signals, mut out, mut notes, nothing_more)
+        }
+        let _ = try std.sys.Signals.close(move signals)
+
+        // The probing took as long as it does when the notes are read: 50 ms to the start, and
+        // the last answer 3 ms after the last probe, which is due at 390 ms. The summary is the
+        // same to the letter.
+        assert unread == 0
+        assert std.sys.Clock.now() - began == 50 * MS + 393 * MS
+        assert out.take() == .Some(read)
+        // The third note found no room. It is counted, and nothing else was lost.
+        assert notes.notes_left_out() == 1
+        assert notes.take() == .Some("192.0.2.200: cannot connect to 192.0.2.200:2049: $words; the endpoint starts as down\n")
+        assert notes.take() == .Some("192.0.2.200: cannot connect to 192.0.2.200:2049: $words; trying again in 250 ms\n")
+        // With room again, the reader is told of the gap before anything else.
+        notes.note("192.0.2.200: connected")
+        assert notes.take() == .Some("nfspulse: 1 note was not shown here, because this output was not read fast enough\n")
+        assert notes.take() == .Some("192.0.2.200: connected\n")
+        assert notes.take() == .None
+        notes.close()
+        out.close()
+        assert notes.finish() == nfspulse.outbox.Report { end: .Delivered, notes_left_out: 1 }
+        assert out.finish() == nfspulse.outbox.Report { end: .Delivered, notes_left_out: 0 }
+    }
+}
+
+test "a summary that finds no room is not dropped in silence: the run fails and says so" {
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let (request, endpoints) = asked(["--count", "5", "--interval", "10", "192.0.2.3"])?
+        let signals = watch_signals()?
+        let out = nfspulse.outbox.Outbox.held(.Out, 1)
+        let notes = nfspulse.outbox.Outbox.held(.Err, 8)
+        assert out.results("something that was never read")
+        let status = provide { Servers(1, 5, 10 * MS) } {
+            probe_and_tell(request, endpoints, signals, mut out, mut notes, nothing_more)
+        }
+        let _ = try std.sys.Signals.close(move signals)
+
+        assert status == 1
+        assert notes.take() == .Some("nfspulse: cannot write the summary: its queue is full\n")
+        assert notes.take() == .None
+        // Nothing of the summary was queued: a summary is delivered whole, or not at all.
+        assert out.take() == .Some("something that was never read")
+        assert out.take() == .None
+        notes.close()
+        out.close()
+        let _ = notes.finish()
+        let _ = out.finish()
+    }
+}
+
+test "a summary whose reader has gone is a failed run, which says why on standard error" {
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let status = provide { Servers(1, 5, 10 * MS) } {
+            provide { NoReader } {
+                run_here(["--count", "5", "--interval", "10", "192.0.2.3"])?
+            }
+        }
+
+        assert status == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "nfspulse: cannot write the summary: Broken pipe\n"
     }
 }

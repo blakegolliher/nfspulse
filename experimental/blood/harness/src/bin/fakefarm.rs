@@ -1,5 +1,6 @@
 //! Runs many of the Rust reference's fake NFS servers in one program, one on
-//! each of 127.0.0.1, 127.0.0.2 and so on, all at the same port.
+//! each of 127.0.0.1, 127.0.0.2 and so on, all at the same port. After
+//! 127.0.0.254 comes 127.0.1.1, and so on up to 127.0.3.254.
 //!
 //! nfspulse takes one port for all its targets, so a run against several
 //! endpoints on one machine needs several addresses. Every address in
@@ -17,7 +18,8 @@
 //! answer at once; then the delayed ones, which answer after `D`
 //! microseconds; then the silent ones, which read every call and answer
 //! none; then the closing ones, which close each connection after `C`
-//! answers. Server number `n`, counted from zero, listens at 127.0.0.(n+1).
+//! answers. Server number `n`, counted from zero, listens at
+//! 127.0.(n / 254).(n % 254 + 1): the first 254 at 127.0.0.(n+1).
 //!
 //! Standard output, one JSON object per line:
 //!
@@ -44,8 +46,12 @@ use fake_nfs_server::{Behavior, FakeNfsServer, Stall};
 /// nothing.
 const SILENCE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// The most servers: the last number of an address goes up to 254.
-const MAX_SERVERS: u64 = 254;
+/// How many servers share the third number of their addresses: the last
+/// number goes from 1 to 254.
+const SERVERS_PER_BLOCK: usize = 254;
+
+/// The most servers: four such blocks, 127.0.0.1 to 127.0.3.254.
+const MAX_SERVERS: u64 = 4 * 254;
 
 struct Farm {
     port: u16,
@@ -98,9 +104,11 @@ fn main() -> ExitCode {
 
     let mut servers = Vec::with_capacity(kinds.len());
     for (number, (kind, behavior)) in kinds.into_iter().enumerate() {
-        // `farm_from_arguments` keeps the count within one byte.
-        let last = u8::try_from(number + 1).unwrap_or(u8::MAX);
-        let address = SocketAddr::from((Ipv4Addr::new(127, 0, 0, last), farm.port));
+        // `farm_from_arguments` keeps the count within four blocks, so both
+        // numbers fit in a byte.
+        let block = u8::try_from(number / SERVERS_PER_BLOCK).unwrap_or(u8::MAX);
+        let last = u8::try_from(number % SERVERS_PER_BLOCK + 1).unwrap_or(u8::MAX);
+        let address = SocketAddr::from((Ipv4Addr::new(127, 0, block, last), farm.port));
         servers.push((kind, FakeNfsServer::start_at(address, behavior)));
     }
 

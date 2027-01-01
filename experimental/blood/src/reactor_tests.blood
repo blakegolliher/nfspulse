@@ -29,7 +29,7 @@ priv const XID_STEP: u32 = 0x0100_0000
 /// tests is in `run`.
 priv layer World = {
     std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
-    nfspulse.watch.WatchedClock,
+    nfspulse.watch.WatchedClock, nfspulse.watch.AnyUserTimeout,
 }
 
 /// A network on which a connection to server `n` takes `delay_ns` to come about. Without it a
@@ -165,37 +165,123 @@ priv enum Manner {
     Garbles { latency_ns: u64, at: u64 }
     /// Holds its answers back and sends them together, `latency_ns` after every `every`th call.
     AllAtOnce { latency_ns: u64, every: u64 }
+    /// Answers every call after `latency_ns`, and sends the same answer once more so that it
+    /// arrives `again_ns` after the first.
+    Twice { latency_ns: u64, again_ns: u64 }
+    /// Answers every call after `latency_ns`, except that it resets the connection, at once,
+    /// when call number `every` of a connection arrives, counted from one.
+    Resets { latency_ns: u64, every: u64 }
+    /// Answers every call after `latency_ns`, except that it resets its first connection, at
+    /// once, when call number `at` of that connection arrives, counted from one. On the
+    /// connections after it, it answers every call.
+    ResetsOnce { latency_ns: u64, at: u64 }
+    /// Answers nothing, and resets each connection, at once, when call number `at` of it
+    /// arrives, counted from one.
+    Drops { at: u64 }
+    /// Answers every call after `latency_ns`. From call number `from` of the server on, counted
+    /// from zero and over all its connections, it answers nothing and never hangs up.
+    GoesQuiet { latency_ns: u64, from: u64 }
+    /// Decides by its dice what to do about each call: answer it, after up to `most_ns`; not
+    /// answer it; answer it twice; answer a call that nobody made as well; refuse it; send a
+    /// record that is no reply; hang up; reset the connection. What it did is in its log.
+    Fickle { most_ns: u64 }
     /// Is not there: nothing listens at the address.
     Absent
 }
 
-/// The connection a server has.
-priv enum Line {
+/// What a `Fickle` server did about one call.
+@derive(Copy, Eq, Show)
+priv enum Fate {
+    /// The server is not a `Fickle` one, and keeps no account of this.
+    Untold
+    /// Nothing.
+    Ignored
+    /// It answered. The answer reaches the client at `at_ns`.
+    Answered { at_ns: u64 }
+    /// It answered that it has no such program. The answer reaches the client at `at_ns`.
+    Refused { at_ns: u64 }
+    /// It ended the connection, which the client can know at `at_ns`.
+    Ended { at_ns: u64 }
+}
+
+/// A small generator of repeatable numbers (xorshift64), so that a failing case can be run
+/// again from its seed, which the failure names. The simulated network keeps the tape of
+/// `blood test` for itself.
+priv struct Dice {
+    state: u64
+}
+
+priv fn Dice.seeded(seed: u64) -> Dice {
+    Dice { state: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1 }
+}
+
+priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    d.state % sides
+}
+
+/// `Dice.roll` for the other test files of this namespace: a private method is for its file
+/// alone.
+priv fn roll(mut dice: Dice, sides: u64) -> u64 {
+    dice.roll(sides)
+}
+
+/// Dice for the other test files of this namespace.
+priv fn dice_from(seed: u64) -> Dice {
+    Dice.seeded(seed)
+}
+
+/// A listening socket, if the server has one.
+priv enum Door {
     Closed
     Open { fd: std.os.Fd }
 }
 
-/// A simulated server: one address, one connection at a time.
-priv struct Server {
-    manner: Manner
-    /// The listening socket, unless the server is `Absent`.
-    door: Line
-    line: Line
+/// One connection that a server has.
+priv struct Wire {
+    fd: std.os.Fd
+    /// Which of the server's connections this is, counted from zero in the order they came.
+    serial: u64
     /// Bytes received that are not a whole call yet.
     inbox: std.bytes.Bytes
-    /// Connections accepted.
-    accepted: u64
-    /// Calls received on the connection that is open.
-    on_this_line: u64
-    /// The XID of every call received, in the order of arrival.
-    xids: Vec<u32>
-    /// When each of those calls was received.
-    arrivals: Vec<u64>
+    /// Calls received on this connection.
+    calls: u64
     /// XIDs of the calls whose answers are held back (`AllAtOnce`, `Swapped`).
     held: Vec<u32>
     /// When the call whose answer `Swapped` holds back arrived.
     held_since_ns: u64
-    /// When the server last saw the end of the stream from its client.
+    /// When the last bytes written on this connection reach the client. Nothing written after
+    /// them arrives before that: a stream delivers in the order of writing.
+    last_ns: u64
+    /// True once the server has written the last thing it will on this connection.
+    ended: bool
+    /// True once the client has closed its side, or the server has reset the connection.
+    left: bool
+}
+
+/// A simulated server: one address, and as many connections at a time as clients open.
+priv struct Server {
+    manner: Manner
+    /// The listening socket, unless the server is `Absent`.
+    door: Door
+    wires: Vec<Wire>
+    dice: Dice
+    /// Connections accepted.
+    accepted: u64
+    /// Connections that the client opened and closed again without sending a byte, as a
+    /// handshake probe does.
+    silent_callers: u64
+    /// The XID of every call received, in the order of arrival.
+    xids: Vec<u32>
+    /// When each of those calls was received.
+    arrivals: Vec<u64>
+    /// The connection each of those calls came on: its `serial`.
+    serials: Vec<u64>
+    /// What a `Fickle` server did about each of those calls.
+    fates: Vec<Fate>
+    /// When the server last saw the end of the stream on a connection that had carried calls.
     left_ns: Option<u64>
 }
 
@@ -217,20 +303,20 @@ priv fn Farm.new() -> Farm {
     Farm { servers: Vec.new_linear<Server>() }
 }
 
-/// Adds a server that listens at the next address.
-priv fn Farm.add(mut f: Farm, manner: Manner) needs { std.sys.Net } fails { std.sys.IoError } {
-    let door = if manner == .Absent { Line.Closed } else { Line.Open { fd: std.sys.Net.listen(address(f.servers.len()), std.sys.ListenOptions {})? } }
+/// Adds a server that listens at the next address. Its dice start from `seed`.
+priv fn Farm.add(mut f: Farm, manner: Manner, seed: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let door = if manner == .Absent { Door.Closed } else { Door.Open { fd: std.sys.Net.listen(address(f.servers.len()), std.sys.ListenOptions {})? } }
     f.servers.push_linear(Server {
         manner,
         door: move door,
-        line: .Closed,
-        inbox: std.bytes.Bytes.new(),
+        wires: Vec.new_linear<Wire>(),
+        dice: Dice.seeded(seed * 1_000 + f.servers.len()),
         accepted: 0,
-        on_this_line: 0,
+        silent_callers: 0,
         xids: [],
         arrivals: [],
-        held: [],
-        held_since_ns: 0,
+        serials: [],
+        fates: [],
         left_ns: .None,
     })
 }
@@ -238,15 +324,15 @@ priv fn Farm.add(mut f: Farm, manner: Manner) needs { std.sys.Net } fails { std.
 priv fn Farm.close(move f: Farm) needs { std.sys.Net } {
     let Farm { servers } = move f
     Vec.drain_with(move servers) { move server => {
-        let Server { door, line, .. } = move server
+        let Server { door, wires, .. } = move server
         match move door {
             .Closed => {},
             .Open { fd } => std.sys.Net.close_quiet(move fd),
         }
-        match move line {
-            .Closed => {},
-            .Open { fd } => std.sys.Net.close_quiet(move fd),
-        }
+        Vec.drain_with(move wires) { move wire => {
+            let Wire { fd, .. } = move wire
+            std.sys.Net.close_quiet(move fd)
+        } }
     } }
 }
 
@@ -265,99 +351,135 @@ priv fn Server.next_caller(s: Server) -> Option<std.os.Fd> needs { std.sys.Net }
     }
 }
 
-priv fn Server.hang_up(mut s: Server) needs { std.sys.Net } {
-    let old = std.mem.replace(mut s.line, Line.Closed)
-    match move old {
-        .Closed => {},
-        .Open { fd } => std.sys.Net.close_quiet(move fd),
-    }
-}
-
 priv fn Server.serve(mut s: Server) needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl } {
-    // A new connection takes the place of the one before it.
     loop {
         let .Some(fd) = s.next_caller() else { break }
-        s.hang_up()
-        let gone = std.mem.replace(mut s.line, Line.Open { fd: move fd })
-        match move gone {
-            .Closed => {},
-            .Open { fd } => std.sys.Net.close_quiet(move fd),
-        }
+        s.wires.push_linear(Wire {
+            fd: move fd,
+            serial: s.accepted,
+            inbox: std.bytes.Bytes.new(),
+            calls: 0,
+            held: [],
+            held_since_ns: 0,
+            last_ns: 0,
+            ended: false,
+            left: false,
+        })
         s.accepted += 1
-        s.on_this_line = 0
-        s.inbox.clear()
-        s.held = []
         continue
     }
-    let client_left = false
-    if s.line is .Open { fd } {
+    for at in 0..s.wires.len() {
+        s.read(at)
+        // A call is 44 bytes: the record mark and ten words, the first of which is the XID.
         loop {
-            let count = try std.sys.Net.recv_upto(fd, mut s.inbox, 65536)
-            match move count {
-                .Ok(number) => {
-                    if number == 0 {
-                        client_left = true
-                        break
-                    }
-                },
-                .Err(_) => break,
-            }
+            if s.wires[at].inbox.len() < 44 { break }
+            let reader = std.bytes.Reader.new(s.wires[at].inbox.view_range(4, 8))
+            let xid = reader.u32_be() ?? 0
+            s.wires[at].inbox.consume(44)
+            s.take_call(at, xid)
             continue
         }
     }
-    // A call is 44 bytes: the record mark and ten words, the first of which is the XID.
-    loop {
-        if s.inbox.len() < 44 { break }
-        let reader = std.bytes.Reader.new(s.inbox.view_range(4, 8))
-        let xid = reader.u32_be() ?? 0
-        s.inbox.consume(44)
-        s.take_call(xid)
-        continue
-    }
-    if client_left {
-        s.left_ns = .Some(std.sys.Clock.now())
-        s.hang_up()
-    }
+    s.sweep()
 }
 
-/// Acts on one call.
-priv fn Server.take_call(mut s: Server, xid: u32) needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl } {
-    let number = s.on_this_line
-    s.on_this_line += 1
+/// Takes what has arrived on connection `at`, and notes whether the client has left.
+priv fn Server.read(mut s: Server, at: u64) needs { std.sys.Net } {
+    if s.wires[at].left { return }
+    // The inbox is taken out for the reads, so that the socket can be looked at meanwhile.
+    let inbox = std.mem.replace(mut s.wires[at].inbox, std.bytes.Bytes.new())
+    let left = false
+    loop {
+        let count = try std.sys.Net.recv_upto(s.wires[at].fd, mut inbox, 65536)
+        match move count {
+            .Ok(number) => {
+                if number == 0 {
+                    left = true
+                    break
+                }
+            },
+            .Err(_) => break,
+        }
+        continue
+    }
+    s.wires[at].inbox = move inbox
+    if left { s.wires[at].left = true }
+}
+
+/// Closes the connections that are over.
+priv fn Server.sweep(mut s: Server) needs { std.sys.Net, std.sys.Clock } {
+    let kept = Vec.new_linear<Wire>()
+    loop {
+        let popped = try s.wires.pop_linear()
+        match move popped {
+            .Err(_) => break,
+            .Ok(wire) => {
+                if wire.left {
+                    if wire.calls == 0 && wire.inbox.len() == 0 { s.silent_callers += 1 } else { s.left_ns = .Some(std.sys.Clock.now()) }
+                    let Wire { fd, .. } = move wire
+                    std.sys.Net.close_quiet(move fd)
+                } else {
+                    kept.push_linear(move wire)
+                }
+            },
+        }
+        continue
+    }
+    // Back in the order they came in.
+    loop {
+        let popped = try kept.pop_linear()
+        match move popped {
+            .Err(_) => break,
+            .Ok(wire) => s.wires.push_linear(move wire),
+        }
+        continue
+    }
+    Vec.drain_with(move kept) { move wire => {
+        let Wire { fd, .. } = move wire
+        std.sys.Net.close_quiet(move fd)
+    } }
+}
+
+/// Acts on one call that came on connection `at`.
+priv fn Server.take_call(mut s: Server, at: u64, xid: u32) needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl } {
+    let number = s.wires[at].calls
+    let of_all = s.xids.len()
+    s.wires[at].calls += 1
     s.xids.push(xid)
     s.arrivals.push(std.sys.Clock.now())
+    s.serials.push(s.wires[at].serial)
+    let fate = Fate.Untold
     match s.manner {
-        .Prompt { latency_ns } => s.say(null_reply(xid), latency_ns),
+        .Prompt { latency_ns } => { let _ = s.say(at, null_reply(xid), latency_ns) },
         .Silent => {},
         .Swapped { first_ns, second_ns } => {
             if number % 2 == 0 {
-                s.held.push(xid)
-                s.held_since_ns = std.sys.Clock.now()
+                s.wires[at].held.push(xid)
+                s.wires[at].held_since_ns = std.sys.Clock.now()
             } else {
-                s.say(null_reply(xid), second_ns)
-                let first = s.held[0]
-                s.held = []
-                s.say(null_reply(first), (s.held_since_ns + first_ns).saturating_sub(std.sys.Clock.now()))
+                let _ = s.say(at, null_reply(xid), second_ns)
+                let first = s.wires[at].held[0]
+                s.wires[at].held = []
+                let _ = s.say(at, null_reply(first), (s.wires[at].held_since_ns + first_ns).saturating_sub(std.sys.Clock.now()))
             }
         },
         .HangsUp { latency_ns, every } => {
-            if number + 1 == every { s.say_goodbye(latency_ns) } else { s.say(null_reply(xid), latency_ns) }
+            if number + 1 == every { let _ = s.say_goodbye(at, latency_ns) } else { let _ = s.say(at, null_reply(xid), latency_ns) }
         },
         .CutsOff { latency_ns, every, bytes } => {
             if number + 1 == every {
                 let reply = null_reply(xid)
                 let part = std.bytes.Bytes.with_capacity(bytes)
                 part.push_bytes(reply.view_range(0, bytes))
-                s.say(part, latency_ns)
-                s.say_goodbye(latency_ns)
+                let _ = s.say(at, part, latency_ns)
+                let _ = s.say_goodbye(at, latency_ns)
             } else {
-                s.say(null_reply(xid), latency_ns)
+                let _ = s.say(at, null_reply(xid), latency_ns)
             }
         },
         .Pieces { latency_ns, piece, gap_ns } => {
             let reply = null_reply(xid)
             let from = 0u64
-            let delay_ns = latency_ns
             loop {
                 if from >= reply.len() { break }
                 let to = std.num.min(from + piece, reply.len())
@@ -365,42 +487,108 @@ priv fn Server.take_call(mut s: Server, xid: u32) needs { std.sys.Net, std.sys.C
                 part.push_bytes(reply.view_range(from, to))
                 // The last piece completes the reply, so it is the one that arrives on time.
                 let before_the_end = (reply.len() - to + piece - 1) / piece
-                s.say(part, delay_ns.saturating_sub(before_the_end * gap_ns))
+                let _ = s.say(at, part, latency_ns.saturating_sub(before_the_end * gap_ns))
                 from = to
                 continue
             }
         },
-        .Garbles { latency_ns, at } => {
-            // A call where a reply should be: message type 0.
-            if number == at { s.say(record([xid, 0, 2, 100003, 3, 0, 0, 0, 0, 0]), latency_ns) } else { s.say(null_reply(xid), latency_ns) }
+        .Garbles { latency_ns, at: which } => {
+            if number == which { let _ = s.say(at, not_a_reply(xid), latency_ns) } else { let _ = s.say(at, null_reply(xid), latency_ns) }
         },
         .AllAtOnce { latency_ns, every } => {
-            s.held.push(xid)
-            if s.held.len() == every {
+            s.wires[at].held.push(xid)
+            if s.wires[at].held.len() == every {
                 let all = std.bytes.Bytes.new()
-                for held in s.held { all.push_bytes(null_reply(held)) }
-                s.held = []
-                s.say(all, latency_ns)
+                for held in s.wires[at].held { all.push_bytes(null_reply(held)) }
+                s.wires[at].held = []
+                let _ = s.say(at, all, latency_ns)
             }
         },
+        .Twice { latency_ns, again_ns } => {
+            let _ = s.say(at, null_reply(xid), latency_ns)
+            let _ = s.say(at, null_reply(xid), latency_ns + again_ns)
+        },
+        .Resets { latency_ns, every } => {
+            if number + 1 == every { s.reset(at) } else { let _ = s.say(at, null_reply(xid), latency_ns) }
+        },
+        .ResetsOnce { latency_ns, at: which } => {
+            if s.wires[at].serial == 0 && number + 1 == which { s.reset(at) } else { let _ = s.say(at, null_reply(xid), latency_ns) }
+        },
+        .Drops { at: which } => {
+            if number + 1 == which { s.reset(at) }
+        },
+        .GoesQuiet { latency_ns, from } => {
+            if of_all < from { let _ = s.say(at, null_reply(xid), latency_ns) }
+        },
+        .Fickle { most_ns } => fate = s.decide(at, xid, most_ns),
         .Absent => {},
     }
+    s.fates.push(fate)
 }
 
-/// Writes `bytes` so that they reach the client `delay_ns` from now.
-priv fn Server.say(s: Server, bytes: std.bytes.Bytes, delay_ns: u64) needs { std.sys.Net, std.sim.NetCtrl } {
-    let .Open { fd } = s.line else { return }
-    std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: delay_ns })
-    let _ = try std.sys.Net.send_from(fd, bytes, 0)
-    std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+/// What a `Fickle` server does about one call. Every moment at which something of its reaches
+/// the client ends in 137 ns, and the timetables of the tests are in whole milliseconds, so
+/// nothing of the server's ever falls on the very instant of a deadline or of a slot.
+priv fn Server.decide(mut s: Server, at: u64, xid: u32, most_ns: u64) -> Fate needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl } {
+    // It said its last on this connection, and the client has not found out yet.
+    if s.wires[at].ended { return .Ignored }
+    let roll = s.dice.roll(100)
+    let latency_ns = s.dice.roll(most_ns / 1_000) * 1_000 + 137
+    if roll < 62 { return .Answered { at_ns: s.say(at, null_reply(xid), latency_ns) } }
+    if roll < 72 { return .Ignored }
+    if roll < 80 {
+        // The answer, and the same answer again.
+        let at_ns = s.say(at, null_reply(xid), latency_ns)
+        let _ = s.say(at, null_reply(xid), latency_ns + 3_000)
+        return .Answered { at_ns }
+    }
+    if roll < 86 {
+        // An answer to a call that this client never made, and then the answer.
+        let _ = s.say(at, null_reply(xid.wrapping_add(0x0080_0000)), latency_ns)
+        return .Answered { at_ns: s.say(at, null_reply(xid), latency_ns) }
+    }
+    if roll < 94 {
+        // MSG_ACCEPTED with PROG_UNAVAIL.
+        return .Refused { at_ns: s.say(at, record([xid, 1, 0, 0, 0, 1]), latency_ns) }
+    }
+    s.wires[at].ended = true
+    if roll < 96 { return .Ended { at_ns: s.say(at, not_a_reply(xid), latency_ns) } }
+    if roll < 98 { return .Ended { at_ns: s.say_goodbye(at, latency_ns) } }
+    s.reset(at)
+    .Ended { at_ns: std.sys.Clock.now() }
 }
 
-/// Closes the sending side so that the client sees the end of the stream `delay_ns` from now.
-priv fn Server.say_goodbye(s: Server, delay_ns: u64) needs { std.sys.Net, std.sim.NetCtrl } {
-    let .Open { fd } = s.line else { return }
+/// Writes `bytes` on connection `at` so that they reach the client `delay_ns` from now, or when
+/// what was written before them does, if that is later. Returns that moment.
+priv fn Server.say(mut s: Server, at: u64, bytes: std.bytes.Bytes, delay_ns: u64) -> u64 needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl } {
     std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: delay_ns })
-    let _ = try std.sys.Net.shutdown_write(fd)
+    let _ = try std.sys.Net.send_from(s.wires[at].fd, bytes, 0)
     std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+    s.arrival_of(at, delay_ns)
+}
+
+/// Closes the sending side of connection `at` so that the client sees the end of the stream
+/// `delay_ns` from now, or when what was written before does, if that is later. Returns that
+/// moment.
+priv fn Server.say_goodbye(mut s: Server, at: u64, delay_ns: u64) -> u64 needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl } {
+    std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: delay_ns })
+    let _ = try std.sys.Net.shutdown_write(s.wires[at].fd)
+    std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+    s.arrival_of(at, delay_ns)
+}
+
+priv fn Server.arrival_of(mut s: Server, at: u64, delay_ns: u64) -> u64 needs { std.sys.Clock } {
+    let arrives_ns = std.num.max(std.sys.Clock.now() + delay_ns, s.wires[at].last_ns)
+    s.wires[at].last_ns = arrives_ns
+    arrives_ns
+}
+
+/// Resets connection `at`: the client finds it broken at once, and what was on its way to the
+/// client is gone.
+priv fn Server.reset(mut s: Server, at: u64) needs { std.sim.NetCtrl } {
+    let _ = try std.sim.NetCtrl.reset_socket(s.wires[at].fd.borrow().raw_fd())
+    s.wires[at].ended = true
+    s.wires[at].left = true
 }
 
 /// One RPC record in one fragment that holds `words`.
@@ -415,6 +603,11 @@ priv fn record(words: [u32]) -> std.bytes.Bytes {
 /// verifier, SUCCESS.
 priv fn null_reply(xid: u32) -> std.bytes.Bytes {
     record([xid, 1, 0, 0, 0, 0])
+}
+
+/// A record that is no reply: a call, message type 0.
+priv fn not_a_reply(xid: u32) -> std.bytes.Bytes {
+    record([xid, 0, 2, 100003, 3, 0, 0, 0, 0, 0])
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -449,6 +642,9 @@ priv struct Setup {
     /// Whether the endpoints share the first half of the interval, as in the program, or are
     /// all due at the same moments.
     staggered: bool
+    /// Whether the endpoints make handshake probes as well, as in the program: one a second,
+    /// for as long as the RPC probes are scheduled.
+    handshakes: bool
     /// The first XID of endpoint 0.
     first_xid: u32
     /// The most turns in a row that the run may make without the clock moving. A run that
@@ -458,6 +654,8 @@ priv struct Setup {
     most_turns_at_once: u64
     /// What every read of the reactor costs in time.
     read_ns: u64
+    /// Where the dice of the servers start.
+    seed: u64
 }
 
 priv fn setup(interval_ms: u64, timeout_ms: u64, count: u64) -> Setup {
@@ -465,16 +663,18 @@ priv fn setup(interval_ms: u64, timeout_ms: u64, count: u64) -> Setup {
         order: order(interval_ms, timeout_ms, count),
         prepared: true,
         staggered: true,
+        handshakes: false,
         first_xid: FIRST_XID,
         most_turns_at_once: std.u64.MAX,
         read_ns: 0,
+        seed: 0,
     }
 }
 
-/// A reactor with one endpoint for every server of `farm`, each with its timetable.
+/// A reactor with one endpoint for every server of `farm`, each with its timetables.
 priv fn reactor_for(mut farm: Farm, setup: Setup, mut out: Vec<nfspulse.endpoint.Event>) -> Reactor
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl }
-    fails { std.sys.IoError }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, nfspulse.sockopt.UserTimeout }
+    fails { Failure }
 {
     let reactor = Reactor.open()?
     let of = farm.servers.len()
@@ -483,13 +683,28 @@ priv fn reactor_for(mut farm: Farm, setup: Setup, mut out: Vec<nfspulse.endpoint
         reactor.add(nfspulse.endpoint.Endpoint.new(n, .Some(address(n)), setup.order.timeout_ns, xid))
     }
     if setup.prepared {
-        reactor.connect_all(mut out)
+        let connected = try reactor.connect_all(mut out)
+        match move connected {
+            .Ok(_) => {},
+            .Err(failure) => {
+                reactor.close()
+                fail failure
+            },
+        }
         farm.serve()
     }
     for n in 0..of {
         let first_offset_ns = if setup.staggered { offset(n, of, setup.order.interval_ns) } else { 0 }
         let timetable = nfspulse.schedule.Timetable { first_offset_ns, interval_ns: setup.order.interval_ns, limit: .Some(setup.order.count) }
         reactor.begin(n, timetable, START)
+        if setup.handshakes {
+            let shakes = nfspulse.schedule.Timetable {
+                first_offset_ns: nfspulse.schedule.stagger_handshake(n, of, setup.order.interval_ns),
+                interval_ns: nfspulse.handshake.INTERVAL_NS,
+                limit: .Some(nfspulse.handshake.count_for(setup.order.interval_ns, setup.order.count)),
+            }
+            reactor.begin_handshakes(n, shakes, START)
+        }
     }
     reactor
 }
@@ -500,11 +715,15 @@ priv fn mark(traffic: std.sync.Shared<std.sync.Mutex<nfspulse.watch.Traffic>>, o
     nfspulse.watch.Mark { clock_ns: std.sim.ClockCtrl.peek_ns(), outcomes, effort: nfspulse.watch.Traffic.so_far(traffic) }
 }
 
-/// How many of the events from position `from` on are outcomes of probes.
+/// How many of the events from position `from` on are outcomes of probes or of handshakes.
 priv fn outcomes_from(events: Vec<nfspulse.endpoint.Event>, from: u64) -> u64 {
     let found = 0u64
     for position in from..events.len() {
-        if events[position].what is .Probe { .. } { found += 1 }
+        match events[position].what {
+            .Probe { .. } => found += 1,
+            .Handshake { .. } => found += 1,
+            _ => {},
+        }
     }
     found
 }
@@ -512,43 +731,70 @@ priv fn outcomes_from(events: Vec<nfspulse.endpoint.Event>, from: u64) -> u64 {
 /// Bytes that the reactor may move for one slot before a run is taken to have run away.
 priv const TRAFFIC_FOR_A_SLOT: u64 = 128
 
-/// Turns the reactor until every endpoint is finished. The servers act between the two halves
-/// of each turn. Fails the test if the reactor turns without doing anything.
+/// What the turns of a run looked like from outside.
+@derive(Copy, Eq, Show)
+priv struct Turns {
+    /// Turns made.
+    made: u64
+    /// The most events that one turn reported for one endpoint.
+    most_for_one: u64
+    /// The most turns in a row during which the clock did not move.
+    most_at_once: u64
+}
+
+/// Turns the reactor until every endpoint is finished, or until it fails, and says which. The
+/// servers act between the two halves of each turn. Fails the test if the reactor turns without
+/// doing anything.
 ///
 /// The run is also stopped where it is, so that its test finds slots without an outcome, when
 /// the reactor has moved more than `most_traffic` bytes, or made more than
-/// `setup.most_turns_at_once` turns in a row without the clock moving. Such a reactor is not stuck, and the watchdog
-/// rightly leaves it alone; it would keep the simulated network busy for minutes.
-priv fn run(mut reactor: Reactor, mut farm: Farm, setup: Setup, most_traffic: u64, mut out: Vec<nfspulse.endpoint.Event>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl }
+/// `setup.most_turns_at_once` turns in a row without the clock moving. Such a reactor is not
+/// stuck, and the watchdog rightly leaves it alone; it would keep the simulated network busy
+/// for minutes.
+priv fn run(mut reactor: Reactor, mut farm: Farm, setup: Setup, most_traffic: u64, mut out: Vec<nfspulse.endpoint.Event>, mut turns: Turns) -> Option<Failure>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, nfspulse.sockopt.UserTimeout }
 {
     // What the reactor moves over the network is counted around it, and not by it. The
     // servers act outside the count.
     let traffic = nfspulse.watch.Traffic.shared()
     defer std.sync.Shared.release_mutex(move traffic)
-    // Outcomes of probes count as something done, and what happens to a connection does not:
-    // an endpoint that dials again and again at one instant reports a failed attempt in every
-    // turn, and is stuck all the same.
+    // Outcomes count as something done, and what happens to a connection does not: an endpoint
+    // that dials again and again at one instant reports a failed attempt in every turn, and is
+    // stuck all the same.
     let outcomes = outcomes_from(out, 0)
     let looked_at = out.len()
     let idleness = nfspulse.watch.Idleness.since(mark(traffic, outcomes))
     let turns_at_once = 0u64
+    let per_endpoint: Vec<u64> = Vec.filled(reactor.len(), 0)
     loop {
         if reactor.is_finished() { break }
         let before_ns = std.sim.ClockCtrl.peek_ns()
         provide { nfspulse.watch.CountedNet(traffic) } { reactor.work(mut out) }
         farm.serve()
-        provide { SlowReads(setup.read_ns) } {
-            provide { nfspulse.watch.CountedNet(traffic) } { reactor.attend(mut out) }
+        let attended = provide { SlowReads(setup.read_ns) } {
+            provide { nfspulse.watch.CountedNet(traffic) } { try reactor.attend(mut out) }
+        }
+        match move attended {
+            .Ok(_) => {},
+            .Err(failure) => return .Some(move failure),
+        }
+        turns.made += 1
+        for n in 0..per_endpoint.len() { per_endpoint[n] = 0 }
+        for position in looked_at..out.len() {
+            let n = out[position].endpoint
+            per_endpoint[n] += 1
+            if per_endpoint[n] > turns.most_for_one { turns.most_for_one = per_endpoint[n] }
         }
         outcomes += outcomes_from(out, looked_at)
         looked_at = out.len()
         idleness.check(mark(traffic, outcomes))
         if std.sim.ClockCtrl.peek_ns() > before_ns { turns_at_once = 0 } else { turns_at_once += 1 }
+        if turns_at_once > turns.most_at_once { turns.most_at_once = turns_at_once }
         if turns_at_once > setup.most_turns_at_once { break }
         if nfspulse.watch.Traffic.so_far(traffic) > most_traffic { break }
         continue
     }
+    .None
 }
 
 /// The samples of endpoint `n`, in the order their outcomes became known.
@@ -556,10 +802,40 @@ priv fn samples_of(events: Vec<nfspulse.endpoint.Event>, n: u64) -> Vec<nfspulse
     let samples: Vec<nfspulse.prober.Sample> = []
     for event in events {
         if event.endpoint == n {
-            if event.what is .Probe { sample } { samples.push(sample) }
+            if event.what is .Probe { sample, .. } { samples.push(sample) }
         }
     }
     samples
+}
+
+/// The handshake samples of endpoint `n`, in the order their outcomes became known.
+priv fn handshakes_of(events: Vec<nfspulse.endpoint.Event>, n: u64) -> Vec<nfspulse.handshake.Sample> {
+    let samples: Vec<nfspulse.handshake.Sample> = []
+    for event in events {
+        if event.endpoint == n {
+            if event.what is .Handshake { sample } { samples.push(sample) }
+        }
+    }
+    samples
+}
+
+/// The XID that the request of each slot of endpoint `n` carried, by slot. `None` for a slot
+/// whose request was not written, and for a slot that has no sample.
+priv fn xids_by_slot(events: Vec<nfspulse.endpoint.Event>, n: u64, count: u64) -> Vec<Option<u32>> {
+    let found: Vec<Option<u32>> = Vec.filled(count, .None)
+    for event in events {
+        if event.endpoint == n {
+            if event.what is .Probe { sample, xid } {
+                if sample.slot < count {
+                    found[sample.slot] = match xid {
+                        .Some(carried) => .Some(carried.raw),
+                        .None => .None,
+                    }
+                }
+            }
+        }
+    }
+    found
 }
 
 priv fn answered(slot: u64, scheduled_ns: u64, latency_ns: u64) -> nfspulse.prober.Sample {
@@ -573,22 +849,35 @@ priv fn lost_on_time(slot: u64, scheduled_ns: u64) -> nfspulse.prober.Sample {
 /// What a run left behind.
 priv struct Played {
     events: Vec<nfspulse.endpoint.Event>
+    /// Why the reactor gave up, if it did.
+    failure: Option<Failure>
     /// For each server, when each call reached it.
     arrivals: Vec<Vec<u64>>
     /// For each server, the XID of each call that reached it.
     xids: Vec<Vec<u32>>
+    /// For each server, the connection that each call came on.
+    serials: Vec<Vec<u64>>
+    /// For each server, what it did about each call, if it is a `Fickle` one.
+    fates: Vec<Vec<Fate>>
     /// For each server, the connections it accepted.
     accepted: Vec<u64>
-    /// For each server, when it last saw its client close the connection, before the reactor
-    /// as a whole was closed.
+    /// For each server, the connections that were opened and closed without a byte.
+    silent_callers: Vec<u64>
+    /// For each server, when it last saw its client close a connection that had carried calls,
+    /// before the reactor as a whole was closed.
     left: Vec<Option<u64>>
     counters: Vec<nfspulse.endpoint.Counters>
+    handshake_counters: Vec<nfspulse.handshake.Counters>
+    /// How far behind their slots the requests of all endpoints were written.
+    lateness: Lateness
     most_in_flight: Vec<u64>
     /// For each endpoint, the XID its next call would have carried.
     next_xids: Vec<u32>
-    /// For each endpoint, the seats its ledger has when the run is over.
+    /// For each endpoint, the seats its ledger has when the run is over, and the most it had.
     seats: Vec<u64>
+    most_seats: Vec<u64>
     stats: Stats
+    turns: Turns
     /// The clock when the last outcome was known.
     end_ns: u64
     /// Sockets of the simulated network that are still open when everything is closed.
@@ -596,60 +885,123 @@ priv struct Played {
 }
 
 /// Runs one endpoint against each of `manners` and returns what the run left behind. The clock
-/// must be at the beginning of the simulation.
+/// must be at the beginning of the simulation. Fails if the reactor does.
 priv fn play(manners: [Manner], setup: Setup) -> Played
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl }
-    fails { std.sys.IoError }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, nfspulse.sockopt.UserTimeout }
+    fails { std.sys.IoError, Failure }
+{
+    let played = play_through(manners, setup)?
+    if played.failure is .Some(failure) { fail failure.clone() }
+    played
+}
+
+/// As `play`, but a reactor that gives up in the middle of the run is part of the result.
+priv fn play_through(manners: [Manner], setup: Setup) -> Played
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, nfspulse.sockopt.UserTimeout }
+    fails { std.sys.IoError, Failure }
 {
     let farm = Farm.new()
-    let played = try play_on(mut farm, manners, setup)
+    let added: Result<(), std.sys.IoError> = try farm.add_all(manners, setup.seed)
+    match move added {
+        .Ok(_) => {},
+        .Err(cause) => {
+            farm.close()
+            fail cause
+        },
+    }
+    let played: Result<Played, Failure> = try play_on(mut farm, setup)
     farm.close()
     match move played {
         .Ok(result) => {
             result.sockets_left = std.sim.NetCtrl.open_socket_count()
             result
         },
-        .Err(cause) => fail cause,
+        .Err(failure) => fail failure,
     }
 }
 
-priv fn play_on(mut farm: Farm, manners: [Manner], setup: Setup) -> Played
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl }
-    fails { std.sys.IoError }
+// A private method is for its file alone. These are for the other test files of this
+// namespace, which build and turn farms of their own.
+
+/// A farm with a server of each of `manners`, whose dice start at `seed`.
+priv fn farm_of(manners: [Manner], seed: u64) -> Farm needs { std.sys.Net } fails { std.sys.IoError } {
+    let farm = Farm.new()
+    let added = try farm.add_all(manners, seed)
+    match move added {
+        .Ok(_) => farm,
+        .Err(cause) => {
+            farm.close()
+            fail cause
+        },
+    }
+}
+
+/// Lets every server of `farm` act on what has reached it.
+priv fn serve(mut farm: Farm) needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl } {
+    farm.serve()
+}
+
+/// Closes the sockets of every server of `farm`.
+priv fn close_farm(move farm: Farm) needs { std.sys.Net } {
+    farm.close()
+}
+
+priv fn Farm.add_all(mut f: Farm, manners: [Manner], seed: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    for manner in manners { f.add(manner, seed)? }
+}
+
+priv fn play_on(mut farm: Farm, setup: Setup) -> Played
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, nfspulse.sockopt.UserTimeout }
+    fails { Failure }
 {
-    for manner in manners { farm.add(manner)? }
     // To 50 ms before `START`.
     std.sim.Env.advance_ns(1_000 * MS)
     let events: Vec<nfspulse.endpoint.Event> = []
     let reactor = reactor_for(mut farm, setup, mut events)?
-    // A probe is one call of 44 bytes and at most one reply of 28, or one record of a server
+    // A probe is one call of 44 bytes and at most two replies of 28, or one record of a server
     // that garbles. A reactor that moves more than 128 bytes for each slot is writing calls
     // that no slot asked for, or bytes that are no call.
-    let most_traffic = manners.len() * setup.order.count * TRAFFIC_FOR_A_SLOT
-    run(mut reactor, mut farm, setup, most_traffic, mut events)
+    let most_traffic = farm.servers.len() * setup.order.count * TRAFFIC_FOR_A_SLOT
+    let turns = Turns { made: 0, most_for_one: 0, most_at_once: 0 }
+    let failure = run(mut reactor, mut farm, setup, most_traffic, mut events, mut turns)
     let played = Played {
         events: [],
+        failure: move failure,
         arrivals: [],
         xids: [],
+        serials: [],
+        fates: [],
         accepted: [],
+        silent_callers: [],
         left: [],
         counters: [],
+        handshake_counters: [],
+        lateness: reactor.lateness(),
         most_in_flight: [],
         next_xids: [],
         seats: [],
+        most_seats: [],
         stats: reactor.stats(),
+        turns,
         end_ns: std.sys.Clock.now(),
         sockets_left: 0,
     }
+    // The servers take note of what the last turn left them.
+    farm.serve()
     for n in 0..farm.servers.len() {
         played.arrivals.push(farm.servers[n].arrivals.clone())
         played.xids.push(farm.servers[n].xids.clone())
+        played.serials.push(farm.servers[n].serials.clone())
+        played.fates.push(farm.servers[n].fates.clone())
         played.accepted.push(farm.servers[n].accepted)
+        played.silent_callers.push(farm.servers[n].silent_callers)
         played.left.push(farm.servers[n].left_ns)
         played.counters.push(reactor.counters(n))
+        played.handshake_counters.push(reactor.handshake_counters(n))
         played.most_in_flight.push(reactor.most_in_flight(n))
         played.next_xids.push(reactor.next_xid(n).raw)
         played.seats.push(reactor.ledger_seats(n))
+        played.most_seats.push(reactor.most_ledger_seats(n))
     }
     reactor.close()
     played.events = move events
@@ -718,7 +1070,7 @@ priv fn count_of(events: Vec<nfspulse.endpoint.Event>, n: u64) -> Count {
     let count = Count { answered: 0, answered_late: 0, lost: 0, lost_late: 0, errors: 0 }
     for event in events {
         if event.endpoint == n {
-            if event.what is .Probe { sample } {
+            if event.what is .Probe { sample, .. } {
                 match sample.outcome {
                     .Answered { .. } => if sample.sent_late { count.answered_late += 1 } else { count.answered += 1 },
                     .Lost => if sample.sent_late { count.lost_late += 1 } else { count.lost += 1 },
@@ -1184,10 +1536,19 @@ test "a thousand replies at once are taken in two reads, each reply ending at it
     }
     one_outcome_each(beside_burst.events, 0, 2_000)
     assert beside_burst.counters[0].reads == 4
+    // The first read of each burst took all it had room for, and only those two did.
+    assert beside_burst.counters[0].reads_cut == 2
+    assert beside_burst.counters[1].reads_cut == 0
+    // The fullest turn is the one that took the first 585 replies of a burst. They are events of
+    // its second half, after the wait.
+    assert beside_burst.stats.most_reported == 585
     // The answers to the first thousand calls arrive at 1001 ms, a millisecond after call 1000
-    // has left: 1001 calls were in flight. The ledger has given the memory back.
+    // has left: 1001 calls were in flight. The second thousand, calls 1000 to 1999, lie in
+    // seventeen chunks of 64 seats. The ledger has given the memory back: what it keeps is the
+    // chunk of the next call and a spare one.
     assert beside_burst.most_in_flight[0] == 1_001
-    assert beside_burst.seats[0] == 32
+    assert beside_burst.most_seats[0] == 17 * nfspulse.flights.CHUNK_SEATS
+    assert beside_burst.seats[0] == 2 * nfspulse.flights.CHUNK_SEATS
     assert beside_burst.sockets_left == 0
 }
 
@@ -1222,6 +1583,10 @@ test "replies that reach three endpoints at their deadlines exactly all count" {
         for n in 0..3u64 { assert samples_of(played.events, n)[slot] == answered(slot, slot * 10 * MS, 200 * MS) }
     }
     assert played.end_ns == START + 40 * MS + 200 * MS
+    // Five times three replies, and each three were found by one wait.
+    assert played.stats.waits_with_events == 5
+    assert played.stats.events == 15
+    assert played.stats.most_events == 3
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1267,7 +1632,28 @@ test "after a stall of half a second every endpoint accounts for each slot and g
         for call in 11..31u64 { assert played.arrivals[n][call] == START + 605 * MS }
         assert played.arrivals[n].len() == 11 + 20 + 39
         assert played.most_in_flight[n] == 20
+        // The thirty that were too old were so at the reading that found them due. None grew
+        // too old between that reading and its write.
+        assert played.counters[n].stale_slots == 0
+        // The first endpoint wrote its twenty late requests 195, 185 and so on to 5 ms behind
+        // their slots, 2,000 ms in all. The slots of the others are later by their stagger.
+        // Twenty writes take five turns, and the first four of them left some for the next.
+        assert played.counters[n].behind_total_ns == 2_000 * MS - 20 * n * third
+        assert played.counters[n].sends_cut == 4
+        assert played.counters[n].slots_cut == 0
     }
+    // The two replies that arrived during the stall were found by one wait. All the others
+    // came one by one.
+    assert played.stats.most_events == 2
+    // 210 requests were written, 150 of them at their slot. The 208th in the order of their
+    // lateness is slot 41 of the third endpoint and the last is slot 41 of the first. The
+    // figures are upper edges of buckets, which are at most a 1024th above the value.
+    assert played.lateness.p50_ns == 0
+    let third_most_ns = 195 * MS - 2 * third
+    assert played.lateness.p99_ns >= third_most_ns
+    assert played.lateness.p99_ns <= third_most_ns + third_most_ns / 1024
+    assert played.lateness.p999_ns >= 195 * MS
+    assert played.lateness.p999_ns <= 195 * MS + 195 * MS / 1024
     assert played.end_ns == START + 2 * third + 990 * MS + 7 * MS
     assert played.sockets_left == 0
 }
@@ -1313,6 +1699,10 @@ test "a hundred thousand overdue slots are each reported once, a few hundred to 
     // Each of those turns but the last is followed by a wait that does not sleep.
     assert played.stats.waits_without_sleep >= 402
     assert played.stats.waits_without_sleep <= 410
+    // The fullest turn is the first after the stall: 256 slots of each endpoint, and the five
+    // calls that the second endpoint gives up. The late reply of the first was dealt with in
+    // the turn before, which waited through the stall.
+    assert played.stats.most_reported == 256 + 256 + 5
     assert played.sockets_left == 0
 }
 
@@ -1327,7 +1717,7 @@ test "events for a connection that is gone, or for no endpoint at all, are dropp
     let manners = [Manner.Prompt { latency_ns: 3 * MS }, Manner.HangsUp { latency_ns: 2 * MS, every: 3 }]
     let plain = provide { World } { play(manners, setup(100, 2_000, 12))? }
     let haunted = provide { World } {
-        provide { Ghosts(nfspulse.endpoint.token_of(1, 77).raw, nfspulse.endpoint.token_of(9, 0).raw) } { play(manners, setup(100, 2_000, 12))? }
+        provide { Ghosts(nfspulse.endpoint.token_of(1, .Rpc, 77).raw, nfspulse.endpoint.token_of(9, .Rpc, 0).raw) } { play(manners, setup(100, 2_000, 12))? }
     }
 
     assert haunted.events == plain.events
@@ -1347,14 +1737,21 @@ test "an event under the token of the connection before does not touch the conne
     let manners = [Manner.Prompt { latency_ns: 3 * MS }, Manner.HangsUp { latency_ns: 2 * MS, every: 3 }]
     let plain = provide { World } { play(manners, setup(100, 2_000, 12))? }
     let haunted = provide { World } {
-        provide { Ghosts(nfspulse.endpoint.token_of(1, 0).raw, nfspulse.endpoint.token_of(0, 1).raw) } { play(manners, setup(100, 2_000, 12))? }
+        provide { Ghosts(nfspulse.endpoint.token_of(1, .Rpc, 0).raw, nfspulse.endpoint.token_of(0, .Rpc, 1).raw) } { play(manners, setup(100, 2_000, 12))? }
     }
 
     assert haunted.events == plain.events
     assert haunted.arrivals == plain.arrivals
     // No read more than without the ghosts: nothing was read from the new connection on the
-    // word of the old one's event.
-    assert haunted.counters == plain.counters
+    // word of the old one's event. While the first connection was up, the ghost now and then
+    // came in the same wait as the socket's own report, and a socket that is reported twice
+    // in one wait is read once: that is counted, and it is all that differs.
+    assert haunted.counters[1].repeated_events == 2
+    assert plain.counters[1].repeated_events == 0
+    let but_for_that = haunted.counters[1]
+    but_for_that.repeated_events = 0
+    assert but_for_that == plain.counters[1]
+    assert haunted.counters[0] == plain.counters[0]
     assert haunted.end_ns == plain.end_ns
     assert haunted.stats.stale_events > haunted.stats.waits
 }
@@ -1371,7 +1768,7 @@ test "an event of the connection before, while the next one is being opened, doe
         provide { SlowDial(1, 30 * MS) } { play(manners, setup(100, 2_000, 12))? }
     }
     let haunted = provide { World } {
-        provide { GhostFrom(START + 300 * MS, nfspulse.endpoint.token_of(1, 0).raw) } {
+        provide { GhostFrom(START + 300 * MS, nfspulse.endpoint.token_of(1, .Rpc, 0).raw) } {
             provide { SlowDial(1, 30 * MS) } { play(manners, setup(100, 2_000, 12))? }
         }
     }
@@ -1399,7 +1796,7 @@ test "an event for an endpoint that does not exist is counted and dropped" {
     let manners = [Manner.Prompt { latency_ns: 3 * MS }, Manner.Prompt { latency_ns: 2 * MS }]
     let plain = provide { World } { play(manners, setup(100, 2_000, 6))? }
     let haunted = provide { World } {
-        provide { Ghosts(nfspulse.endpoint.token_of(2, 0).raw, nfspulse.endpoint.token_of(7, 0).raw) } { play(manners, setup(100, 2_000, 6))? }
+        provide { Ghosts(nfspulse.endpoint.token_of(2, .Rpc, 0).raw, nfspulse.endpoint.token_of(7, .Rpc, 0).raw) } { play(manners, setup(100, 2_000, 6))? }
     }
 
     assert haunted.events == plain.events
@@ -1509,7 +1906,13 @@ test "thirty seconds of probing three servers leave no more behind than the firs
     for n in 0..5_000u64 { assert played.xids[2][n] == first_xid(2) + n.to_u32() }
     // What each endpoint holds is what one timeout asks for, whatever the length of the run.
     assert played.most_in_flight == [1, 21, 1]
-    assert played.seats == [32, 32, 32]
+    // With one call in flight, the ledger has one chunk of seats: when the calls pass the end
+    // of it, it is emptied and taken again for the seats that follow. The 21 calls of the
+    // server that answers nothing lie across the end of a chunk at times, so that ledger has
+    // two. None is larger after 30,000 calls than it was after the first hundred.
+    let chunk = nfspulse.flights.CHUNK_SEATS
+    assert played.most_seats == [chunk, 2 * chunk, chunk]
+    assert played.seats == [chunk, 2 * chunk, chunk]
     assert played.sockets_left == 0
 }
 
@@ -1526,14 +1929,14 @@ test "one turn takes at most 256 slots and writes at most four calls for an endp
     provide { World } {
         let farm = Farm.new()
         defer farm.close()
-        farm.add(.Silent)?
+        farm.add(.Silent, 0)?
         std.sim.Env.advance_ns(1_000 * MS)
         let events: Vec<nfspulse.endpoint.Event> = []
         let reactor = Reactor.open()?
         defer reactor.close()
         reactor.add(nfspulse.endpoint.Endpoint.new(0, .None, 2_000 * MS, first_xid(0)))
         reactor.add(nfspulse.endpoint.Endpoint.new(1, .Some(address(0)), 2_000 * MS, first_xid(1)))
-        reactor.connect_all(mut events)
+        reactor.connect_all(mut events)?
         farm.serve()
         let timetable = nfspulse.schedule.Timetable { first_offset_ns: 0, interval_ns: 1 * MS, limit: .Some(20_000) }
         reactor.begin(0, timetable, START)
@@ -1566,7 +1969,7 @@ test "one turn takes at most 256 slots and writes at most four calls for an endp
                 assert sent == 4
             }
             farm.serve()
-            reactor.attend(mut events)
+            reactor.attend(mut events)?
         }
         // Nothing of this took any time: every turn was at the instant the client woke up.
         assert std.sys.Clock.now() == START + 9_999 * MS
@@ -1626,7 +2029,7 @@ test "connecting before a run waits for the slowest server, and no longer" {
     provide { World } {
         let farm = Farm.new()
         defer farm.close()
-        for _ in 0..3u64 { farm.add(.Prompt { latency_ns: 3 * MS })? }
+        for _ in 0..3u64 { farm.add(.Prompt { latency_ns: 3 * MS }, 0)? }
         std.sim.Env.advance_ns(1_000 * MS)
         let began_ns = std.sys.Clock.now()
         let events: Vec<nfspulse.endpoint.Event> = []
@@ -1634,7 +2037,7 @@ test "connecting before a run waits for the slowest server, and no longer" {
         defer reactor.close()
         for n in 0..3u64 { reactor.add(nfspulse.endpoint.Endpoint.new(n, .Some(address(n)), 2_000 * MS, first_xid(n))) }
         provide { SlowDial(1, 30 * MS) } {
-            provide { SlowDial(2, 80 * MS) } { reactor.connect_all(mut events) }
+            provide { SlowDial(2, 80 * MS) } { reactor.connect_all(mut events)? }
         }
 
         assert std.sys.Clock.now() == began_ns + 80 * MS
@@ -1680,26 +2083,31 @@ test "the connections that are opened before a run are opened together, and a sl
 // A poller that fails, and a reactor with nothing to do
 // ---------------------------------------------------------------------------------------------
 
-test "when the poller fails every connection is given up with that reason, and every slot still gets its sample" {
+test "when the poller fails the loop fails, as a failure of the monitor: no connection is reported lost and no probe is invented" {
     // A probe every 10 ms. Every wait that begins at 35 ms or later fails. The first endpoint's
     // slots are at 0, 10, 20 ms and so on, the second's 2.5 ms later; the last reply before
-    // the failure is read at 37.5 ms.
+    // the failure is read at 37.5 ms, and the wait after that read is the one that fails.
     let played = provide { World } {
-        provide { BrokenPoller(START + 35 * MS) } { play([.Prompt { latency_ns: 3 * MS }, .Prompt { latency_ns: 5 * MS }], setup(10, 200, 10))? }
+        provide { BrokenPoller(START + 35 * MS) } { play_through([.Prompt { latency_ns: 3 * MS }, .Prompt { latency_ns: 5 * MS }], setup(10, 200, 10))? }
     }
 
-    let cannot_wait = nfspulse.prober.LinkLoss.CannotWait { cause: std.sys.IoError { kind: .Invalid, path: "" } }
+    // The loop says what happened to it, in words a user can act on.
+    let failure = Failure.CannotWait { cause: std.sys.IoError { kind: .Invalid, path: "" } }
+    assert played.failure == .Some(failure.clone())
+    assert failure.message() == "the probing loop cannot wait for the servers' answers: Invalid argument. Nothing is known about the servers from that moment on"
     for n in 0..2u64 {
-        one_outcome_each(played.events, n, 10)
-        for slot in 0..10u64 {
-            let scheduled_ns = n * 2_500_000 + slot * 10 * MS
-            let expected = if slot < 4 { answered(slot, scheduled_ns, if n == 0 { 3 * MS } else { 5 * MS }) } else { lost_on_time(slot, scheduled_ns) }
-            assert samples_of(played.events, n)[slot] == expected
-        }
-        // No attempt to reconnect is planned: there is nothing to wait for a connection with.
-        assert link_events_of(played.events, n) == [.Connected, .Disconnected { why: cannot_wait.clone(), retry_in_ns: .None }]
+        // What was measured before the failure stands. Nothing is said of the six slots after
+        // it: they were not probed, and a probe that was not made is not a probe that was lost.
+        let expected: Vec<nfspulse.prober.Sample> = []
+        for slot in 0..4u64 { expected.push(answered(slot, n * 2_500_000 + slot * 10 * MS, if n == 0 { 3 * MS } else { 5 * MS })) }
+        assert samples_of(played.events, n) == expected
+        // The servers did nothing wrong, and are not said to have.
+        assert link_events_of(played.events, n) == [.Connected]
+        assert played.counters[n].lost_links == 0
+        assert played.xids[n].len() == 4
     }
-    assert played.end_ns == START + 92_500_000
+    // It stopped at once, and closing the reactor closed every socket.
+    assert played.end_ns == START + 37_500_000
     assert played.sockets_left == 0
 }
 
@@ -1709,8 +2117,8 @@ test "a reactor without endpoints is finished, and a turn of it does nothing" {
         defer reactor.close()
         let events: Vec<nfspulse.endpoint.Event> = []
         assert reactor.is_finished()
-        reactor.turn(mut events)
-        reactor.run(mut events)
+        reactor.turn(mut events)?
+        reactor.run(mut events)?
         assert events.len() == 0
         assert reactor.stats().waits == 0
     }

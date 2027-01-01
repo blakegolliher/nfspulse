@@ -8,30 +8,53 @@ namespace nfspulse.endpoint
 /// none.
 priv layer World = { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv }
 
-test "a token names its endpoint and its connection number, and gives both back" {
-    assert token_of(0, 0).raw == 0
-    assert token_of(0, 1).raw == 1
-    assert token_of(1, 0).raw == 0x1_0000_0000
-    let token = token_of(255, 0xffff_ffff)
+test "a token names its endpoint, what the socket is for and the number of the connection, and gives all three back" {
+    assert token_of(0, .Rpc, 0).raw == 0
+    assert token_of(0, .Rpc, 1).raw == 1
+    assert token_of(1, .Rpc, 0).raw == 0x1_0000_0000
+    assert token_of(0, .Handshake, 0).raw == 0x8000_0000
+    assert token_of(1, .Handshake, 5).raw == 0x1_8000_0005
+    let token = token_of(255, .Rpc, 0x7fff_ffff)
     assert index_of(token) == 255
-    assert generation_of(token) == 0xffff_ffff
-    let last = token_of(0x7fff_ffff, 12)
+    assert purpose_of(token) == .Rpc
+    assert generation_of(token) == 0x7fff_ffff
+    let last = token_of(0x7fff_ffff, .Handshake, 12)
     assert index_of(last) == 0x7fff_ffff
+    assert purpose_of(last) == .Handshake
     assert generation_of(last) == 12
 }
 
-test "two connections of one endpoint, and the same connection number of two endpoints, have different tokens" {
-    assert token_of(3, 4) != token_of(3, 5)
-    assert token_of(3, 4) != token_of(4, 4)
-    assert token_of(3, 4) == token_of(3, 4)
+test "two connections of one endpoint, the same number at two endpoints, and the two kinds of socket all have different tokens" {
+    assert token_of(3, .Rpc, 4) != token_of(3, .Rpc, 5)
+    assert token_of(3, .Rpc, 4) != token_of(4, .Rpc, 4)
+    assert token_of(3, .Rpc, 4) != token_of(3, .Handshake, 4)
+    assert token_of(3, .Handshake, 4) != token_of(3, .Handshake, 5)
+    assert token_of(3, .Rpc, 4) == token_of(3, .Rpc, 4)
 }
 
-test "no token of an endpoint is one of the tokens the poller keeps for itself" {
+test "the number of a connection counts up to the highest a token can say and begins again at zero" {
+    assert next_generation(0) == 1
+    assert next_generation(41) == 42
+    assert next_generation(0x7fff_fffe) == 0x7fff_ffff
+    assert next_generation(0x7fff_ffff) == 0
+    // Every number it gives fits a token.
+    let token = token_of(9, .Handshake, next_generation(0x7fff_fffe))
+    assert generation_of(token) == 0x7fff_ffff
+    assert purpose_of(token) == .Handshake
+}
+
+test "no token of an endpoint is one of the tokens the poller keeps for itself, or the reactor's for its caller" {
     // The poller's own tokens are the highest numbers there are, and an endpoint's position
     // stays below 2^31.
-    let highest = token_of(0x7fff_ffff, 0xffff_ffff)
+    let highest = token_of(0x7fff_ffff, .Handshake, 0x7fff_ffff)
+    assert highest.raw == 0x7fff_ffff_ffff_ffff
     assert highest.raw < std.sys.WAKE_CHANNEL_TOKEN.raw
     assert highest.raw < std.sys.WAKE_TOKEN.raw
+    assert highest.raw < nfspulse.reactor.CALLERS_TOKEN.raw
+    assert nfspulse.reactor.CALLERS_TOKEN.raw < std.sys.WAKE_CHANNEL_TOKEN.raw
+    assert nfspulse.reactor.CALLERS_TOKEN.raw < std.sys.WAKE_TOKEN.raw
+    // The caller's token reads as a position that no endpoint has.
+    assert index_of(nfspulse.reactor.CALLERS_TOKEN) == 0x8000_0000
 }
 
 test "a new endpoint is down, has begun nothing and waits for nothing" {
@@ -60,4 +83,14 @@ test "an endpoint with a timetable wakes for its first slot, and one with an add
         without.close()
         with_address.close()
     }
+}
+
+test "a sum of latenesses stops at the highest value a counter holds, and does not end the program" {
+    // A thousand probes a second that are each written a minute late add up to 2^64
+    // nanoseconds in three and a half days. An addition that overflows is a trap, and a
+    // monitor must not end for the sake of a figure about itself.
+    assert add_lateness(5, 7) == 12
+    assert add_lateness(std.u64.MAX - 7, 7) == std.u64.MAX
+    assert add_lateness(std.u64.MAX - 7, 8) == std.u64.MAX
+    assert add_lateness(std.u64.MAX, 60_000_000_000) == std.u64.MAX
 }

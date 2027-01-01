@@ -6,4 +6,7 @@ Package {
     src: "src"
     entry: "nfspulse.main"
     toolchain: "0.0.28"
+    // `std.os.Libc`, for the one socket option that `std.sys.Net` has no call for
+    // (src/sockopt.blood, docs/decisions/0009-tcp-user-timeout.md). No foreign code of our own.
+    ffi: Ffi {}
 }

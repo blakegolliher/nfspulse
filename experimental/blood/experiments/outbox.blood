@@ -1,0 +1,65 @@
+/// Experiment: can a thread of its own write the program's output, fed through a bounded
+/// channel, so that the thread that probes never waits for a reader?
+///
+///   blood run exp.outbox.main 2>/dev/null        # everything is written
+///   blood run exp.outbox.main 2> >(sleep 5)      # the reader does not read: what then?
+namespace exp.outbox
+
+priv fn write_all(rx: std.sync.Receiver<str>) -> u64 needs { std.sys.Stdio } {
+    loop (written: u64 = 0) {
+        let line = try { rx.recv()? } catch { std.sync.ChannelClosed {} => break written }
+        std.sys.Stdio.eprintln(line)
+        continue(written + 1)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Threads, std.sys.Process } {
+    let ch = std.sync.Channel.new<str>(8)
+    let spawned = ch.with_receiver { rx => std.sys.Thread.spawn(rx.share(), std.sys.Thread.Options { name: .Some("writer") }) { move mine => {
+        let written = write_all(mine)
+        std.sync.Receiver.release(move mine)
+        written
+    } } }
+    let writer = match move spawned {
+        .Ok(thread) => thread,
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move error
+            std.sync.Receiver.release(move arg)
+            std.sync.Channel.release(move ch)
+            return 3
+        },
+    }
+    let line = "a line of sixty-four characters, the newline included, for a pipe"
+    let sent = 0u64
+    let refused = 0u64
+    let began = std.sys.Clock.now()
+    let longest_ns = 0u64
+    for _ in 0..20000 {
+        let before = std.sys.Clock.now()
+        match ch.try_send(line.clone()) {
+            .Ok(_) => sent += 1,
+            .Err(_) => refused += 1,
+        }
+        let took = std.sys.Clock.now() - before
+        if took > longest_ns { longest_ns = took }
+    }
+    let took_ms = (std.sys.Clock.now() - began) / 1_000_000
+    ch.close()
+    // Wait for the writer for two seconds at the most.
+    let waited = 0u64
+    loop {
+        if writer.is_finished() || waited >= 2000 { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+        waited += 10
+        continue
+    }
+    let done = writer.is_finished()
+    let _ = try std.sys.Stdio.write_out("sent $sent, refused $refused, in $took_ms ms; the longest try_send took ${longest_ns / 1000} us; writer finished: $done after $waited ms\n")
+    if !done {
+        std.sys.Process.exit(4)
+    }
+    let written = std.sys.Thread.join(move writer)
+    std.sync.Channel.release(move ch)
+    let _ = try std.sys.Stdio.write_out("the writer wrote $written lines\n")
+    0
+}

@@ -6,29 +6,47 @@ The servers are the reference's own fake NFS server, many of them in one program
 setting, each of the two programs makes one counted run against a fresh farm. Recorded for
 each run:
 
-  * the probes that were scheduled and what became of them, from the program's summary;
-  * how late each call arrived at its server, against the timetable that fits the endpoint's
-    own arrivals best, and how many arrived more than a millisecond late;
+  * the probes that were scheduled and what became of them, from the program's summary, and
+    the handshakes beside them;
+  * how late each call ARRIVED AT ITS SERVER, against the timetable that fits the endpoint's
+    own arrivals best, and how many arrived more than a millisecond late. This is the
+    server's clock: it holds the client's lateness, the loopback interface and the time the
+    server's thread took to be woken;
   * how the time between two calls of one endpoint varies (jitter);
-  * the processor time and the most resident memory of the program, from the kernel;
+  * the processor time of the program, the most resident memory it had and what it had in
+    the second half of the run, and the most files it had open, from the kernel;
   * for the Blood build, what its reactor counted: turns, waits, events, how far behind its
-    slot each request was written, the most calls a ledger held, and what the run allocated.
+    slot each request WAS WRITTEN BY THE CLIENT (the client's clock, read just before the
+    write: the middle, the 99th and the 99.9th percentile and the most), how often a turn's
+    budget of work ran out, the most calls a ledger held, and what the run allocated.
+
+The two kinds of lateness are different measurements and are never mixed: "arrival behind
+slot" is the server's, "written behind slot" is the client's. Only the second is a figure of
+the client alone.
 
 Then the slots are checked one by one, so that a missed slot cannot hide in a statistic:
 
   * every endpoint's table shows exactly the probes that were scheduled, and answered, lost
     and refused add up to them;
   * a server that was reachable for the whole run saw exactly one call for each slot, and
-    from the Blood build on one connection (the reference connects once more each second,
-    for its handshake probe, which the Blood build does not have yet);
+    from the Blood build exactly one connection for the calls and one for each handshake
+    that was answered;
+  * both programs made the same number of handshakes;
   * the calls of an endpoint arrived in the order of their slots, none earlier than the
     timetable says and none more than half the timeout late.
 
-    scripts/measure-reactor.py [--quick] [--only NAME] [--pin] [--split K] [--seconds N] [--timeout MS] [--json FILE]
+    scripts/measure-reactor.py [--quick | --suite a2] [--only NAME] [--pin] [--split K] [--seconds N] [--timeout MS] [--json FILE]
 
 --quick runs the settings with 1 and 8 endpoints only. --only NAME runs the settings whose
 name contains NAME. Exit status 0 if every slot check passed for the Blood build, 1 if not.
 The reference's slot checks are shown beside them and do not change the exit status.
+
+--suite a2 runs the settings that phase A2 asks about and no others, and judges each run of
+the Blood build against the phase's proposed targets: 100 and 256 endpoints at the default
+interval, 10,000 probes a second, and, to be characterised and not met, 32,000 a second. A
+run counts as a qualification only on a controlled host: four processors or more, and no
+other program that used more than a twentieth of one during the run. Anywhere else the
+verdicts are printed as PENDING, whatever the figures say.
 
 --timeout MS sets the probes' timeout, which is 500 ms otherwise. With silent servers, a
 long timeout and a run that is longer still, a run shows what the calls in flight cost in
@@ -80,6 +98,11 @@ LATE_SEND_MS = 1.0
 # A run during which other programs used more than this share of one processor is marked as
 # made on a busy machine.
 BUSY_SHARE = 0.05
+# A controlled host for the qualification of a phase has at least this many processors.
+CONTROLLED_PROCESSORS = 4
+# The proposed target for how far behind its slot the client writes a request: the 99th
+# percentile of a run, in milliseconds.
+TARGET_BEHIND_P99_MS = 1.0
 # How often the client's resident memory is read while it runs.
 RSS_POLL_S = 0.05
 # With --pin: the client has this processor to itself and the servers have all the others.
@@ -170,6 +193,25 @@ class Setting:
         return max(5, seconds * 1000 // self.interval_ms)
 
 
+def address_of(number):
+    """Where server `number` of a farm listens: 127.0.0.1 to 127.0.0.254, then 127.0.1.1."""
+    return f"127.0.{number // 254}.{number % 254 + 1}"
+
+
+def a2_settings():
+    """The settings that phase A2 asks about, with what each is for."""
+    return [
+        (Setting("100-healthy-100ms", 100, healthy=100), "target", "100 endpoints at the default interval: 1,000 probes a second"),
+        (Setting("256-healthy-100ms", 100, healthy=256), "target", "256 endpoints at the default interval: 2,560 probes a second"),
+        (Setting("256-mixed-100ms", 100, healthy=192, delayed=16, silent=16, closing=16, unreachable=16), "target",
+         "256 endpoints at the default interval, a quarter of them failing in four ways"),
+        (Setting("100-healthy-10ms", 10, healthy=100), "stretch", "10,000 probes a second over 100 endpoints"),
+        (Setting("256-healthy-25ms", 25, healthy=256), "stretch", "10,240 probes a second over 256 endpoints"),
+        (Setting("32-healthy-1ms", 1, healthy=32), "characterise", "32,000 probes a second over 32 endpoints"),
+        (Setting("256-healthy-8ms", 8, healthy=256), "characterise", "32,000 probes a second over 256 endpoints"),
+    ]
+
+
 def settings():
     found = []
     for endpoints in (1, 8, 32, 100):
@@ -223,16 +265,28 @@ def stop_farm(farm):
     farm.wait()
 
 
-def peak_rss_kb(pid):
-    """The most resident memory a running process has had so far, in kB. None once it has ended."""
+def memory_kb(pid):
+    """The most resident memory a running process has had so far and what it has now, in kB.
+    (None, None) once it has ended."""
+    most = now = None
     try:
         with open(f"/proc/{pid}/status") as f:
             for line in f:
                 if line.startswith("VmHWM:"):
-                    return int(line.split()[1])
+                    most = int(line.split()[1])
+                elif line.startswith("VmRSS:"):
+                    now = int(line.split()[1])
     except OSError:
         pass
-    return None
+    return most, now
+
+
+def open_files(pid):
+    """How many files a running process has open. None once it has ended."""
+    try:
+        return len(os.listdir(f"/proc/{pid}/fd"))
+    except OSError:
+        return None
 
 
 class Spent:
@@ -245,7 +299,9 @@ class Spent:
 
 def run_measured(program, setting, port, count):
     """One counted run. Returns what the program printed, how long it took, its exit status,
-    the processor time the kernel charged it, and the most resident memory it had.
+    the processor time the kernel charged it, and what it held: the most resident memory it
+    had, the resident memory it had in the second half of the run (the middle reading), and
+    the most files it had open.
 
     With --split K the endpoints are shared out among K processes of the program, which run
     at the same time: the first takes the first share of the addresses, and so on. What they
@@ -256,7 +312,7 @@ def run_measured(program, setting, port, count):
     is of no use here: a process starts with the figure of the process that started it, and
     this script is larger than either program.
     """
-    targets = [f"127.0.0.{number + 1}" for number in range(setting.endpoints())]
+    targets = [address_of(number) for number in range(setting.endpoints())]
     parts = min(SPLIT, len(targets))
     shares = [targets[len(targets) * part // parts:len(targets) * (part + 1) // parts] for part in range(parts)]
     everywhere = os.sched_getaffinity(0)
@@ -277,13 +333,18 @@ def run_measured(program, setting, port, count):
         running[pid] = part
     os.sched_setaffinity(0, everywhere)
     peak_kb = {pid: None for pid in running}
+    readings_kb = {pid: [] for pid in running}
+    most_files = {pid: 0 for pid in running}
     spent = Spent()
     worst_status = 0
     while running:
         for pid in list(running):
-            seen = peak_rss_kb(pid)
+            seen, now = memory_kb(pid)
             if seen is not None:
                 peak_kb[pid] = seen
+            if now is not None:
+                readings_kb[pid].append(now)
+            most_files[pid] = max(most_files[pid], open_files(pid) or 0)
             done, status, usage = os.wait4(pid, os.WNOHANG)
             if done:
                 del running[pid]
@@ -301,15 +362,17 @@ def run_measured(program, setting, port, count):
             printed += out.read()
             said += err.read()
     seen = [kb for kb in peak_kb.values() if kb is not None]
-    return printed, said, wall, worst_status, spent, sum(seen) if seen else None
+    steady = [statistics.median(readings[len(readings) // 2:]) for readings in readings_kb.values() if readings]
+    held = {"peak_rss_kb": sum(seen) if seen else None, "steady_rss_kb": sum(steady) if steady else None, "open_files": sum(most_files.values())}
+    return printed, said, wall, worst_status, spent, held
 
 
-def rows_of(summary):
-    """The `null` row of every endpoint's table, in the order of the tables."""
+def rows_of(summary, probe="null"):
+    """The row of `probe` of every endpoint's table, in the order of the tables."""
     rows = []
     for line in summary.split("\n"):
         words = line.split()
-        if words[:1] == ["null"]:
+        if words[:1] == [probe]:
             def ms(text):
                 return None if text == "n/a" else float(text)
             rows.append({
@@ -344,19 +407,33 @@ def arrivals_of(at_us, interval_ms):
     }
 
 
-def slot_checks(setting, count, rows, servers, one_connection):
+def handshakes_for(setting, count):
+    """How many handshakes go with `count` probes: one for every second that the run begins."""
+    return -(-count * setting.interval_ms // 1000)
+
+
+def slot_checks(setting, count, rows, handshakes, servers, exact_connections):
     """The checks of single slots. Returns the sentences of those that failed.
 
-    `one_connection` says whether the program has one connection for each endpoint and no
-    other. The Blood build has, until it gets the handshake probe; the reference connects
-    once more for every second of the run, to time the handshake.
+    `exact_connections` says whether the connections that a server saw are checked against
+    the summary: one for the calls, which lasts the run, and one for each handshake that was
+    answered. That is how the Blood build is made. The reference is not held to it here.
     """
     failed = []
     kinds = setting.kinds()
     if len(rows) != len(kinds):
         return [f"the summary has {len(rows)} tables for {len(kinds)} endpoints"]
+    if len(handshakes) != len(kinds):
+        return [f"the summary has {len(handshakes)} handshake rows for {len(kinds)} endpoints"]
     for number, (kind, row) in enumerate(zip(kinds, rows)):
         who = f"endpoint {number} ({kind})"
+        shaken = handshakes[number]
+        if shaken["probes"] != handshakes_for(setting, count):
+            failed.append(f"{who}: {shaken['probes']} handshakes in the summary, where a run of {count} probes every {setting.interval_ms} ms has {handshakes_for(setting, count)}")
+        if kind != "unreachable" and (shaken["lost"] or shaken["errors"]):
+            failed.append(f"{who}: {shaken['lost']} handshakes lost and {shaken['errors']} refused by a server that listens")
+        if kind == "unreachable" and shaken["errors"] != shaken["probes"]:
+            failed.append(f"{who}: {shaken['errors']} of {shaken['probes']} handshakes refused, where nothing listens")
         if row["probes"] != count:
             failed.append(f"{who}: {row['probes']} probes in the summary for {count} slots")
         answered = row["probes"] - row["lost"] - row["errors"]
@@ -371,8 +448,9 @@ def slot_checks(setting, count, rows, servers, one_connection):
             # The connection lasts the whole run, so every slot's call is written.
             if len(seen) != count:
                 failed.append(f"{who}: the server saw {len(seen)} calls for {count} slots")
-            if one_connection and servers[number]["connections"] != 1:
-                failed.append(f"{who}: {servers[number]['connections']} connections, where one lasts the run")
+            expected = 1 + shaken["probes"] - shaken["lost"] - shaken["errors"]
+            if exact_connections and servers[number]["connections"] != expected:
+                failed.append(f"{who}: the server saw {servers[number]['connections']} connections, where one lasts the run and {expected - 1} handshakes were answered")
         else:
             if len(seen) > count:
                 failed.append(f"{who}: the server saw {len(seen)} calls, more than the {count} slots")
@@ -394,7 +472,7 @@ def one_run(program, setting, seconds):
         machine_before, stolen_before = machine_cpu()
         everyone_before = everyone_cpu()
         farm_before, mine_before = process_cpu(farm.pid), sum(os.times()[:2])
-        out, err, wall, status, usage, peak_kb = run_measured(program, setting, port, count)
+        out, err, wall, status, usage, held = run_measured(program, setting, port, count)
         machine_after, stolen_after = machine_cpu()
         others_by_name = busiest_others(everyone_before, everyone_cpu(), {farm.pid, os.getpid()})
         farm_cpu = process_cpu(farm.pid) - farm_before
@@ -407,16 +485,24 @@ def one_run(program, setting, seconds):
     # hundredths of a second either way mean nothing.
     others = max(0.0, machine_after - machine_before - (usage.ru_utime + usage.ru_stime) - farm_cpu - mine)
     rows = rows_of(out)
+    handshakes = rows_of(out, "handshake")
     kinds = setting.kinds()
     result = {
         "count": count, "scheduled": count * len(kinds), "status": status, "wall_s": wall,
         "cpu_s": usage.ru_utime + usage.ru_stime, "user_s": usage.ru_utime, "system_s": usage.ru_stime,
-        "peak_rss_kb": peak_kb, "pinned": PINNED, "processes": min(SPLIT, len(kinds)),
+        "peak_rss_kb": held["peak_rss_kb"], "steady_rss_kb": held["steady_rss_kb"], "open_files": held["open_files"],
+        "pinned": PINNED, "processes": min(SPLIT, len(kinds)),
         "servers_cpu_s": farm_cpu, "others_cpu_s": others, "others_share": others / elapsed, "others_by_name": others_by_name,
         "stolen_s": stolen_after - stolen_before, "busy": others / elapsed > BUSY_SHARE,
-        "rows": rows, "notes": sum(1 for line in err.split("\n") if line and not line.startswith("nfspulse-bench:")),
+        "rows": rows, "handshake_rows": handshakes,
+        "notes": sum(1 for line in err.split("\n") if line and not line.startswith("nfspulse-bench:")),
+        "scheduled_per_s": len(kinds) * 1000 / setting.interval_ms,
+        "handshakes": sum(row["probes"] for row in handshakes),
+        "handshakes_lost": sum(row["lost"] for row in handshakes),
+        "handshakes_refused": sum(row["errors"] for row in handshakes),
+        "controlled": os.cpu_count() >= CONTROLLED_PROCESSORS and others / elapsed <= BUSY_SHARE,
     }
-    result["failed_checks"] = slot_checks(setting, count, rows, servers, program == BLOOD) if status == 0 else [f"exit status {status}: {err.strip()[:200]}"]
+    result["failed_checks"] = slot_checks(setting, count, rows, handshakes, servers, program == BLOOD) if status == 0 else [f"exit status {status}: {err.strip()[:200]}"]
     result["probes"] = sum(row["probes"] for row in rows)
     result["lost"] = sum(row["lost"] for row in rows)
     result["errors"] = sum(row["errors"] for row in rows)
@@ -458,12 +544,32 @@ def one_run(program, setting, seconds):
         def total(name):
             return sum(figures[name] for figures in lines)
 
+        def over_endpoints(name):
+            return sum(endpoint.get(name, 0) for endpoint in endpoints)
+
+        def worst(name):
+            found = [figures[name] for figures in lines if figures.get(name) is not None]
+            return max(found) / 1000 if found else None
+
         result["reactor"] = {
             "turns": total("turns"), "waits": total("waits"), "waits_without_sleep": total("waits_without_sleep"),
             "waits_with_events": total("waits_with_events"), "events": total("events"), "stale_events": total("stale_events"),
+            "waits_interrupted": total("waits_interrupted"), "waits_early": total("waits_early"),
+            "most_idle_turns": max(figures["most_idle_turns"] for figures in lines),
             "most_events": max(figures["most_events"] for figures in lines),
             "heap_allocations": total("heap_allocations"), "heap_bytes": total("heap_bytes"),
-            "sent": sent,
+            "statistics_bytes": total("statistics_bytes"),
+            "sent": sent, "unsent": result["scheduled"] - sent, "stale_slots": over_endpoints("stale_slots"),
+            # The client's own clock, just before each write. With --split the worst of the
+            # processes is shown for each percentile.
+            "behind_p50_us": worst("behind_p50_ns"), "behind_p99_us": worst("behind_p99_ns"), "behind_p999_us": worst("behind_p999_ns"),
+            "sends_cut": over_endpoints("sends_cut"), "slots_cut": over_endpoints("slots_cut"), "settles_cut": over_endpoints("settles_cut"),
+            "reads_cut": over_endpoints("reads_cut"), "handshake_slots_cut": over_endpoints("handshake_slots_cut"),
+            "repeated_events": over_endpoints("repeated_events"),
+            "handshakes_started": over_endpoints("handshakes_started"), "handshakes_without_socket": over_endpoints("handshakes_without_socket"),
+            "handshake_behind_most_us": max(endpoint.get("handshake_behind_most_ns", 0) for endpoint in endpoints) / 1000,
+            "most_seats": max(endpoint.get("most_seats", 0) for endpoint in endpoints),
+            "lost_links": over_endpoints("lost_links"), "failed_attempts": over_endpoints("failed_attempts"),
             "behind_mean_us": (sum(endpoint["behind_total_ns"] for endpoint in endpoints) / sent / 1000) if sent else None,
             "behind_most_us": max(endpoint["behind_most_ns"] for endpoint in endpoints) / 1000,
             "most_in_flight": max(endpoint["most_in_flight"] for endpoint in endpoints),
@@ -481,11 +587,12 @@ def number(value, places=3):
 def show(setting, who, r):
     late_share = 100 * r["late"] / r["probes"] if r["probes"] else 0.0
     line = (f"  {who:<9} probes {r['probes']:>7}  lost {r['lost']:>7}  errors {r['errors']:>3}  late {r['late']:>6} ({late_share:5.2f}%)"
-            f"  cpu {r['cpu_s']:6.2f} s ({100 * r['cpu_s'] / r['wall_s']:5.1f}%)  rss {r['peak_rss_kb'] or 0:>6} kB  wall {r['wall_s']:5.1f} s;"
-            f" servers {100 * r['servers_cpu_s'] / r['wall_s']:5.1f}%")
+            f"  cpu {r['cpu_s']:6.2f} s ({100 * r['cpu_s'] / r['wall_s']:5.1f}%)  rss {r['peak_rss_kb'] or 0:>6} kB at most, {r['steady_rss_kb'] or 0:.0f} kB in the second half;"
+            f" {r['open_files']} files open at most;  wall {r['wall_s']:5.1f} s; servers {100 * r['servers_cpu_s'] / r['wall_s']:5.1f}%")
     print(line)
+    print(f"            {r['scheduled_per_s']:.0f} probes a second scheduled; handshakes {r['handshakes']}, lost {r['handshakes_lost']}, refused {r['handshakes_refused']}")
     if "arrival_late_p50_ms" in r:
-        print(f"            arrival behind slot: p50 {number(r['arrival_late_p50_ms'])}  p99 {number(r['arrival_late_p99_ms'])}  max {number(r['arrival_late_max_ms'])} ms;"
+        print(f"            arrival at the server behind slot: p50 {number(r['arrival_late_p50_ms'])}  p99 {number(r['arrival_late_p99_ms'])}  max {number(r['arrival_late_max_ms'])} ms;"
               f" over 1 ms {100 * r['arrival_late_share']:5.2f}%; jitter p99 {number(r['jitter_p99_median_ms'])} (middle endpoint) {number(r['jitter_p99_worst_ms'])} (worst) ms"
               + (f"; timetables off their stagger by at most {number(r['stagger_off_ms'])} ms" if "stagger_off_ms" in r else ""))
     if "healthy_p50_ms" in r:
@@ -493,16 +600,39 @@ def show(setting, who, r):
               f" arrival behind slot p99 {number(r['healthy_late_p99_ms'])} ms")
     if "reactor" in r:
         x = r["reactor"]
-        print(f"            reactor: {x['turns']} turns, {x['waits']} waits ({x['waits_without_sleep']} without sleep), {x['events']} events (most {x['most_events']} in a wait,"
-              f" {x['stale_events']} stale), {x['reads']} reads; written behind slot: mean {number(x['behind_mean_us'], 1)} us, most {number(x['behind_most_us'], 1)} us;"
-              f" most in flight {x['most_in_flight']}; {x['heap_allocations']} allocations, {x['heap_bytes']} bytes")
-    for sentence in r["failed_checks"]:
+        print(f"            reactor: {x['turns']} turns, {x['waits']} waits ({x['waits_without_sleep']} without sleep, {x['waits_interrupted']} interrupted, {x['waits_early']} early),"
+              f" {x['events']} events (most {x['most_events']} in a wait, {x['stale_events']} stale, {x['repeated_events']} repeated), {x['reads']} reads, at most {x['most_idle_turns']} idle turns in a row")
+        print(f"            client: {x['sent']} requests written, {x['unsent']} slots without one ({x['stale_slots']} because the client was too far behind);"
+              f" written behind slot: mean {number(x['behind_mean_us'], 1)}  p50 {number(x['behind_p50_us'], 1)}  p99 {number(x['behind_p99_us'], 1)}  p99.9 {number(x['behind_p999_us'], 1)}  most {number(x['behind_most_us'], 1)} us;"
+              f" handshakes started {x['handshakes_started']} (most {number(x['handshake_behind_most_us'], 1)} us behind, {x['handshakes_without_socket']} without a socket)")
+        print(f"            budgets that ran out in a turn: writes {x['sends_cut']}, slots {x['slots_cut']}, calls given up {x['settles_cut']}, reads {x['reads_cut']}, handshake slots {x['handshake_slots_cut']};"
+              f" most in flight {x['most_in_flight']} in {x['most_seats']} seats; statistics {x['statistics_bytes']} bytes; {x['heap_allocations']} allocations, {x['heap_bytes']} bytes")
+    for sentence in r["failed_checks"][:12]:
         print(f"            SLOT CHECK FAILED: {sentence}")
+    if len(r["failed_checks"]) > 12:
+        print(f"            SLOT CHECK FAILED: and {len(r['failed_checks']) - 12} more")
     if r["busy"]:
         who = ", ".join(f"{name} {seconds:.2f} s" for name, seconds in r["others_by_name"]) or "none that lasted the run"
         print(f"            others used {100 * r['others_share']:.0f} % of a processor during this run ({r['others_cpu_s']:.2f} s; most: {who}): provisional")
     if r["stolen_s"] > 0:
         print(f"            the host took {r['stolen_s']:.2f} s of processor time from this machine during this run")
+
+
+def verdicts(kind, r):
+    """What a run of the Blood build comes to against the proposed targets of phase A2, as
+    (what, met or not, sentence). A setting that is only characterised has no target for its
+    lateness or its losses: its figures are shown, and only the accounting is judged."""
+    found = [("exact accounting of every slot", not r["failed_checks"],
+              "every slot has one outcome and every reachable server saw one call for each" if not r["failed_checks"] else f"{len(r['failed_checks'])} slot checks failed")]
+    if kind == "characterise":
+        return found
+    lost = r.get("healthy_lost")
+    if lost is not None:
+        found.append(("no losses at healthy endpoints", lost == 0, f"{lost} probes lost at healthy endpoints"))
+    p99 = r.get("reactor", {}).get("behind_p99_us")
+    if p99 is not None:
+        found.append((f"99th percentile of the client's send lateness at most {TARGET_BEHIND_P99_MS} ms", p99 <= TARGET_BEHIND_P99_MS * 1000, f"{p99:.1f} us"))
+    return found
 
 
 def main():
@@ -511,10 +641,16 @@ def main():
     only = None
     json_path = None
     quick = False
+    suite = None
     while arguments:
         name = arguments.pop(0)
         if name == "--quick":
             quick = True
+        elif name == "--suite":
+            suite = arguments.pop(0)
+            if suite != "a2":
+                print(f"unknown suite {suite}", file=sys.stderr)
+                return 2
         elif name == "--pin":
             global PINNED
             PINNED = True
@@ -544,26 +680,48 @@ def main():
           + (f"; each program as {SPLIT} processes that share out the endpoints" if SPLIT > 1 else ""))
     everything = []
     blood_failed = 0
-    for setting in settings():
+    chosen = a2_settings() if suite == "a2" else [(setting, None, None) for setting in settings()]
+    pending = missed = 0
+    for setting, kind, purpose in chosen:
         if quick and setting.endpoints() > 8:
             continue
         if only is not None and only not in setting.name:
             continue
         print(f"{setting.name}: {setting.endpoints()} endpoints ({', '.join(sorted(set(setting.kinds())))}), a probe every {setting.interval_ms} ms,"
-              f" {setting.count(seconds)} for each", flush=True)
-        record = {"name": setting.name, "endpoints": setting.endpoints(), "interval_ms": setting.interval_ms, "kinds": setting.kinds()}
+              f" {setting.count(seconds)} for each" + (f" [{kind}: {purpose}]" if kind else ""), flush=True)
+        record = {"name": setting.name, "endpoints": setting.endpoints(), "interval_ms": setting.interval_ms, "kinds": setting.kinds(), "kind": kind}
         for who, program in (("reference", REFERENCE), ("blood", BLOOD)):
             result = one_run(program, setting, seconds)
             record[who] = result
             show(setting, who, result)
             if who == "blood" and result["failed_checks"]:
                 blood_failed += 1
+        if kind:
+            result = record["blood"]
+            record["verdicts"] = []
+            for what, met, sentence in verdicts(kind, result):
+                if not result["controlled"]:
+                    word = "PENDING"
+                    pending += 1
+                elif met:
+                    word = "met"
+                else:
+                    word = "NOT MET"
+                    missed += 1
+                record["verdicts"].append({"what": what, "met": met, "verdict": word, "measured": sentence})
+                print(f"            {kind}: {what}: {sentence}: {word}" + ("" if result["controlled"] else f" (on this host the figure {'would meet' if met else 'would not meet'} it)"))
         everything.append(record)
         sys.stdout.flush()
     if json_path:
         with open(json_path, "w") as out:
             json.dump(everything, out, indent=1)
     print(f"{len(everything)} settings; the slot checks failed in {blood_failed} runs of the Blood build")
+    if suite:
+        if pending:
+            print(f"{pending} verdicts are PENDING: this is not a controlled host ({os.cpu_count()} processors, where {CONTROLLED_PROCESSORS} are asked for,"
+                  " or other programs were busy during a run). The figures above are of this machine and qualify nothing.")
+        else:
+            print(f"a controlled host: {missed} targets were not met")
     return 1 if blood_failed else 0
 
 

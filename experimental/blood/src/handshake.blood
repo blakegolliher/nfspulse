@@ -1,0 +1,393 @@
+/// The TCP handshake probe, which measures the network layer.
+///
+/// Once a second this probe opens a new TCP connection to the NFS port, times how long the
+/// connection takes to come about, and closes it again. A connection is there when the
+/// server's SYN-ACK arrives. The server's kernel sends that packet by itself, before the NFS
+/// service is told of the connection, so the time is one network round trip plus kernel work
+/// and nothing else. The reference says why the kernel's own round-trip estimate for the RPC
+/// connection is not used instead (`src/handshake.rs`): it includes the time the server spends
+/// on a request.
+///
+/// The reference gives each endpoint a thread that makes one blocking `connect()` at a time.
+/// Here a `Shaker` is a state machine that never waits, like `nfspulse.endpoint.Endpoint`, and
+/// the one reactor of the run turns it (`nfspulse.reactor`). What it does is the reference's:
+///
+/// * A handshake is due once a second, whatever `--interval` says, in the middle of the
+///   endpoint's part of the interval (`nfspulse.schedule.stagger_handshake`).
+/// * It may take as long as `--timeout`, but no longer than `MAX_TIMEOUT_NS`, and is lost
+///   after that. So a handshake is over before the next one is due, and an endpoint never has
+///   two under way.
+/// * A connection that comes about is an answer, and its latency runs from just before the
+///   attempt is started to the moment the reactor is told that it has ended. A refusal is an
+///   answer of the server's, but not a handshake, so it has no latency. Anything else is a
+///   loss, and so is a socket that could not be had.
+/// * A handshake that is further behind its slot than `--timeout` is not made: it is lost, and
+///   a late send. One that starts more than a millisecond behind is a late send.
+/// * Every slot ends as exactly one sample.
+///
+/// The socket of a handshake has nothing to do with the endpoint's RPC connection: it is
+/// opened for the one handshake, registered with the poller under a token that says so
+/// (`token_of`), and closed when the handshake is over.
+namespace nfspulse.handshake
+
+/// Time between handshake probes of one endpoint. A handshake costs the server a connection
+/// setup and teardown, so it runs far less often than the RPC probes.
+pub const INTERVAL_NS: u64 = 1_000_000_000
+
+/// Longest time a handshake may take before it counts as lost, whatever `--timeout` says.
+///
+/// Linux resends an unanswered SYN after one second, so a handshake that is not complete after
+/// 900 ms has lost its first SYN or SYN-ACK, and "lost" is the right word for it. It also keeps
+/// a handshake from being under way when the next one is due.
+pub const MAX_TIMEOUT_NS: u64 = 900_000_000
+
+/// Most slots one endpoint's handshake probe takes from its timetable in one turn. On time
+/// there is one. A client that was stopped for an hour has thousands that are too late to
+/// make, and reports them as lost a turn's worth at a time.
+pub const SLOTS_PER_TURN: u64 = 64
+
+/// What became of a handshake.
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    /// The connection came about within the time allowed.
+    Answered { latency_ns: u64 }
+    /// No answer within the time allowed, the attempt failed for another reason than a
+    /// refusal, or the handshake was not made: the client was too far behind its timetable,
+    /// or the system gave it no socket.
+    Lost
+    /// The server answered the SYN with a reset: the network works, but nothing listens on
+    /// the port. The reference calls this an error reply.
+    Refused
+}
+
+/// The result of one scheduled handshake.
+@derive(Copy, Eq, Show)
+pub struct Sample {
+    /// Position of the handshake's slot in the timetable, counted from zero.
+    slot: u64
+    /// When the handshake was scheduled, as time since the start of the run.
+    scheduled_ns: u64
+    /// True if the attempt was started more than a millisecond after its scheduled time, or
+    /// was not made at all because the client was too far behind its timetable.
+    sent_late: bool
+    outcome: Outcome
+}
+
+/// How many handshakes go with `count` probes sent `interval_ns` apart: the handshakes cover
+/// the same stretch of time at their own, slower rate, one for every second that the run
+/// begins. An endpoint's offset shifts that stretch as a whole, so the number is the same for
+/// every endpoint.
+pub fn count_for(interval_ns: u64, count: u64) -> u64
+    requires interval_ns > 0
+{
+    // The reference counts with at most 2^32 - 1 probes here (`handshake_count` in
+    // `src/probing.rs`), and so does this.
+    let probes = std.num.min(count, 0xffff_ffff)
+    let run_ns = interval_ns.saturating_mul(probes)
+    // Handshake `n` is due `n` seconds after the first. It is part of the run if that is
+    // before the run's end.
+    run_ns / INTERVAL_NS + (if run_ns % INTERVAL_NS == 0 { 0 } else { 1 })
+}
+
+/// The time allowed for one handshake under a probe timeout of `timeout_ns`.
+pub fn time_allowed(timeout_ns: u64) -> u64 {
+    std.num.min(timeout_ns, MAX_TIMEOUT_NS)
+}
+
+/// What a `Shaker` counts about its own work.
+@derive(Copy, Eq, Show)
+pub struct Counters {
+    /// Attempts to connect that were started.
+    started: u64
+    /// Sum over those attempts of the time from the slot to the start.
+    behind_total_ns: u64
+    /// The longest time from a slot to the start of its attempt.
+    behind_most_ns: u64
+    /// Slots for which the system gave no socket, or refused to watch it.
+    without_socket: u64
+    /// Turns in which more slots were due than `SLOTS_PER_TURN`.
+    slots_cut: u64
+}
+
+/// The attempt that is under way.
+priv enum Attempt {
+    Nothing
+    Pending {
+        fd: std.os.Fd
+        slot: nfspulse.schedule.Slot
+        /// Just before the attempt was started.
+        started_ns: u64
+        /// The moment at which the attempt is given up as lost.
+        give_up_ns: u64
+        sent_late: bool
+    }
+}
+
+/// What a shaker made of a report that its socket is ready.
+@derive(Copy, Eq, Show)
+pub enum Heard {
+    /// The report was for a socket that has been closed since. Nothing was done.
+    Stale
+    /// The attempt under way has ended, and its slot has its outcome.
+    Ended
+}
+
+pub struct Shaker {
+    /// Position of the endpoint in the reactor.
+    priv index: u64
+    /// The NFS port of the endpoint. `None` for an endpoint that was handed its connection:
+    /// there is no address to make a handshake with, and it makes none.
+    priv address: Option<std.sys.SocketAddr>
+    /// `--timeout`: a handshake further behind its slot than this is not made.
+    priv timeout_ns: u64
+    priv schedule: nfspulse.schedule.Schedule
+    /// False until `begin` has given the shaker its timetable.
+    priv begun: bool
+    priv attempt: Attempt
+    /// Counts the sockets this shaker has closed. Part of the poller token.
+    priv generation: u32
+    /// The clock reading of a batch of overdue slots that one turn could not finish.
+    priv batch_ns: Option<u64>
+    priv counters: Counters
+}
+
+/// A shaker without a timetable, for the endpoint at `index` whose NFS port is at `address`.
+pub fn Shaker.new(index: u64, address: Option<std.sys.SocketAddr>, timeout_ns: u64) -> Shaker {
+    let nothing = nfspulse.schedule.Timetable { first_offset_ns: 0, interval_ns: 1, limit: .Some(0) }
+    Shaker {
+        index,
+        address,
+        timeout_ns,
+        schedule: nfspulse.schedule.Schedule.new(nothing, 0),
+        begun: false,
+        attempt: .Nothing,
+        generation: 0,
+        batch_ns: .None,
+        counters: Counters { started: 0, behind_total_ns: 0, behind_most_ns: 0, without_socket: 0, slots_cut: 0 },
+    }
+}
+
+/// Gives the shaker its timetable, which starts at `start_ns` on the monotonic clock.
+pub fn Shaker.begin(mut s: Shaker, timetable: nfspulse.schedule.Timetable, start_ns: u64)
+    requires timetable.interval_ns > 0
+    requires s.address.is_some()
+{
+    s.schedule = nfspulse.schedule.Schedule.new(timetable, start_ns)
+    s.begun = true
+}
+
+pub fn Shaker.has_begun(s: Shaker) -> bool {
+    s.begun
+}
+
+/// True once every slot of the timetable has its sample.
+pub fn Shaker.is_finished(s: Shaker) -> bool {
+    s.begun && s.schedule.is_finished() && !s.is_pending()
+}
+
+/// True while an attempt to connect is under way.
+pub fn Shaker.is_pending(s: Shaker) -> bool {
+    match s.attempt {
+        .Nothing => false,
+        .Pending { .. } => true,
+    }
+}
+
+pub fn Shaker.generation(s: Shaker) -> u32 {
+    s.generation
+}
+
+pub fn Shaker.counters(s: Shaker) -> Counters {
+    s.counters
+}
+
+/// The earliest moment at which the shaker has something to do without its socket becoming
+/// ready: an attempt to give up, or a handshake to start. `None` if it has nothing ahead.
+pub fn Shaker.wake_ns(s: Shaker) -> Option<u64> {
+    match s.attempt {
+        // The next slot waits for the attempt under way, as it does in the reference, where
+        // one thread makes one handshake at a time.
+        .Pending { give_up_ns, .. } => .Some(give_up_ns),
+        .Nothing => {
+            if s.batch_ns.is_some() { return .Some(0) }
+            match s.schedule.next_slot() {
+                .Some(slot) => .Some(slot.due_ns),
+                .None => .None,
+            }
+        },
+    }
+}
+
+/// What a shaker does in one turn without waiting: gives up the attempt that has taken as long
+/// as it may, and otherwise starts the handshake that is due. True if it did anything.
+pub fn Shaker.step(mut s: Shaker, mut poller: std.sys.Poller, mut out: Vec<nfspulse.endpoint.Event>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if s.attempt is .Pending { give_up_ns, .. } {
+        if std.sys.Clock.now() < give_up_ns { return false }
+        s.end(mut poller, .Lost, mut out)
+        return true
+    }
+    if s.batch_ns.is_none() && s.schedule.next_slot().is_none() { return false }
+    let now_ns = match s.batch_ns {
+        .Some(read_ns) => read_ns,
+        .None => std.sys.Clock.now(),
+    }
+    s.batch_ns = .None
+    let taken = 0u64
+    loop {
+        if taken == SLOTS_PER_TURN {
+            if s.schedule.next_slot() is .Some(next) {
+                if next.due_ns <= now_ns {
+                    s.batch_ns = .Some(now_ns)
+                    s.counters.slots_cut += 1
+                }
+            }
+            break
+        }
+        let .Some(slot) = s.schedule.take_due(now_ns) else { break }
+        taken += 1
+        if nfspulse.prober.is_too_late_to_send(slot.due_ns, now_ns, s.timeout_ns) {
+            // The client is too far behind to make this handshake, as after the process was
+            // stopped and continued. It is lost, and late.
+            out.push(event(s.index, slot, true, .Lost))
+            continue
+        }
+        // One attempt at a time: the slots after this one wait until it is over.
+        if s.start(slot, mut poller, mut out) { break }
+        continue
+    }
+    taken > 0
+}
+
+/// Starts the handshake of `slot`. True if the attempt is under way when this returns, false
+/// if it has ended already and the slot has its outcome.
+priv fn Shaker.start(mut s: Shaker, slot: nfspulse.schedule.Slot, mut poller: std.sys.Poller, mut out: Vec<nfspulse.endpoint.Event>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    // The latency counts from here.
+    let started_ns = std.sys.Clock.now()
+    // The batch's reading found this slot in time. Its turn may have come later.
+    if nfspulse.prober.is_too_late_to_send(slot.due_ns, started_ns, s.timeout_ns) {
+        out.push(event(s.index, slot, true, .Lost))
+        return false
+    }
+    let sent_late = nfspulse.prober.is_late_send(slot.due_ns, started_ns)
+    let .Some(address) = s.address else {
+        // `begin` asks for an address, so this is not reached. No handshake was measured.
+        s.counters.without_socket += 1
+        out.push(event(s.index, slot, sent_late, .Lost))
+        return false
+    }
+    let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try std.sys.Net.connect_start(address)
+    let behind_ns = started_ns.saturating_sub(slot.due_ns)
+    s.counters.started += 1
+    s.counters.behind_total_ns = nfspulse.endpoint.add_lateness(s.counters.behind_total_ns, behind_ns)
+    if behind_ns > s.counters.behind_most_ns { s.counters.behind_most_ns = behind_ns }
+    match move started {
+        .Err(cause) => {
+            // A refusal can be known at once, as it is on the loopback interface.
+            out.push(event(s.index, slot, sent_late, outcome_of_failure(cause)))
+            false
+        },
+        .Ok(start) => match move start {
+            .Connected { fd } => {
+                let ended_ns = std.sys.Clock.now()
+                std.sys.Net.close_quiet(move fd)
+                out.push(event(s.index, slot, sent_late, .Answered { latency_ns: ended_ns - started_ns }))
+                false
+            },
+            .InProgress { fd } => {
+                // The end of the attempt, good or bad, makes the socket writable.
+                let token = nfspulse.endpoint.token_of(s.index, .Handshake, s.generation)
+                let registered = try std.sys.Poll.register_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Writable))
+                match move registered {
+                    .Ok(_) => {
+                        let pending = Attempt.Pending { fd: move fd, slot, started_ns, give_up_ns: started_ns + time_allowed(s.timeout_ns), sent_late }
+                        // There is no attempt under way when one is started: `step` starts one
+                        // only then. The socket of one that were is closed, not leaked.
+                        match std.mem.replace(mut s.attempt, move pending) {
+                            .Nothing => {},
+                            .Pending { fd: old, .. } => std.sys.Net.close_quiet(move old),
+                        }
+                        true
+                    },
+                    .Err(_) => {
+                        // Without the poller's word the end of the attempt would never be
+                        // known. No handshake was measured.
+                        std.sys.Net.close_quiet(move fd)
+                        s.counters.without_socket += 1
+                        out.push(event(s.index, slot, sent_late, .Lost))
+                        false
+                    },
+                }
+            },
+        },
+    }
+}
+
+/// The poller reported the socket of attempt number `generation` ready at `woke_ns`, which is
+/// the moment its wait returned: the attempt has ended, one way or the other.
+pub fn Shaker.ready(mut s: Shaker, mut poller: std.sys.Poller, generation: u32, woke_ns: u64, mut out: Vec<nfspulse.endpoint.Event>) -> Heard
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if generation != s.generation { return .Stale }
+    let outcome = match s.attempt {
+        .Nothing => return .Stale,
+        .Pending { fd, started_ns, give_up_ns, .. } => {
+            let finished = try std.sys.Net.connect_finish(fd)
+            match move finished {
+                // An answer after the time allowed is a loss, like a reply after its deadline:
+                // the wait may have returned late.
+                .Ok(_) => if woke_ns > give_up_ns { Outcome.Lost } else { Outcome.Answered { latency_ns: woke_ns.saturating_sub(started_ns) } },
+                .Err(cause) => outcome_of_failure(cause),
+            }
+        },
+    }
+    s.end(mut poller, outcome, mut out)
+    .Ended
+}
+
+/// Ends the attempt under way with `outcome`: closes its socket and reports its slot.
+priv fn Shaker.end(mut s: Shaker, mut poller: std.sys.Poller, outcome: Outcome, mut out: Vec<nfspulse.endpoint.Event>)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let old = std.mem.replace(mut s.attempt, Attempt.Nothing)
+    match move old {
+        .Nothing => {},
+        .Pending { fd, slot, sent_late, .. } => {
+            // Closing a descriptor takes it off the poller on Linux. The poller is told all
+            // the same, so that nothing depends on that.
+            let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+            // No data was sent, so the server just sees a client that connected and left.
+            std.sys.Net.close_quiet(move fd)
+            s.generation = nfspulse.endpoint.next_generation(s.generation)
+            out.push(event(s.index, slot, sent_late, outcome))
+        },
+    }
+}
+
+/// Closes the socket of an attempt that is under way, if there is one. The run is over, and
+/// the attempt gets no outcome.
+pub fn Shaker.close(move s: Shaker) needs { std.sys.Net } {
+    let Shaker { attempt, .. } = move s
+    match move attempt {
+        .Nothing => {},
+        .Pending { fd, .. } => std.sys.Net.close_quiet(move fd),
+    }
+}
+
+/// What a failed attempt to connect makes of its handshake.
+pub fn outcome_of_failure(cause: std.sys.IoError) -> Outcome {
+    match cause.kind {
+        .Other { code } => if code == std.os.ECONNREFUSED { .Refused } else { .Lost },
+        _ => .Lost,
+    }
+}
+
+priv fn event(index: u64, slot: nfspulse.schedule.Slot, sent_late: bool, outcome: Outcome) -> nfspulse.endpoint.Event {
+    nfspulse.endpoint.Event {
+        endpoint: index,
+        what: .Handshake { sample: Sample { slot: slot.number, scheduled_ns: slot.offset_ns, sent_late, outcome } },
+    }
+}

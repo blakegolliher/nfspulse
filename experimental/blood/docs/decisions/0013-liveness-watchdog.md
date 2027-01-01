@@ -1,6 +1,9 @@
 # 0013. A watchdog for loops that wait on the simulated clock
 
 State: accepted (phase A0). Extended in phase A1 with a watchdog for the turns of the reactor.
+Since phase A2 the program has one of its own ([0016](0016-engine-failure.md)), which ends a
+run that makes 1,024 turns without progress. The one described here is the tests', stops after
+3, and measures from outside the reactor, so that it does not rest on what it checks.
 
 ## Problem
 

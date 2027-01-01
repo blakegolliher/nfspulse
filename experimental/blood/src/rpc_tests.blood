@@ -498,6 +498,46 @@ test "several records from one read, and the start of another" {
     assert a.buffered() == 2
 }
 
+test "the six hundred records of one read come out one by one, and what the assembler holds goes down with each" {
+    // 585 replies of 28 bytes fit in one read of the prober. What is used up of the read is
+    // dropped from the buffer in one move when the records run out, and not after each of
+    // them, and it does not count as held meanwhile.
+    let stream: Vec<u8> = []
+    for number in 0..600u64 { stream.push_bytes(last_fragment([(number % 251).to_u8(), (number / 251).to_u8(), 7])) }
+    // The start of one more record.
+    stream.push_bytes([0x80, 0x00, 0x00])
+    let a = Assembler.new()
+    a.extend(stream)
+    assert a.buffered() == 600 * 7 + 3
+    for number in 0..600u64 {
+        assert next_owned(mut a)? == .Some([(number % 251).to_u8(), (number / 251).to_u8(), 7])
+        // The record that was just lent out is not held any more, and neither is what came
+        // before it.
+        assert a.buffered() == (599 - number) * 7 + 3
+    }
+    assert next_owned(mut a)? == .None
+    assert a.buffered() == 3
+    // The rest of that record, in a second read with two more records behind it.
+    let more: Vec<u8> = [0x02, 8, 9]
+    more.push_bytes(last_fragment([1]))
+    more.push_bytes(last_fragment([2, 2]))
+    a.extend(more)
+    assert next_owned(mut a)? == .Some([8, 9])
+    assert a.buffered() == 5 + 6
+    assert next_owned(mut a)? == .Some([1])
+    assert next_owned(mut a)? == .Some([2, 2])
+    assert next_owned(mut a)? == .None
+    assert a.buffered() == 0
+    // A new connection starts from nothing, wherever the old one stopped.
+    a.extend(last_fragment([5, 5]))
+    a.extend([0x80, 0x00])
+    assert next_owned(mut a)? == .Some([5, 5])
+    a.reset()
+    assert a.buffered() == 0
+    a.extend(last_fragment([6]))
+    assert next_owned(mut a)? == .Some([6])
+}
+
 test "a record that was lent out does not leak into the next one" {
     let a = Assembler.new()
     a.extend(last_fragment([9, 9, 9, 9]))

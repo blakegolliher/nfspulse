@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
-# Runs what the validation record of a phase needs, in order, and keeps the whole output of
-# each step in build/validation/. Prints the last lines of each step and whether it passed.
+# The correctness suite: everything that must pass whatever else the machine is doing. Runs
+# the steps in order, keeps the whole output of each in build/validation/, and prints the last
+# lines of each step and whether it passed.
 #
-# Two things are not part of this and are run separately: the mutation check
-# (scripts/mutation-check.py), which takes more than an hour, and the measurements with many
-# servers (scripts/measure-reactor.py), which need the machine to themselves.
+# No step here judges how punctual the program was. What a program did is exact: how many
+# probes, what became of each, what the servers saw, how it ended. When it did it depends on
+# the machine, and is judged by scripts/validate-performance.sh, on a host that is fit for it.
+# Two steps do use real time. The Rust reference's own tests do, as their authors wrote them.
+# And scripts/output-and-signals.py has time limits, which are the program's own rules (five
+# seconds for a writer, a second to end) with seconds to spare.
 #
-# Run this on a machine that is otherwise idle. The Rust baseline tests and the probe comparison
-# measure real time on loopback.
+# Three things are not part of this and are run separately: the mutation check
+# (scripts/mutation-check.py), which takes long; the soak (scripts/soak.py), an hour or more;
+# and the real behaviour of TCP_USER_TIMEOUT (scripts/user-timeout-behaviour.py), which needs
+# sudo.
 set -u
 cd "$(dirname "$0")/.."
 out=build/validation
@@ -33,16 +39,20 @@ step build-reference    scripts/build-reference.sh
 # The reference's own tests, built into this directory's target so the root's is not touched.
 step rust-baseline      bash -c 'cd ../.. && cargo test --locked --offline --target-dir experimental/blood/build/reference'
 step reference-vectors  scripts/check-reference-vectors.sh
-# The ledger's size limit, searched over every placement of stalls in a small model of the loop.
+# The ledger's size limit, searched over every placement of stalls in a small model of the
+# loop, and the same search with a wrong rule, which it must notice.
 step ring-bound-search  scripts/ring-bound-search.py
+step ring-bound-wrong   scripts/ring-bound-search.py --weaker-check
 step compare-cli        scripts/compare-cli.py
 # The comparison's own timetable checks, on made-up arrival times with known defects.
 step compare-self-test  scripts/compare-probe.py --self-test
-step compare-probe      scripts/compare-probe.py --runs 3
+# The exact checks count; the timing checks are run as notes.
+step compare-probe      scripts/compare-probe.py --accounting --runs 3
+step output-and-signals scripts/output-and-signals.py
 step experiments        bash -c 'cd experiments && blood check && blood test && cd term && blood test'
 
 if [[ $failed -eq 0 ]]; then
-    echo "every step passed"
+    echo "every step of the correctness suite passed"
 else
     echo "at least one step FAILED"
 fi

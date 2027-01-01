@@ -194,3 +194,34 @@ test "turns that leave nothing behind are counted, and the count starts again af
     assert idleness.note(end) == 2
     assert idleness.note(end) == IDLE_TURNS
 }
+
+// ---------------------------------------------------------------------------------------------
+// The socket option
+// ---------------------------------------------------------------------------------------------
+
+/// What the program asked of `nfspulse.sockopt.UserTimeout`, in order: the timeout in
+/// milliseconds of each call.
+pub struct Tuned {
+    timeouts_ms: Vec<u32>
+}
+
+/// `TCP_USER_TIMEOUT` for a simulated socket, which is not the kernel's and has no such
+/// option: the call is written down and does nothing else.
+pub layer NotedUserTimeout(tuned: std.sync.Shared<std.sync.Mutex<Tuned>>): nfspulse.sockopt.UserTimeout {
+    fn set(fd: std.os.Fd, timeout_ms: u32) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Tuned, ()>(tuned, |mut t: Tuned| { t.timeouts_ms.push(timeout_ms) })
+    }
+}
+
+/// `TCP_USER_TIMEOUT` for a simulated socket, where nobody asks what was set.
+pub layer AnyUserTimeout: nfspulse.sockopt.UserTimeout {
+    fn set(fd: std.os.Fd, timeout_ms: u32) fails { std.sys.IoError } {}
+}
+
+/// A system that refuses the option.
+pub layer NoUserTimeout: nfspulse.sockopt.UserTimeout {
+    fn set(fd: std.os.Fd, timeout_ms: u32) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOPROTOOPT, "")
+    }
+}
+

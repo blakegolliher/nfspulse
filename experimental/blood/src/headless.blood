@@ -1,18 +1,56 @@
-/// A counted run without a terminal UI: probe every endpoint `--count` times and print a summary.
+/// A run without a terminal UI: probe every endpoint, and print a summary when the run ends.
 ///
-/// This is what phase A1 runs: NULL probes of every address the targets name, all from one
-/// reactor (`nfspulse.reactor`). Whatever else the command line can ask for is refused in words
-/// that name the phase it comes with, so nothing the reference does is left out silently.
+/// This is what phase A2 runs: NULL probes and TCP handshakes of every address the targets
+/// name, all from one reactor (`nfspulse.reactor`). With `--count N` the run ends when every
+/// endpoint has had `N` probes. Without it the run goes on until the program is told to stop,
+/// with Ctrl-C, SIGTERM or SIGHUP, and then prints the summary of what it measured, as the
+/// reference does when its output is not a terminal. Whatever else the command line can ask for is
+/// refused in words that name the phase it comes with, so nothing the reference does is left
+/// out silently.
+///
+/// # What a run holds
+///
+/// Nothing that a run keeps grows with its length: the ledgers are bounded by the settings
+/// (`nfspulse.capacity`), the statistics are counts and histograms of a fixed size
+/// (`nfspulse.summary`), a turn's events are taken in before the next turn, and the texts that
+/// wait to be written are bounded too (`nfspulse.outbox`). `docs/capacity.md` adds it up.
+///
+/// # How a run ends
+///
+/// | What happened                                        | Summary | Exit status |
+/// |------------------------------------------------------|---------|-------------|
+/// | Every probe of `--count` has its outcome             | yes     | 0           |
+/// | A signal to stop (`watch_signals`) during the run    | yes     | 0           |
+/// | The command line was refused                         | no      | 2           |
+/// | The run could not be set up                          | no      | 1           |
+/// | One before the first probe was due                   | no      | 128 + signal|
+/// | The probing loop failed (`nfspulse.reactor.Failure`) | of what was measured | 3 |
+/// | The summary could not be written, or was not read within `nfspulse.outbox.GRACE_NS` | no | 1 |
+/// | Another one while the output is written              | what was written | 128 + signal |
+///
+/// A probe without an outcome when the run ends is in no figure of the summary. In particular
+/// a failure of the probing loop is never told as lost probes: no server lost them.
 namespace nfspulse.headless
 
 /// Time between the end of set-up and the first probe. The run starts at a moment that is a
 /// little ahead, so that the first probe is as punctual as the rest.
 priv const START_DELAY_NS: u64 = 50_000_000
 
-/// Most probes of one run, over all its endpoints. Every answered probe leaves its latency in
-/// memory until the summary is printed, eight bytes each, so this is 64 MB at the most. The
-/// histograms of phase B2 take the limit away.
-pub const MAX_PROBES: u64 = 8_000_000
+/// The exit status of a run that printed its summary.
+pub const STATUS_OK: u8 = 0
+
+/// The exit status of a run that could not be set up, or whose summary could not be written.
+pub const STATUS_FAILED: u8 = 1
+
+/// The exit status of a run whose probing loop failed. It says that the monitor failed, and
+/// nothing about the servers.
+pub const STATUS_ENGINE_FAILED: u8 = 3
+
+/// Descriptors that the program holds beside the two of each endpoint (its RPC connection
+/// and the socket of a handshake): standard input, output and error, the poller and what it
+/// keeps for itself, the descriptor that signals arrive on, and some to spare for the
+/// resolver and the system's libraries.
+pub const OTHER_DESCRIPTORS: u64 = 16
 
 /// Something the reference does that this build does not do yet.
 @derive(Eq, Show)
@@ -23,10 +61,8 @@ pub enum NotYet {
     ReservedPort
     /// `--json`.
     Json
-    /// A run without `--count`, which shows the terminal UI.
+    /// A run without `--count` whose output is a terminal, which shows the terminal UI.
     TerminalUi
-    /// More probes than `MAX_PROBES`.
-    ProbesAbove { endpoints: u64, count: u64 }
 }
 
 pub fn NotYet.message(n: NotYet) -> str {
@@ -34,13 +70,9 @@ pub fn NotYet.message(n: NotYet) -> str {
         .Export => "--export needs the MOUNT protocol and the GETATTR probe, which come with phase B1",
         .ReservedPort => "--reserved-port comes with phase B1",
         .Json => "--json comes with phase B3",
-        .TerminalUi => "the terminal UI comes with phase C; give --count N to print a summary instead",
-        .ProbesAbove { endpoints, count } => {
-            let of = if endpoints == 1 { "--count $count is" } else { "--count $count for each of $endpoints endpoints is" }
-            "$of above $MAX_PROBES probes in all, the most this build takes until the histograms of phase B2"
-        },
+        .TerminalUi => "the terminal UI comes with phase C; give --count N to print a summary after N probes, or send the output to a file or a pipe to probe until Ctrl-C",
     }
-    "this experimental Blood build is at phase A1 on its way to a beta: $what"
+    "this experimental Blood build is at phase A2 on its way to a beta: $what"
 }
 
 /// Why a run ended without a summary.
@@ -55,10 +87,16 @@ pub enum Failure {
     /// The settings could leave more calls unanswered than the run may keep track of; see
     /// `nfspulse.capacity`.
     TooMuchInFlight { interval_ms: u64, timeout_ms: u64, need: nfspulse.capacity.Need }
-    /// The system gave no poller to wait for the replies with.
-    CannotStart { cause: std.sys.IoError }
-    /// The summary could not be written.
-    CannotWrite { cause: std.sys.IoError }
+    /// The run would need more open files than the process may have.
+    TooFewDescriptors { endpoints: u64, need: u64, limit: u64 }
+    /// The signals that end a run could not be watched for.
+    CannotWatchSignals { cause: std.sys.IoError }
+    /// The thread that writes one of the output streams could not be started.
+    CannotStartOutput { why: nfspulse.outbox.CannotStart }
+    /// The probing loop failed before the first probe was due.
+    Engine { failure: nfspulse.reactor.Failure }
+    /// The program was told to stop before the first probe was due.
+    Interrupted { signal: std.sys.Signal }
 }
 
 pub fn Failure.message(f: Failure) -> str {
@@ -88,9 +126,35 @@ pub fn Failure.message(f: Failure) -> str {
             }
             "a probe every $interval_ms ms with $timeout_ms ms to be answered can leave ${need.calls} calls unanswered at an endpoint, and keeping track of them for $endpoints could take ${(need.bytes + mib - 1) / mib} MiB, above the limit of ${nfspulse.capacity.LEDGER_BUDGET_BYTES / mib} MiB; $advice"
         },
-        .CannotStart { cause } => "cannot start: the system gave no poller to wait for replies with: ${cause.kind.message()}",
-        .CannotWrite { cause } => "cannot write the summary: ${cause.kind.message()}",
+        .TooFewDescriptors { endpoints, need, limit } => {
+            let most = limit.saturating_sub(OTHER_DESCRIPTORS) / 2
+            let who = if endpoints == 1 { "one endpoint needs" } else { "$endpoints endpoints need" }
+            let advice = match most {
+                0 => "",
+                1 => ", or give at most one endpoint",
+                _ => ", or give at most $most endpoints",
+            }
+            "$who $need open files, two for each endpoint and $OTHER_DESCRIPTORS more, and this process may have $limit; raise the limit (ulimit -n $need)$advice"
+        },
+        .CannotWatchSignals { cause } => "cannot watch for Ctrl-C and the signals to stop: ${cause.kind.message()}",
+        .CannotStartOutput { why } => why.message(),
+        .Engine { failure } => failure.message(),
+        .Interrupted { signal } => "stopped by signal ${signal.number()} before the first probe was due",
     }
+}
+
+/// The exit status that goes with the failure.
+pub fn Failure.status(f: Failure) -> u8 {
+    match f {
+        .Engine { .. } => STATUS_ENGINE_FAILED,
+        .Interrupted { signal } => status_of_signal(signal),
+        _ => STATUS_FAILED,
+    }
+}
+
+/// The exit status of a program that ended because of `signal`, as a shell reports it.
+pub fn status_of_signal(signal: std.sys.Signal) -> u8 {
+    (128 + signal.number()).to_u8()
 }
 
 /// The part of the options that this build can carry out.
@@ -100,21 +164,23 @@ pub struct Request {
     port: u16
     interval_ms: u64
     timeout_ms: u64
-    count: u64
+    /// Probes for each endpoint, or `None` for a run that goes on until it is told to stop.
+    count: Option<u64>
 }
 
-/// Picks out what this build can carry out, or says what it cannot.
-pub fn request_of(options: nfspulse.options.Options) -> Request fails { NotYet } {
+/// Picks out what this build can carry out, or says what it cannot. `to_terminal` says whether
+/// standard output is a terminal: a run without `--count` shows the terminal UI there.
+pub fn request_of(options: nfspulse.options.Options, to_terminal: bool) -> Request fails { NotYet } {
     if options.export.is_some() { fail NotYet.Export }
     if options.reserved_port { fail NotYet.ReservedPort }
     if options.json { fail NotYet.Json }
-    let .Some(count) = options.count else { fail NotYet.TerminalUi }
+    if options.count.is_none() && to_terminal { fail NotYet.TerminalUi }
     Request {
         targets: options.targets.clone(),
         port: options.port,
         interval_ms: options.interval_ms,
         timeout_ms: options.timeout_ms,
-        count,
+        count: options.count,
     }
 }
 
@@ -217,11 +283,13 @@ pub fn first_xid(seed: u32, position: u64) -> u32 {
 /// of.
 pub fn sentence(what: nfspulse.endpoint.What, address: str, running: bool) -> Option<str> {
     match what {
-        .Probe { sample } => match sample.outcome {
+        .Probe { sample, .. } => match sample.outcome {
             .ErrorReply { why } => .Some(why.message()),
             .Answered { .. } => .None,
             .Lost => .None,
         },
+        // What became of a handshake is in the summary, and nowhere else, as in the reference.
+        .Handshake { .. } => .None,
         // The connections that are opened before the run are no news.
         .Connected => if running { .Some("connected") } else { .None },
         .CannotConnect { why, retry_in_ns } => {
@@ -238,23 +306,29 @@ pub fn sentence(what: nfspulse.endpoint.What, address: str, running: bool) -> Op
     }
 }
 
-/// What a run keeps of one endpoint while it lasts.
+/// What a run keeps of one endpoint while it lasts. None of it grows with the run.
 priv struct Kept {
     label: str
     address: str
-    /// The outcomes of its probes so far.
-    counting: nfspulse.summary.Counting
-    /// The last sentence printed about it, so that the same sentence is not repeated every few
+    /// The outcomes of its handshakes so far.
+    handshake: nfspulse.summary.Tally
+    /// The outcomes of its NULL probes so far.
+    null: nfspulse.summary.Tally
+    /// The last sentence shown about it, so that the same sentence is not repeated every few
     /// seconds while an endpoint stays down.
     last_note: Option<str>
 }
 
-/// Takes in what the reactor reported: counts every sample under its endpoint and prints a
-/// sentence for what happened to a connection, to standard error under the endpoint's label.
+/// Takes in what the reactor reported: counts every sample under its endpoint and shows a
+/// sentence for what happened to a connection, on standard error under the endpoint's label.
 /// `events` is empty afterwards.
-priv fn take_in(mut kept: Vec<Kept>, mut events: Vec<nfspulse.endpoint.Event>, running: bool) needs { std.sys.Stdio } {
+priv fn take_in(mut kept: Vec<Kept>, mut events: Vec<nfspulse.endpoint.Event>, running: bool, mut notes: nfspulse.outbox.Outbox) needs { std.sys.Stdio } {
     for event in events {
-        if event.what is .Probe { sample } { kept[event.endpoint].counting.record(sample) }
+        match event.what {
+            .Probe { sample, .. } => kept[event.endpoint].null.record(sample),
+            .Handshake { sample } => kept[event.endpoint].handshake.record_handshake(sample),
+            _ => {},
+        }
         let .Some(text) = sentence(event.what, kept[event.endpoint].address, running) else { continue }
         // A sentence from before the run is not remembered: the reference prints those from
         // another place than the ones of the run.
@@ -266,52 +340,124 @@ priv fn take_in(mut kept: Vec<Kept>, mut events: Vec<nfspulse.endpoint.Event>, r
             if repeated { continue }
             kept[event.endpoint].last_note = .Some(text.clone())
         }
-        std.sys.Stdio.eprintln("${kept[event.endpoint].label}: $text")
+        notes.note("${kept[event.endpoint].label}: $text")
     }
     events.clear()
 }
 
-/// Refuses a run that could need more memory than a run may have. This is settled before
-/// anything is sent, from the settings alone: once a run has started, none of its probes is
-/// dropped to save memory.
-pub fn check_limits(request: Request, endpoints: u64) fails { Failure }
+/// Open files that a run of `endpoints` endpoints needs at the most: the RPC connection and
+/// the socket of a handshake for each, and `OTHER_DESCRIPTORS`.
+pub fn descriptors_for(endpoints: u64) -> u64 {
+    endpoints.saturating_mul(2).saturating_add(OTHER_DESCRIPTORS)
+}
+
+/// The number of files this process may have open, from the text of `/proc/self/limits`.
+/// `None` if the text does not say, or says that there is no limit.
+pub fn open_files_limit_in(text: str) -> Option<u64> {
+    for line in std.text.lines(text) {
+        // "Max open files            1024                 524288               files"
+        let rest: Option<str> = try std.text.strip_prefix(line, "Max open files")
+        let .Some(figures) = rest else { continue }
+        let words = std.text.split_whitespace(figures)
+        if words.len() == 0 { return .None }
+        // "unlimited" is no number, and no limit.
+        let soft: Option<u64> = try { .Some(std.text.parse_u64(words[0])?) } catch { _ => .None }
+        return soft
+    }
+    .None
+}
+
+/// The number of files this process may have open, or `None` if the system does not say.
+priv fn open_files_limit() -> Option<u64> needs { std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text("/proc/self/limits")?) } catch { _ => .None }
+    match text {
+        .Some(limits) => open_files_limit_in(limits),
+        .None => .None,
+    }
+}
+
+/// Refuses a run that could need more than a run may have: memory for the calls in flight, or
+/// open files. This is settled before anything is sent, from the settings alone: once a run
+/// has started, none of its probes is dropped to save memory. `open_files` is the number of
+/// files the process may have open, if that is known.
+pub fn check_limits(request: Request, endpoints: u64, open_files: Option<u64>) fails { Failure }
     requires endpoints > 0
 {
-    if request.count > MAX_PROBES / endpoints {
-        fail Failure.Unsupported { what: .ProbesAbove { endpoints, count: request.count } }
-    }
-    let need = nfspulse.capacity.Need.of(endpoints, request.interval_ms * 1_000_000, request.timeout_ms * 1_000_000, 1)
+    let need = nfspulse.capacity.Need.of(endpoints, request.interval_ms.saturating_mul(1_000_000), request.timeout_ms.saturating_mul(1_000_000), 1)
     if !need.fits() { fail Failure.TooMuchInFlight { interval_ms: request.interval_ms, timeout_ms: request.timeout_ms, need } }
+    if open_files is .Some(limit) {
+        let descriptors = descriptors_for(endpoints)
+        if descriptors > limit { fail Failure.TooFewDescriptors { endpoints, need: descriptors, limit } }
+    }
 }
 
-/// What a run came to, and what the reactor counted on the way. The second is for the
-/// measurements of `nfspulse.bench`; the program prints the first.
+/// Why a run stopped.
+@derive(Eq, Show)
+pub enum Stop {
+    /// Every probe of the run has its outcome.
+    Finished
+    /// The program was told to stop.
+    Signal { signal: std.sys.Signal }
+    /// The probing loop failed.
+    Engine { failure: nfspulse.reactor.Failure }
+    /// The descriptor that signals arrive on could not be read. The run could no longer be
+    /// told to stop, so it stops.
+    Deaf { cause: std.sys.IoError }
+}
+
+/// What a run came to, and what the reactor counted on the way. The counts are for the
+/// measurements of `nfspulse.bench`; the program prints the summary of `parts`.
 pub struct Outcome {
     request: Request
+    stop: Stop
     parts: Vec<nfspulse.summary.Part>
     stats: nfspulse.reactor.Stats
+    lateness: nfspulse.reactor.Lateness
     counters: Vec<nfspulse.endpoint.Counters>
+    handshakes: Vec<nfspulse.handshake.Counters>
     /// The most calls each endpoint's ledger held at once.
     most_in_flight: Vec<u64>
+    /// The most seats each endpoint's ledger had at once.
+    most_seats: Vec<u64>
+    /// Bytes of memory that the statistics take at the end: those of all endpoints, and the
+    /// reactor's count of its own latenesses.
+    statistics_bytes: u64
 }
 
-/// Carries out a run. Sentences about the connections go to standard error as they happen,
-/// each under the endpoint's label.
-pub fn carry_out(options: nfspulse.options.Options) -> Outcome
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Stdio }
-    fails { Failure }
+/// Starts watching for the signals that end a run: Ctrl-C, SIGTERM, and SIGHUP, which a
+/// terminal sends when it is closed. They are the three the reference handles. They are
+/// blocked from here on, so none of them ends the program by itself, and each arrives even if
+/// the program was started with it ignored, as `nohup` does with SIGHUP; in the reference it
+/// does too.
+pub fn watch_signals() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+    std.sys.Signals.open([.Int, .Term, .Hup])?
+}
+
+/// The signal that is waiting, if one is. With `polled`, the reactor's wait says when there is
+/// one to ask for; without it, the watcher has no descriptor to wait on and is asked directly.
+priv fn signal_waiting(mut reactor: nfspulse.reactor.Reactor, signals: std.sys.SignalWatcher, polled: bool) -> Option<std.sys.Signal>
+    needs { std.sys.Signals }
+    fails { std.sys.IoError }
 {
-    let request = request_of(options) catch { what => fail Failure.Unsupported { what } }
-    let endpoints = resolve(request.targets, request.port)?
+    if polled && !reactor.take_nudge() { return .None }
+    std.sys.Signals.try_recv(signals)?
+}
+
+/// Carries out a run of `endpoints` until every probe of `request.count` has its outcome, or
+/// until one of `signals` arrives. Sentences about the connections go to `notes` as they
+/// happen, each under the endpoint's label.
+pub fn carry_out(request: Request, endpoints: [Endpoint], signals: std.sys.SignalWatcher, mut notes: nfspulse.outbox.Outbox) -> Outcome
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals, nfspulse.sockopt.UserTimeout }
+    fails { Failure }
+    requires endpoints.len() > 0
+{
     let interval_ns = request.interval_ms * 1_000_000
     let timeout_ns = request.timeout_ms * 1_000_000
-
-    check_limits(request, endpoints.len())?
 
     // The wall clock and the process give the XIDs a start that differs from run to run. They
     // are read here, once, and nowhere below.
     let seed = nfspulse.rpc.seed_from(std.sys.Clock.wall(), std.sys.Process.pid())
-    let reactor = nfspulse.reactor.Reactor.open() catch { cause => fail Failure.CannotStart { cause } }
+    let reactor = nfspulse.reactor.Reactor.open() catch { failure => fail Failure.Engine { failure } }
     defer reactor.close()
     let kept: Vec<Kept> = []
     for position in 0..endpoints.len() {
@@ -319,52 +465,262 @@ pub fn carry_out(options: nfspulse.options.Options) -> Outcome
         kept.push(Kept {
             label: endpoints[position].label.clone(),
             address: endpoints[position].address_text(),
-            counting: nfspulse.summary.Counting.new(),
+            handshake: nfspulse.summary.Tally.new(timeout_ns),
+            null: nfspulse.summary.Tally.new(timeout_ns),
             last_note: .None,
         })
+    }
+    // The reactor's wait ends when a signal arrives, so a run that waits a minute for its next
+    // probe still stops at once.
+    let polled = match std.sys.Signals.poll_fd(signals) {
+        .Some(fd) => {
+            reactor.watch(fd) catch { cause => fail Failure.CannotWatchSignals { cause } }
+            true
+        },
+        .None => false,
     }
 
     // Every endpoint is connected before the run starts, all at the same time, so that the
     // first probes are not lost to the time a connection takes. One that cannot be reached
     // starts as down and is tried again during the run.
     let events: Vec<nfspulse.endpoint.Event> = []
-    reactor.connect_all(mut events)
-    take_in(mut kept, mut events, false)
+    reactor.dial_all(mut events)
+    loop {
+        if !reactor.is_connecting() { break }
+        reactor.turn(mut events) catch { failure => fail Failure.Engine { failure } }
+        let waiting = signal_waiting(mut reactor, signals, polled) catch { cause => fail Failure.CannotWatchSignals { cause } }
+        if waiting is .Some(signal) { fail Failure.Interrupted { signal } }
+        continue
+    }
+    take_in(mut kept, mut events, false, mut notes)
 
     let start_ns = std.sys.Clock.now() + START_DELAY_NS
     for position in 0..endpoints.len() {
-        let timetable = nfspulse.schedule.Timetable {
+        reactor.begin(position, nfspulse.schedule.Timetable {
             first_offset_ns: nfspulse.schedule.stagger(position, endpoints.len(), interval_ns),
             interval_ns,
-            limit: .Some(request.count),
-        }
-        reactor.begin(position, timetable, start_ns)
+            limit: request.count,
+        }, start_ns)
+        reactor.begin_handshakes(position, nfspulse.schedule.Timetable {
+            first_offset_ns: nfspulse.schedule.stagger_handshake(position, endpoints.len(), interval_ns),
+            interval_ns: nfspulse.handshake.INTERVAL_NS,
+            limit: match request.count {
+                .Some(count) => .Some(nfspulse.handshake.count_for(interval_ns, count)),
+                .None => .None,
+            },
+        }, start_ns)
     }
-    loop {
-        if reactor.is_finished() { break }
-        reactor.turn(mut events)
-        take_in(mut kept, mut events, true)
+    let stop = loop {
+        if reactor.is_finished() { break Stop.Finished }
+        let turned = try reactor.turn(mut events)
+        // What the turn reported before it failed is counted all the same.
+        take_in(mut kept, mut events, true, mut notes)
+        if turned is .Err(failure) { break Stop.Engine { failure } }
+        match try signal_waiting(mut reactor, signals, polled) {
+            .Ok(waiting) => if waiting is .Some(signal) { break Stop.Signal { signal } },
+            .Err(cause) => break Stop.Deaf { cause },
+        }
         continue
     }
 
-    let outcome = Outcome { request, parts: [], stats: reactor.stats(), counters: [], most_in_flight: [] }
+    let outcome = Outcome { request: request.clone(), stop, parts: [], stats: reactor.stats(), lateness: reactor.lateness(), counters: [], handshakes: [], most_in_flight: [], most_seats: [], statistics_bytes: reactor.lateness_bytes() }
     for position in 0..endpoints.len() {
         outcome.counters.push(reactor.counters(position))
+        outcome.handshakes.push(reactor.handshake_counters(position))
         outcome.most_in_flight.push(reactor.most_in_flight(position))
+        outcome.most_seats.push(reactor.most_ledger_seats(position))
     }
     for one in move kept {
-        let Kept { label, counting, .. } = move one
-        outcome.parts.push(nfspulse.summary.Part { label, null: counting.tally() })
+        let Kept { label, handshake, null, .. } = move one
+        outcome.statistics_bytes += handshake.bytes() + null.bytes()
+        outcome.parts.push(nfspulse.summary.Part { label, handshake, null })
     }
     outcome
 }
 
-/// Carries out a run and prints its summary to standard output.
-pub fn run(options: nfspulse.options.Options)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Stdio }
+/// What the part of a run before its output streams exist comes to: what to probe.
+priv fn prepare(options: nfspulse.options.Options) -> (Request, Vec<Endpoint>)
+    needs { std.sys.Dns, std.sys.Stdio, std.sys.Fs }
     fails { Failure }
 {
-    let outcome = carry_out(options)?
+    let request = request_of(options, std.sys.Stdio.is_tty(1)) catch { what => fail Failure.Unsupported { what } }
+    let endpoints = resolve(request.targets, request.port)?
+    check_limits(request, endpoints.len(), open_files_limit())?
+    (request, endpoints)
+}
+
+/// What the wait for a stream's writer came to.
+priv enum Waited {
+    /// The writer has ended.
+    Done
+    /// The time was up, and the writer is still waiting for its reader.
+    TimeUp
+    /// Another signal arrived: the user does not want to wait.
+    Again { signal: std.sys.Signal }
+}
+
+/// Waits until the writer of the closed `stream` has ended, for `grace_ns` at the most, or
+/// until another signal arrives.
+priv fn wait_for(stream: nfspulse.outbox.Outbox, signals: std.sys.SignalWatcher, grace_ns: u64) -> Waited
+    needs { std.sys.Clock, std.sys.Signals }
+{
+    let give_up_ns = std.sys.Clock.now() + grace_ns
+    loop {
+        if stream.is_done() { return .Done }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= give_up_ns { return .TimeUp }
+        // A millisecond at a time, and less at the end. A signal ends the wait at once.
+        let nap_ns = std.num.min(give_up_ns - now_ns, 1_000_000)
+        let arrived: Option<std.sys.Signal> = try { std.sys.Signals.wait(signals, .Some(nap_ns))? } catch { _ => .None }
+        if arrived is .Some(signal) { return .Again { signal } }
+        continue
+    }
+}
+
+/// The run between the start of the output streams and their end: probes, and offers the
+/// summary to `out` and what there is to say to `notes`. Returns the exit status.
+priv fn probe_and_tell(request: Request, endpoints: [Endpoint], signals: std.sys.SignalWatcher, mut out: nfspulse.outbox.Outbox, mut notes: nfspulse.outbox.Outbox, epilogue: Outcome -> Option<str>) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals, nfspulse.sockopt.UserTimeout }
+{
+    let carried = try carry_out(request, endpoints, signals, mut notes)
+    let outcome = match move carried {
+        .Ok(outcome) => outcome,
+        .Err(failure) => {
+            // A run that was stopped before it began says nothing, like a program that a
+            // signal ended.
+            if !(failure is .Interrupted { .. }) { notes.note("nfspulse: ${failure.message()}") }
+            return failure.status()
+        },
+    }
+    let status = match outcome.stop {
+        .Finished => STATUS_OK,
+        .Signal { .. } => STATUS_OK,
+        .Engine { failure } => {
+            notes.note("nfspulse: ${failure.message()}")
+            notes.note("nfspulse: the run ended early. The summary covers the probes that had an outcome until then; the others were not measured and are not counted as lost")
+            STATUS_ENGINE_FAILED
+        },
+        .Deaf { cause } => {
+            notes.note("nfspulse: cannot read the signals that would stop the run: ${cause.kind.message()}; the run ends here")
+            STATUS_ENGINE_FAILED
+        },
+    }
     let text = nfspulse.summary.render(outcome.request.interval_ms, outcome.request.timeout_ms, outcome.parts)
-    std.sys.Stdio.write_out(text) catch { cause => fail Failure.CannotWrite { cause } }
+    if epilogue(outcome) is .Some(line) { notes.note(line) }
+    // The summary is the only text that standard output gets, so its queue is empty.
+    if !out.results(text) {
+        notes.note("nfspulse: cannot write the summary: its queue is full")
+        return if status == STATUS_OK { STATUS_FAILED } else { status }
+    }
+    status
+}
+
+/// Ends the two output streams within a bounded time, and returns the exit status: `status`,
+/// unless the summary did not get out. A writer that is stuck in a write when its time is up
+/// is left there, and the process ends without it.
+priv fn end_output(move out: nfspulse.outbox.Outbox, move notes: nfspulse.outbox.Outbox, signals: std.sys.SignalWatcher, status: u8) -> u8
+    needs { std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Process }
+{
+    let final = status
+    out.close()
+    match wait_for(out, signals, nfspulse.outbox.GRACE_NS) {
+        .Done => {},
+        .TimeUp => {
+            notes.note("nfspulse: standard output did not take the whole summary within ${nfspulse.outbox.GRACE_NS / 1_000_000_000} s, so it was not delivered in full")
+            if final == STATUS_OK { final = STATUS_FAILED }
+        },
+        .Again { signal } => {
+            notes.abandon_with(move out, status_of_signal(signal))
+            return status_of_signal(signal)
+        },
+    }
+    if !out.is_done() {
+        // Standard error still gets its time to say so.
+        notes.close()
+        let _ = wait_for(notes, signals, nfspulse.outbox.GRACE_NS)
+        notes.abandon_with(move out, final)
+        return final
+    }
+    let told = out.finish()
+    if told.end is .Failed { cause, .. } {
+        notes.note("nfspulse: cannot write the summary: ${cause.kind.message()}")
+        if final == STATUS_OK { final = STATUS_FAILED }
+    }
+    notes.close()
+    match wait_for(notes, signals, nfspulse.outbox.GRACE_NS) {
+        .Done => {
+            // A note that could not be written has nowhere to be told.
+            let _ = notes.finish()
+            final
+        },
+        .TimeUp => {
+            notes.abandon(final)
+            final
+        },
+        .Again { signal } => {
+            notes.abandon(status_of_signal(signal))
+            status_of_signal(signal)
+        },
+    }
+}
+
+/// Carries out a run, prints its summary to standard output, and returns the exit status.
+pub fn run(options: nfspulse.options.Options) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Stdio, std.sys.Fs, std.sys.Threads, std.sys.Signals, nfspulse.sockopt.UserTimeout }
+{
+    run_and(options, |_outcome: Outcome| -> Option<str> { .None })
+}
+
+/// `run`, with a last line for standard error that `epilogue` makes of the run's outcome, if
+/// it makes one. `nfspulse.bench` reports its measurements that way.
+///
+/// Until the output streams have their writers, nothing is being probed, and a failure is
+/// written to standard error directly. From then on the thread that probes writes nothing
+/// itself (`nfspulse.outbox`).
+pub fn run_and(options: nfspulse.options.Options, epilogue: Outcome -> Option<str>) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Stdio, std.sys.Fs, std.sys.Threads, std.sys.Signals, nfspulse.sockopt.UserTimeout }
+{
+    let prepared = try prepare(options)
+    let (request, endpoints) = match move prepared {
+        .Ok(pair) => pair,
+        .Err(failure) => {
+            std.sys.Stdio.eprintln("nfspulse: ${failure.message()}")
+            return failure.status()
+        },
+    }
+    // The signals are blocked before the writers are started, because a thread starts with
+    // the signals blocked that its creator has blocked: otherwise Ctrl-C could be delivered
+    // to a writer, which would end the program then and there.
+    let opened = try watch_signals()
+    let signals = match move opened {
+        .Ok(watcher) => watcher,
+        .Err(cause) => {
+            std.sys.Stdio.eprintln("nfspulse: ${Failure.CannotWatchSignals { cause }.message()}")
+            return STATUS_FAILED
+        },
+    }
+    let status = match try nfspulse.outbox.Outbox.open(.Err) {
+        .Err(why) => {
+            std.sys.Stdio.eprintln("nfspulse: ${why.message()}")
+            STATUS_FAILED
+        },
+        .Ok(notes) => match try nfspulse.outbox.Outbox.open(.Out) {
+            .Err(why) => {
+                notes.note("nfspulse: ${why.message()}")
+                notes.close()
+                match wait_for(notes, signals, nfspulse.outbox.GRACE_NS) {
+                    .Done => { let _ = notes.finish() },
+                    _ => notes.abandon(STATUS_FAILED),
+                }
+                STATUS_FAILED
+            },
+            .Ok(out) => {
+                let status = probe_and_tell(request, endpoints, signals, mut out, mut notes, epilogue)
+                end_output(move out, move notes, signals, status)
+            },
+        },
+    }
+    // Nothing is left that a signal could interrupt.
+    let _ = try std.sys.Signals.close(move signals)
+    status
 }

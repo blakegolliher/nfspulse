@@ -1,0 +1,89 @@
+/// Tests of `nfspulse.sockopt`.
+///
+/// They are of two kinds, which answer different questions.
+///
+/// *Is the option set?* The tests here ask that: what value the program gives the option, and
+/// that the kernel of this machine takes it and keeps it, on a real TCP socket over the
+/// loopback interface. Which sockets the program sets it on, and what it does when the system
+/// refuses, is tested with the reactor on the simulated network (`reactor_tests.blood`).
+///
+/// *Does the option do what it is for?* None of the tests here shows that a connection whose
+/// server has vanished is in fact given up after the timeout. That takes packets which go
+/// unanswered, and `scripts/user-timeout-behaviour.py` arranges it with a firewall rule, as
+/// root, on the program itself.
+namespace nfspulse.sockopt
+
+priv const MS: u64 = 1_000_000
+
+test "the option's value is the probe timeout in whole milliseconds, never zero and never more than an int holds" {
+    assert milliseconds_for(2_000 * MS) == 2_000
+    assert milliseconds_for(1 * MS) == 1
+    assert milliseconds_for(60_000 * MS) == 60_000
+    // Part of a millisecond is dropped, as the reference drops it (`as_millis`).
+    assert milliseconds_for(2_999_999) == 2
+    // Zero would mean the system's default, which is many minutes.
+    assert milliseconds_for(999_999) == 1
+    assert milliseconds_for(0) == 1
+    // The option is an `int`.
+    assert milliseconds_for(0x7fff_ffff * MS) == 0x7fff_ffff
+    assert milliseconds_for(0x8000_0000 * MS) == 0x7fff_ffff
+    assert milliseconds_for(std.u64.MAX) == 0x7fff_ffff
+    assert TCP_USER_TIMEOUT == 18
+}
+
+/// A connection over the loopback interface of this machine: the client's end and the
+/// server's.
+priv fn loopback_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let anywhere = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), 0)
+    let listener = std.sys.Net.listen(anywhere, std.sys.ListenOptions {})?
+    let port = try std.sys.Net.local_port(listener)
+    let connected: Result<std.os.Fd, std.sys.IoError> = match move port {
+        .Ok(number) => try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001), number), .None),
+        .Err(cause) => .Err(cause),
+    }
+    match move connected {
+        .Err(cause) => {
+            std.sys.Net.close_quiet(move listener)
+            fail cause
+        },
+        .Ok(client) => {
+            let accepted = try std.sys.Net.accept(listener)
+            std.sys.Net.close_quiet(move listener)
+            match move accepted {
+                .Ok(server) => (move client, move server),
+                .Err(cause) => {
+                    std.sys.Net.close_quiet(move client)
+                    fail cause
+                },
+            }
+        },
+    }
+}
+
+test "the kernel takes the option on a real TCP socket and keeps the value it was given" {
+  provide { std.sys.Net.Live, std.os.Libc, nfspulse.sockopt.Live } {
+    let (client, server) = loopback_pair()?
+    defer std.sys.Net.close_quiet(move server)
+    defer std.sys.Net.close_quiet(move client)
+    // A socket starts with the system's default, which the kernel shows as zero.
+    assert std.os.get_option(client, std.os.IPPROTO_TCP, TCP_USER_TIMEOUT)? == 0
+    for timeout_ns in [2_000 * MS, 1 * MS, 60_000 * MS, 999_999] {
+        UserTimeout.set(client, milliseconds_for(timeout_ns))?
+        assert std.os.get_option(client, std.os.IPPROTO_TCP, TCP_USER_TIMEOUT)?.to_u32() == milliseconds_for(timeout_ns)
+    }
+    // The largest value there is.
+    UserTimeout.set(client, std.u32.MAX)?
+    assert std.os.get_option(client, std.os.IPPROTO_TCP, TCP_USER_TIMEOUT)? == 0x7fff_ffff
+    // It was set on that socket and on no other.
+    assert std.os.get_option(server, std.os.IPPROTO_TCP, TCP_USER_TIMEOUT)? == 0
+  }
+}
+
+test "a socket that is not TCP refuses the option, and the refusal is a failure with the system's reason" {
+  provide { std.sys.Net.Live, std.os.Libc, nfspulse.sockopt.Live } {
+    let socket = std.sys.Net.socket(.V4, .Datagram)?
+    defer std.sys.Net.close_quiet(move socket)
+    let refused = try UserTimeout.set(socket, 2_000)
+    assert refused is .Err(_)
+  }
+}

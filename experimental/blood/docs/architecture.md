@@ -1,7 +1,7 @@
 # Architecture
 
 This document has three parts: how the Rust reference is built and which of its choices bind
-this implementation; how the Blood implementation is built today (phase A1); and what is
+this implementation; how the Blood implementation is built today (phase A2); and what is
 proposed for the phases after it. Proposals are marked as such. Each becomes a decision
 record in [decisions/](decisions/) before it is built.
 
@@ -55,31 +55,32 @@ Every major choice of the reference falls into one of five classes:
 | Every scheduled probe yields exactly one sample; a loss is never a latency | Contract | Kept |
 | A reply with an unknown XID is ignored | Contract | Kept |
 | Disconnect: every call in flight is lost at once; probes due while the link is down are lost, and not late unless the client is further behind than the timeout | Contract | Kept (the exception since phase A0) |
-| Reconnecting after 250 ms, doubling to 5 s | Contract | Milestone 2 |
-| Handshake probe: once a second, a new connection, `connect()` timed, capped at 900 ms | Contract | Milestone 2 |
-| Layers as differences of medians, clamped at zero, never invented | Contract | Milestone 4 |
-| Summary layout, JSON schema, completeness rule of a JSON second | Contract | Layout of the summary: milestone 1. The rest: milestone 4 |
-| Percentiles of the summary from a histogram with 3 significant digits | Contract (the numbers), History (the means) | Milestone 4 decides. Today the summary is exact and says so |
-| Terminal UI: panels, keys, colours | Contract | Milestone 5 |
-| XDR, ONC RPC v2, record marking, AUTH_NONE and AUTH_SYS, NFSv3 NULL and GETATTR, MOUNT v3, port mapper v2 | Protocol | XDR, RPC, NULL: milestone 1. The rest: milestone 3 |
+| Reconnecting after 250 ms, doubling to 5 s | Contract | Kept (`endpoint.blood`) |
+| Handshake probe: once a second, a new connection, `connect()` timed, capped at 900 ms | Contract | Kept (`handshake.blood`); see [decisions/0017](decisions/0017-handshake-probe.md) |
+| Layers as differences of medians, clamped at zero, never invented | Contract | Network and RPC: kept (`summary.blood`). Metadata comes with its probe in phase B1 |
+| Summary layout, JSON schema, completeness rule of a JSON second | Contract | Layout of the summary: kept. JSON: phase B3 |
+| Percentiles of the summary from a histogram with 3 significant digits | Contract (the numbers), History (the means) | Kept, to the nanosecond (`histogram.blood`); see [decisions/0018](decisions/0018-continuous-runs.md) |
+| Without `--count` and without a terminal: probe until SIGINT, SIGTERM or SIGHUP, then the summary | Contract | Kept (`headless.blood`) |
+| Terminal UI: panels, keys, colours | Contract | Phase C |
+| XDR, ONC RPC v2, record marking, AUTH_NONE and AUTH_SYS, NFSv3 NULL and GETATTR, MOUNT v3, port mapper v2 | Protocol | XDR, RPC and NULL are here. The rest: phase B1 |
 | Only NULL and GETATTR are ever sent to NFS; nothing is mounted | Contract and Protocol | Kept. This build sends NULL only |
 | Record size limit of 64 KiB; fragments reassembled | Protocol (the marking), History (the limit) | Kept, limit included |
 | Non-blocking socket and readiness waiting with a deadline | Linux | Kept, through `std.sys.Poll` (epoll with a nanosecond timeout) |
-| `TCP_USER_TIMEOUT` on the RPC connection, so a dead peer is noticed | Linux | Milestone 2; needs `std.os.set_option` under the foreign-call service. See [decisions/0009](decisions/0009-tcp-user-timeout.md) |
-| Reserved source port by `bind` before `connect` | Linux and Protocol | Milestone 3 |
-| Identity read from `/proc/self/status` | Rust (avoids a crate feature) | Free; milestone 3 |
-| Static musl binary | Contract of the release, Linux | Milestone 6; not yet possible to verify here, see [feasibility.md](feasibility.md) |
-| One OS thread per prober and per handshake prober | Rust and History | Free. See section 3 |
-| One unbounded channel of events to the main thread | Rust and History | Free, and the brief asks for no unbounded queue. See section 3 |
+| `TCP_USER_TIMEOUT` on the RPC connection, so a dead peer is noticed | Linux | Kept (`sockopt.blood`), through the one foreign call of the program. See [decisions/0009](decisions/0009-tcp-user-timeout.md) |
+| Reserved source port by `bind` before `connect` | Linux and Protocol | Phase B1 |
+| Identity read from `/proc/self/status` | Rust (avoids a crate feature) | Free; phase B1 |
+| Static musl binary | Contract of the release, Linux | Phase D; not yet possible to verify here, see [feasibility.md](feasibility.md) |
+| One OS thread per prober and per handshake prober | Rust and History | Changed: one reactor in one thread. See [decisions/0008](decisions/0008-concurrency-model.md) |
+| One unbounded channel of events to the main thread | Rust and History | Changed: a vector that is emptied every turn, and a bounded queue for each output stream. See [decisions/0015](decisions/0015-output-isolation.md) |
 | The prober takes each sample out through the channel | Rust | Changed: the loop appends to a buffer the caller owns |
-| Calls in flight kept in a queue (`VecDeque`) that is searched from the front | History | Changed: a ring indexed by XID. See [decisions/0007](decisions/0007-flight-ledger.md) |
+| Calls in flight kept in a queue (`VecDeque`) that is searched from the front | History | Changed: chunks of seats indexed by XID. See [decisions/0007](decisions/0007-flight-ledger.md) |
 | A new `Vec` for each encoded call and each assembled record | Rust idiom | Changed: one reused buffer each; records are lent as views. See [decisions/0003](decisions/0003-buffers-and-views.md) |
 | Errors as enums with `Display`, converted with `From` and `?` | Rust idiom | Changed in form, same information: typed failure rows, converted where a layer ends. See [decisions/0004](decisions/0004-errors.md) |
 | The reason of an error reply travels as text | History | Changed: a typed reason, turned into the same text at the edge |
 | Tests of the prober run against a fake server on loopback with real time | Rust (no simulation at hand) | Changed: the same loop runs on a simulated clock and network. See [decisions/0005](decisions/0005-effects-and-simulation.md) |
 | clap, ctrlc, hdrhistogram, ratatui, serde | Rust | Replaced by Blood's standard `cli`, `std.json`, and the `terminal` package where they suffice; each is decided in its milestone |
 
-## 2. The Blood implementation today (phase A1)
+## 2. The Blood implementation today (phase A2)
 
 ### Shape
 
@@ -88,39 +89,65 @@ main ──► options.parse            command line ──► Options, or a usa
      └─► headless.run
            ├─ request_of          what this build can carry out, or a refusal naming a phase
            ├─ resolve             targets ──► one Endpoint (label, address) for each distinct address
-           ├─ check_limits        what the run could need, against its budget (capacity)
+           ├─ check_limits        what the run could need, against its budgets (capacity)
+           ├─ watch_signals       SIGINT, SIGTERM, SIGHUP as a descriptor for the poller
+           ├─ outbox (two)        a bounded queue and a writer thread for each output stream
            ├─ reactor             one poller, one thread, every endpoint
-           │     └─ endpoint      the state machine of one endpoint, which never waits
-           │           ├─ schedule      when each probe is due, and each endpoint's place in the interval
-           │           ├─ flights       the calls in flight, by XID
-           │           ├─ rpc           encode_call, Assembler, decode_reply
-           │           │     └─ xdr
-           │           └─ nfs3          the NULL procedure and the check of its result
-           └─ summary.render      each endpoint's Counting ──► Tally ──► text
+           │     ├─ endpoint      the state machine of one RPC connection, which never waits
+           │     │     ├─ schedule      when each probe is due, and each endpoint's place in the interval
+           │     │     ├─ flights       the calls in flight, by XID
+           │     │     ├─ rpc           encode_call, Assembler, decode_reply
+           │     │     │     └─ xdr
+           │     │     ├─ nfs3          the NULL procedure and the check of its result
+           │     │     └─ sockopt       TCP_USER_TIMEOUT, the one foreign call
+           │     └─ handshake     the state machine of one endpoint's handshake probe
+           └─ summary             each endpoint's two Tallies (histogram) ──► text
 ```
 
 Each file is one namespace with a small public surface. Nothing lower in the diagram knows
-about anything above it. `schedule`, `flights`, `xdr`, `rpc`, `nfs3`, `capacity` and `summary`
-are pure: they read no clock and touch no socket, and take the time as a number where they
-need it. `prober` holds the types of a sample and the rules for a late send, and a small
-function that probes one connection through the reactor, which the tests of milestone 1
-still use. `bench` is a second entry point for measurements and no part of the program.
+about anything above it. `schedule`, `flights`, `xdr`, `rpc`, `nfs3`, `capacity`, `histogram`
+and `summary` are pure: they read no clock and touch no socket, and take the time as a number
+where they need it. `prober` holds the types of a sample, the rules for a late send and for
+one that comes too late, and a small function that probes one connection through the reactor,
+which the tests of milestone 1 still use. `bench` is a second entry point for measurements and
+no part of the program.
+
+### Threads
+
+Three, whatever the number of endpoints:
+
+| Thread | What it does | What may block it |
+| --- | --- | --- |
+| the first | Everything but the writes: the reactor, the statistics, the sentences | its one wait, on the poller |
+| stdout | Takes texts from its queue and writes them | its reader |
+| stderr | the same for the notes | its reader |
+
+The first thread hands a text over with `try_send` and never waits for a writer while it
+probes. What the queues are for, why the writers are threads and no tasks of a scope, and how
+the end is bounded, is in [decisions/0015](decisions/0015-output-isolation.md).
 
 ### One endpoint
 
-`endpoint.Endpoint` is everything that belongs to one endpoint and to no other: its
-timetable, its connection, its record assembler, its ledger of calls in flight with their
+`endpoint.Endpoint` is everything that belongs to one RPC connection and to no other: its
+timetable, its socket, its record assembler, its ledger of calls in flight with their
 deadlines, its XIDs, its back-off, and its counters. It never waits. Each of its steps
 does a bounded amount of work and returns:
 
-| Step | What it does | Bound |
+| Step | What it does | Bound in one turn |
 | --- | --- | --- |
 | `tend` | Starts an attempt to connect whose time has come, or gives up one that has taken longer than the timeout | one attempt |
 | `send_due` | Takes the slots that are due and writes their calls | 4 writes and 256 slots (`SENDS_PER_TURN`, `SLOTS_PER_TURN`) |
-| `expire` | Reports every call whose deadline has come as lost | the ledger; no system call |
+| `settle` | Reports calls as lost: those of a connection that is gone, then those whose deadline has come | 256 calls (`SETTLES_PER_TURN`) |
 | `ready` | The socket is ready: finishes an attempt to connect, or reads once | one read of 16 KiB (`READ_MAX`) |
-| `digest` | Decodes the records of that read and reports their probes | what one read holds; no system call |
+| `digest` | Decodes the records of that read and reports their probes | what one read holds, at most 585 replies |
 | `wake_ns` | Says when the endpoint next has something to do without its socket | none |
+
+An endpoint with more to do names the present moment as the one it waits for, so the next
+turn follows at once, after every other endpoint has had its own. How often each bound was
+reached is counted.
+
+The ledger grows and shrinks by chunks of 64 seats and moves no call when it does, so no turn
+pays for the size of a ledger either ([decisions/0007](decisions/0007-flight-ledger.md)).
 
 The connection is one of three states, and each change goes through one function:
 
@@ -131,7 +158,7 @@ Down ──────────► Connecting ──────────
  │  └────────────────┘                                            │
  └───────────────────────────────────────────────────────────────┘
       closed by the server, an error, a record that is no reply,
-      a write that fails or falls short
+      a write that fails or falls short, TCP_USER_TIMEOUT
 ```
 
 - **Connecting never blocks.** `std.sys.Net.connect_start` returns at once; the socket is
@@ -144,28 +171,37 @@ Down ──────────► Connecting ──────────
   that came due during an attempt to connect are lost in the same way when the attempt ends,
   however it ends, as in the reference. A slot further behind than the timeout is lost and
   late, with or without a connection.
-- **A batch has one clock reading.** The slots that `send_due` finds due belong to the clock
-  reading it began with. If the batch is larger than a turn's budget, the next turn goes on
-  with the same reading, so whether a slot is too late to send does not depend on how many
-  turns its batch took, nor on a write that failed in the middle of it. Each request still
-  has its own reading just before its write, which is where its latency begins.
+- **A batch has one clock reading, and it does not authorize a write.** The slots that
+  `send_due` finds due belong to the clock reading it began with. If the batch is larger than
+  a turn's budget, the next turn goes on with the same reading. Just before each write the
+  clock is read again. That is where the latency begins, and a slot that is further behind by
+  then than the timeout is not written: it is lost and late, once, and no XID is used for it.
+  Until phase A2 it was written, however old it had become while the batch waited.
 - **XIDs outlive the connection.** The ledger hands them out, and it is the endpoint's, not
   the connection's. A reconnection goes on where the numbers were. A request that could not
   be written, or was written in part, has used up its XID: the server may have seen it.
-- **A lost connection loses its calls at once**, each as one sample, and empties the
-  assembler, so that nothing of one connection is ever read as part of the next.
+- **A lost connection loses its calls.** They are marked at once and reported 256 to a turn,
+  each as one sample, before anything else becomes of the endpoint's probes. The assembler is
+  emptied, so nothing of one connection is ever read as part of the next.
+
+### One handshake probe
+
+`handshake.Shaker` stands beside each endpoint and shares nothing with it but the address.
+Once a second it opens a connection of its own, takes the time until it is up, and closes it.
+One attempt is under way at a time, and it has the probe timeout or 900 ms, whichever is
+shorter. See [decisions/0017](decisions/0017-handshake-probe.md).
 
 ### The reactor
 
-`reactor.Reactor` owns the poller and the endpoints. One turn:
+`reactor.Reactor` owns the poller, the endpoints and the handshake probes. One turn:
 
-1. **Work.** For each endpoint in turn: `tend`, `send_due`, `expire`; retire it if every one
-   of its slots has an outcome; ask when it next has something to do. The turn starts with a
-   different endpoint each time.
-2. **Wait** once, on all the sockets, until the earliest of those moments. If an endpoint
-   has an unfinished batch the wait does not sleep.
+1. **Work.** For each endpoint in turn: `tend`, `send_due`, `settle`; retire it if every one
+   of its slots has an outcome; let its handshake probe do what is due; ask both when they
+   next have something to do. The turn starts with a different endpoint each time.
+2. **Wait** once, on all the sockets, until the earliest of those moments.
 3. **Read** from every socket the wait reported, one read each, and note the time right
-   after each read.
+   after each read. Handshakes that ended did so before the wait returned, and have the
+   clock reading taken right after it.
 4. **Decode** what was read and report each probe with its read's time.
 
 Steps 3 and 4 are separate so that no endpoint's read waits for another endpoint's decoding:
@@ -174,39 +210,42 @@ there is no queue of undecoded replies to bound.
 
 What keeps endpoints independent:
 
-- **No step blocks**, and each has the bound in the table above. An endpoint with more to do
-  is served again in the next turn, after the others.
+- **No step blocks**, and each has the bound in the table above.
 - **A failure belongs to its endpoint.** Every way to lose a connection is a `LinkLoss` that
   the endpoint's own step handles; nothing an endpoint does fails the reactor.
-- **An event is matched to a connection, not to a descriptor.** A poller token carries the
-  endpoint's position and a connection number that goes up whenever the endpoint closes a
-  socket. An event for a socket that is gone, or for a number that a new socket has been
-  given since, is dropped and counted.
-- **The poller itself can fail.** Then no endpoint can be blamed and none can go on: every
-  connection is given up with that reason, no new one is tried, and the turns go on by the
-  clock alone so that every slot still gets its sample.
+- **An event is matched to a socket by purpose and generation, not by descriptor.** A poller
+  token carries the endpoint's position, whether the socket is the RPC connection or a
+  handshake, and a number that goes up whenever that socket is closed. An event for a socket
+  that is gone, or for a number that a new socket has been given since, is dropped and counted.
 - **A finished endpoint gives its socket back at once**, and is passed over from then on.
-  The others do not pay for it.
 
-The wait of step 2 is what paces the loop. It always has a time limit, and a turn that has
-endpoints with work ahead of them and no moment to wait for is a contract failure
-(`a_moment_to_wait_for`): the program stops and says where, instead of turning without
-waiting on a whole processor. No state of a correct reactor gets there; a wrong wake-up time
-would.
+**When the loop itself fails,** the run ends as a failure of the monitor and not of the
+servers: `Reactor.turn` is `fails { Failure }`, for a poller that could not be opened or
+waited on, for work ahead without a moment to wait for, and for 1,024 turns in a row without
+progress. What was measured is printed, nothing is counted as lost for it, and the exit
+status is 3 ([decisions/0016](decisions/0016-engine-failure.md)).
 
-What the reactor reports is a vector of events that the caller owns: a probe's sample, a
-connection made, a connection lost, an attempt failed. The caller takes them in after every
-turn and empties the vector; there is no queue between threads because there is one thread.
+What the reactor reports is a vector of events that the caller owns: a probe's sample with its
+XID, a handshake's sample, a connection made, a connection lost, an attempt failed. The caller
+takes them in after every turn and empties the vector; there is no queue between threads for
+samples because one thread makes and counts them.
 
 ### The run
 
 `headless.run` resolves the targets, checks the run's limits, connects every endpoint at the
 same time before the run starts, fixes the start 50 ms ahead, gives each endpoint its place
-in the interval (`schedule.stagger`: the first half of the interval is shared out among the
-endpoints, as in the reference), and turns the reactor until it is finished. After each turn
-it counts the samples under their endpoints and prints a sentence for what happened to a
-connection, in the reference's words and, like the reference, never the same sentence twice
-in a row for one endpoint. At the end it prints a table for each endpoint.
+in the interval (`schedule.stagger` and `stagger_handshake`, the reference's figures), and
+turns the reactor until every probe of `--count` has its outcome or a signal arrives. After
+each turn it counts the samples under their endpoints and offers a sentence for what happened
+to a connection to standard error, in the reference's words and, like the reference, never
+the same sentence twice in a row for one endpoint. At the end it prints a table for each
+endpoint. The table at the head of `src/headless.blood` has every way a run ends and its exit
+status.
+
+**A run without an end** holds nothing that grows with its length: latencies are counted in
+histograms of bounded size, events are taken in before the next turn, texts wait in queues of
+bounded length, and the ledgers are bounded by the settings
+([capacity.md](capacity.md), [decisions/0018](decisions/0018-continuous-runs.md)).
 
 ### Ownership and buffers
 
@@ -216,30 +255,31 @@ in a row for one endpoint. At the end it prints a table for each endpoint.
   assignment that would discard a socket ([blood-idioms.md](blood-idioms.md)).
 - Each endpoint has one `Bytes` buffer for its outgoing call and one `Assembler` for what it
   receives, which lends each finished record as a view that is valid until the next call.
-- Between the two clock readings of a probe nothing is allocated: encoding writes into the
-  reused buffer, and the ledger is a ring that grows only when more calls are in flight
-  than it has seats, and goes back to its first size when it is empty.
+- Between the two clock readings of a probe nothing is allocated but, now and then, a chunk
+  of the ledger: encoding writes into the reused buffer, and one emptied chunk is kept.
 - How large a ledger can get is a function of the settings, and a run that could need more
   than its budget is refused before it starts
   ([decisions/0014](decisions/0014-resource-policy.md), [capacity.md](capacity.md)).
-- A run keeps four counts for each endpoint and the latency of each answered probe, and
-  limits itself to 8,000,000 probes until the histograms of phase B2.
 
 ### Effects
 
-Neither the endpoint nor the reactor calls the operating system. They ask for three
-services, named in their signatures: `needs { std.sys.Clock, std.sys.Net, std.sys.Poll }`.
-The program provides the machine's. The tests provide `std.sim`'s clock and network, where
-time moves only when the test says so, and wrap a service in a small layer to make the
-client itself misbehave: a wait that comes back late, a write that fails, a clock that
-jumps between two readings, a poller that reports events for sockets that are gone.
+Neither the endpoint nor the reactor calls the operating system. They ask for four
+services, named in their signatures: `needs { std.sys.Clock, std.sys.Net, std.sys.Poll,
+nfspulse.sockopt.UserTimeout }`. The program provides the machine's. The tests provide
+`std.sim`'s clock and network, where time moves only when the test says so, and wrap a service
+in a small layer to make the client itself misbehave: a wait that comes back late, or at once
+for no reason; a write that fails; a clock that jumps between two readings; a poller that
+reports events for sockets that are gone.
 
 So the reactor that ships is the reactor that is tested, with many endpoints, at exact
 nanoseconds. See [decisions/0005](decisions/0005-effects-and-simulation.md) for what this
-proves and what it cannot.
+proves and what it cannot. What it cannot is why there are scripts that run the program
+itself: a simulated clock stands still while the program computes, and threads, signals and
+pipes are not simulated at all.
 
-`headless.run` asks in the same way for name resolution, the process identifier and standard
-output, and its tests provide a name table, simulated servers and capture the output.
+`headless.run` asks in the same way for name resolution, the process identifier, signals and
+the output streams, and its tests provide a name table, simulated servers, signals that arrive
+at a given nanosecond, and capture the output.
 
 ### Errors
 
@@ -270,7 +310,11 @@ The texts are the reference's, compared by the generated vectors
   nothing.
 - **The deterministic tape** of `std.sim` for property tests, with shrinking.
 
-No task, thread, channel, lock or foreign call is used.
+- **Threads and bounded channels** (`std.sys.Thread`, `std.sync.Channel`) for the two output
+  streams, and there only. The tasks and scopes of `std.tasks` were evaluated for it and do
+  not fit: a scope joins its tasks, and a task that waits for a reader who has stopped cannot
+  be joined ([decisions/0015](decisions/0015-output-isolation.md)).
+- **One foreign call**, `setsockopt` for `TCP_USER_TIMEOUT`, behind a service of its own.
 
 ### How it is tested
 
@@ -279,13 +323,19 @@ No task, thread, channel, lock or foreign call is used.
 | Protocol | Fixtures written out from the RFCs; every truncation; every discriminant; properties over random inputs | `xdr_tests`, `rpc_tests`, `nfs3_tests` |
 | Protocol, against the reference | 439 inputs, many damaged, through the reference's own encoder, decoder and assembler | `reference_vectors_tests` (generated by `harness/src/bin/refvectors.rs`) |
 | Timetable and ledger | Calculated expectations; the reference's figures for the stagger; a model-based property test of the ledger against a searched list | `schedule_tests`, `flights_tests` |
-| One connection | The scenarios of milestone 1 on the simulated clock and network, with exact expected latencies, and 300 random scripts checked against an independent calculation, all through the reactor; the worst cases of the ledger | `prober_tests` |
+| One connection | The scenarios of milestone 1 on the simulated clock and network, with exact expected latencies, and 300 random scripts checked against an independent calculation, all through the reactor; the worst cases of the ledger; slots that grow too old while their batch waits | `prober_tests` |
 | Many endpoints | Every scenario the brief of phase A1 names, each with exact simulated times, one outcome for every slot, and the healthy neighbour's samples compared with a run without the faulty one | `reactor_tests` |
+| Handshakes, engine failures, XIDs and the ledger across reconnections, budgets, and 120 servers that misbehave at random by a seed | The same, and a cost for each event where the simulated clock would hide the work | `reactor_a2_tests` |
+| Statistics | The bucket rule, and percentiles compared with the reference's own histogram code | `histogram_tests`, `statistics_vectors_tests` (generated by `harness/src/bin/statvectors.rs`) |
+| Output | What a full queue takes, refuses and counts; the writer threads | `outbox_tests` |
 | Capacity | The limit's figures, the seat's size, what a ledger allocates, and what the budget lets through | `capacity_tests`; `scripts/ring-bound-search.py` |
 | Liveness | A watchdog stops a test whose loop waits without time passing, or whose reactor turns without doing anything | `watch_tests` ([decisions/0013](decisions/0013-liveness-watchdog.md)) |
 | Command line | The reference's help page and error texts as fixtures | `options_tests` |
-| Counted run | Refusals; targets to endpoints; the limits; the sentences; whole runs against several simulated servers with captured output | `headless_tests` |
+| A run | Refusals; targets to endpoints; the limits; the sentences; whole runs, counted and until a signal, against several simulated servers with captured output; every exit status | `headless_tests` |
 | Whole program, against the reference | Text of the command lines; server behaviours on loopback, with stated tolerances; many servers on loopback with a check of every slot | `scripts/compare-cli.py`, `scripts/compare-probe.py`, `scripts/measure-reactor.py` |
+| The program with real pipes and signals | Readers that stop, are slow or have gone; told to stop, once and twice; open files | `scripts/output-and-signals.py` |
+| The program over an hour | Memory, open files, threads, and every slot of the healthy servers | `scripts/soak.py` |
+| `TCP_USER_TIMEOUT` at work | A server that vanishes behind a firewall rule (needs root) | `scripts/user-timeout-behaviour.py` |
 | The tests themselves | Planted defects, each of which a test must catch by failing | `scripts/mutation-check.py` |
 | The comparison's timing checks | 13 made-up series of arrival times with known defects, each of which must be judged as it should be | `scripts/compare-probe.py --self-test` |
 
@@ -293,32 +343,6 @@ No task, thread, channel, lock or foreign call is used.
 
 None of this is built. Each item is a question that its phase answers with a decision record
 and an experiment. The phases are in [milestones.md](milestones.md).
-
-### Phase A2: the complete probe engine
-
-**The handshake probe.** A TCP connection made and closed once a second for each endpoint,
-timed from the start of the attempt to the socket becoming writable. The reactor already
-connects without blocking, so a handshake is one more socket under an endpoint's token, with
-its own timetable, placed in the middle of the endpoint's part of the interval as the
-reference places it.
-
-**`TCP_USER_TIMEOUT`** needs the foreign-call service; see
-[decisions/0009](decisions/0009-tcp-user-timeout.md).
-
-**Output that cannot hold up the reactor (proposed).** The run prints its sentences between
-two turns, with a write that can block if nobody reads standard error. The reference prints
-from its main thread, where a blocked write delays no probe. With JSON lines (phase B3) this
-matters for standard output too. The proposal is a bounded buffer that is written when the
-descriptor is ready, under the same poller, with a visible count of what had to wait; the
-alternative is a writer task fed through a bounded channel.
-
-**Interrupts.** A summary on Ctrl-C and SIGTERM needs a signal to reach the reactor:
-`std.sys.Signals` gives a descriptor that the poller can watch
-(`experiments/signals.blood`).
-
-**What the review of phase A0 left for this phase** is in [milestones.md](milestones.md):
-XIDs across reconnection with duplicate and stale replies, and the ledger under
-reconnection.
 
 ### Phase B1: the metadata path
 
@@ -331,13 +355,12 @@ already encoded and compared with the reference. A reserved source port needs `b
 
 `std.json`'s derive writes the reference's line byte for byte, including the key that is
 absent without an export and `null` with one (shown in `experiments/json_tests.blood`). The
-histogram is the open question: there is no HDR histogram in Blood's packages, so either its
-bucket rule is implemented here (it is small, and the reference's own output is the oracle),
-or the summary's percentiles change in the last digits, which needs the owner's approval.
+histogram is here since phase A2. What is missing is statistics over time: the windows and the
+history of the display, and the second-by-second figures of JSON.
 
-A summary on Ctrl-C and SIGTERM needs a signal to reach the reactor, which the signal
-descriptor of `std.sys.Signals` makes possible ([feasibility.md](feasibility.md)); phase A2
-registers it.
+A JSON line is a result and may not be left out. The output queue refuses a result it has no
+room for, and phase B3 has to decide what a run does then
+([decisions/0015](decisions/0015-output-isolation.md)).
 
 ### Phase C: the terminal UI
 

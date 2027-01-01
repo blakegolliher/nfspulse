@@ -108,3 +108,20 @@ pub fn stagger(position: u64, endpoints: u64, interval_ns: u64) -> u64
 {
     interval_ns / 2 / endpoints * position
 }
+
+/// Time from the start of a run to the first handshake probe of the endpoint at `position`
+/// among `endpoints`: the middle of the part of the interval that begins with the endpoint's
+/// NULL probe, as far as it can be from the probes before and after it. The reference does the
+/// same (`stagger` in `src/schedule.rs`).
+///
+/// A handshake is due once a second, whatever the interval. If a whole number of intervals
+/// fits in a second, as with the default interval, every handshake keeps this place. Otherwise
+/// the handshakes drift through the interval, and now and then one is due close to an RPC
+/// probe.
+pub fn stagger_handshake(position: u64, endpoints: u64, interval_ns: u64) -> u64
+    requires endpoints > 0
+    requires position < endpoints
+{
+    let part = interval_ns / 2 / endpoints
+    part * position + part / 2
+}

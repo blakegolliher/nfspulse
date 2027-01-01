@@ -1,6 +1,8 @@
-# 0007. Calls in flight in a ring indexed by XID
+# 0007. Calls in flight in chunks of seats indexed by XID
 
-State: accepted.
+State: accepted. In phase A2 the ring became a list of chunks, and losing calls became work
+that is done a piece at a time; "Phase A2" below has both. The sections before it describe
+the ring of milestone 1 and phase A1, whose way of finding a call is unchanged.
 
 ## Problem
 
@@ -79,12 +81,47 @@ most `3q + 3 + B` calls, where `B = 4` is what an endpoint may write in a turn, 
 the mutation check plants 14 defects in the file. A seat was measured at 48 bytes, and the
 ring gives its seats back when it is empty.
 
+## Phase A2: chunks, and losses in pieces
+
+**Problem.** The reactor of phase A2 may not do an unbounded amount of work for one endpoint
+in one turn. The ring broke that twice. Growing it copied every call in flight into a ring of
+double the size: 65,536 seats of 48 bytes at the extreme settings, in the middle of the turn
+in which a request was due. And losing a connection, or a long stall, reported every call in
+flight in one step.
+
+**Selected.** Seats come in chunks of 64 (3 KiB). A table names the chunks; chunk `n` is at
+place `n` modulo the table's length. A ledger that needs more seats gets one chunk, and no
+call is ever moved. The table doubles when its chunks no longer fit, which copies 24 bytes for
+each chunk and not for each call: 2,048 entries at the extreme. A chunk goes back when its last seat does,
+except one that is kept, so a ledger that hovers around the end of a chunk allocates nothing.
+
+A lost connection no longer takes its calls out. `doom` marks them, which is one assignment,
+and `settle` gives up one call at a time: those that are doomed, then those whose deadline has
+come. The caller decides how many it takes in a turn (`SETTLES_PER_TURN`, 256) and asks
+`next_due` whether more are waiting. A reply cannot answer a doomed call, and no call of the
+new connection is settled before the doomed ones, so each slot still has one outcome.
+
+The XIDs belong to the endpoint and go on across connections, so a reply to a call of the old
+connection is never taken for one of the new, and the number of a request that could not be
+written is used up (`skip_xid`). A slot that is refused before its write uses none.
+
+**Size.** The stale slot that is no longer written lowers the bound from `3q + 3 + B` calls to
+`2q + 2 + B` ([0014](0014-resource-policy.md)).
+
+**Evidence.** `flights_tests.blood` has 28 tests. Among them: no allocation for a growing ledger is
+larger than a chunk or the table; the chunks go as the seats do; the peak is remembered; and
+the model-based property test, now with lost connections and skipped numbers, against a plain
+searched list. `reactor_a2_tests.blood` runs reconnections by the hundred across the wrap of
+the XIDs with duplicate, late and foreign replies, and compares slot, XID and server log.
+
+**Tradeoff.** Two memory accesses to find a call where the ring had one.
+
 ## Known limitations
 
 One slow call holds its seat and every seat after it until it is answered or expires.
 
-The ring is bounded, and the bound is larger than milestone 1 said. The table is that of
-phase A0, for the loop of milestone 1; the figures for the reactor are in
+The ring was bounded, and the bound was larger than milestone 1 said. The table is that of
+phase A0, for the loop of milestone 1; the figures of today are in
 [capacity.md](../capacity.md). With `q = timeout / interval`:
 
 | When | Calls in the ring, at most | Defaults (2 s, 100 ms) | Extremes (60 s, 1 ms) |
@@ -101,10 +138,6 @@ stay in the ring for a timeout from the write, while their slots are a timeout o
 that. Phase A0 first took the second row for the whole truth; the argument in
 `flights_tests.blood` covers both. The reference's queue has the same bounds, since it does
 the same things in the same order.
-
-At the extreme settings the ring is 12 MiB for one endpoint (262,144 seats of 48 bytes,
-measured in phase A1). Since phase A1 it goes back to its first size when it is empty;
-until then an endpoint that once needed a large ring keeps it.
 
 ## Conditions to revisit
 

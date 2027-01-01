@@ -11,11 +11,10 @@ it, and nothing here is built into it.
 
 ## Status
 
-**Phase A1 of the road to a beta is done and waits for the independent review: a working
-NULL probe of several endpoints.** Milestones 0 and 1 (the research and a first slice with
-one endpoint) and phase A0 (the reviewer's questions about that slice) came before it; the
-review has accepted A0 for progression. This is not a complete nfspulse, and nothing here
-is released.
+**Phase A2 of the road to a beta is done and waits for the independent review: the complete
+probe engine.** Milestones 0 and 1 (the research and a first slice with one endpoint), phase
+A0 (the reviewer's questions about that slice) and phase A1 (several endpoints in one
+reactor) came before it. This is not a complete nfspulse, and nothing here is released.
 
 What the program built here does today:
 
@@ -25,32 +24,37 @@ What the program built here does today:
 - resolves every target to its addresses and probes **each of them** with NFSv3 NULL calls
   over one TCP connection, on an absolute schedule, with calls allowed to overlap, each
   matched to its reply by XID, each lost at its deadline;
+- opens a TCP connection to each of them once a second and times the **handshake**, and from
+  the two shows how much of the latency is the network's and how much the server's RPC layer;
 - runs all endpoints in **one reactor on one thread**, where the reference has two threads
   for each endpoint, and keeps them independent: a server that is silent, gone, slow to
   connect or sending rubbish costs its own probes and nobody else's;
 - reconnects after a lost connection as the reference does (after 250 ms, then ever more
   slowly up to five seconds), and says what happened on standard error in the reference's
-  words;
+  words; gives up a connection whose server has vanished (`TCP_USER_TIMEOUT`);
+- runs **without an end** when `--count` is not given and its output is not a terminal, in
+  memory that does not grow with the run, until SIGINT, SIGTERM or SIGHUP;
+- prints a summary in the reference's layout, a table for each endpoint, when a run ends;
+- goes on probing whatever the readers of its output do: a pipe that nobody reads holds up
+  neither the probes nor the end of the run. The summary has five seconds to get out, so with
+  more than some 180 endpoints write it to a file and not into a pager;
 - refuses, before it sends anything, a run whose calls in flight could need more than a
-  gibibyte in the worst case ([docs/capacity.md](docs/capacity.md));
-- prints a summary in the reference's layout, a table for each endpoint, when a counted run
-  (`--count N`) ends.
+  gibibyte in the worst case, or that needs more open files than it may have
+  ([docs/capacity.md](docs/capacity.md));
+- ends with a status of its own, 3, if its own probing loop fails, and never reports that as
+  a failure of the servers.
 
-What was measured against the reference on loopback, all of it provisional since the
-development machine has two processors that the client shares with the fake servers
-([docs/validation-a1.md](docs/validation-a1.md)): the two programs count the same probes
-and losses beside failing servers; this build used less processor time and less memory in
-each of 52 settings; neither program missed or delayed a slot at 10,000 probes a second or
-fewer; and at 32,000 a second the one thread fell behind its timetables in most runs where
-the reference's threads mostly did not, unless it had a processor to itself. That last
-finding keeps the decision for one reactor open until it is measured on a better machine
-([docs/decisions/0008](docs/decisions/0008-concurrency-model.md)). No claim about
-performance is made from any of it.
+**Its performance is not qualified.** That takes a host with four processors or more that does
+nothing else, and none was available. What was measured on the development machine, which has
+two processors and shares them with the fake servers, is in
+[docs/validation-a2.md](docs/validation-a2.md) and [docs/validation-a1.md](docs/validation-a1.md),
+with what it can and cannot say. The decision for one reactor stays provisional until then
+([docs/decisions/0008](docs/decisions/0008-concurrency-model.md)). No claim about performance
+is made.
 
 What it refuses, in words that name the phase the feature comes with: `--export`,
-`--mount-port`, `--reserved-port`, `--json`, and a run without `--count` (the terminal UI).
-It has no handshake probe yet, so it shows no layers, and it does not yet set
-`TCP_USER_TIMEOUT`. [docs/milestones.md](docs/milestones.md) has the plan and what each
+`--mount-port`, `--reserved-port`, `--json`, and a run without `--count` on a terminal (the
+terminal UI). [docs/milestones.md](docs/milestones.md) has the plan and what each
 step has shown; [docs/compatibility.md](docs/compatibility.md) has the full list, feature
 by feature.
 
@@ -88,9 +92,15 @@ scripts/compare-probe.py             # both programs against the reference's fak
 scripts/compare-probe.py --strict    # the same with the sharper timing checks, for an idle machine
 scripts/compare-probe.py --self-test # the comparison's timing checks, tried on made-up defects
 scripts/ring-bound-search.py         # the ledger's size limit, searched over every placement of stalls
-scripts/mutation-check.py            # every planted defect is caught by a failing test (about fifty minutes)
-scripts/validate.sh                  # all of the above except the mutation check, with logs in build/validation/
-scripts/measure-reactor.py           # both programs against 1 to 100 servers on loopback: every slot checked,
+scripts/output-and-signals.py        # the program with readers that stop, are slow or gone, and real signals
+scripts/mutation-check.py            # every planted defect is caught by a failing test (over an hour)
+scripts/validate.sh                  # the correctness suite: all of the above except the mutation check,
+                                     # with logs in build/validation/. It must pass on any machine
+scripts/validate-performance.sh      # the strict timing suite; says PENDING on a host that cannot decide it
+scripts/soak.py                      # an hour of probing 140 endpoints: memory, open files, threads, every slot
+scripts/platform-check.sh            # build and test in containers of Rocky Linux 9, Ubuntu 22.04 and 24.04
+scripts/user-timeout-behaviour.py    # a server that vanishes behind a firewall rule on loopback (root)
+scripts/measure-reactor.py           # both programs against 1 to 256 servers on loopback: every slot checked,
                                      # lateness, processor time and memory measured (a quarter of an hour, idle machine)
 ```
 
@@ -130,14 +140,19 @@ build/           build output (ignored by git)
 | `flights.blood` | the calls that are in flight, found by XID in constant time |
 | `prober.blood` | what a probe's outcome is and when a send is late; one connection probed alone, for the tests |
 | `endpoint.blood` | everything that belongs to one endpoint, as a state machine that never waits: timetable, connection, assembler, ledger, XIDs, back-off |
+| `handshake.blood` | the handshake probe of one endpoint, a state machine beside it |
+| `sockopt.blood` | `TCP_USER_TIMEOUT`, the program's one foreign call |
 | `reactor.blood` | one poller and one thread for all endpoints: bounded work for each in every turn, one wait |
 | `capacity.blood` | what a run can need in memory at the worst, and the budget it is checked against |
 | `options.blood` | the command line |
-| `summary.blood` | the counts, percentiles and text of the summary |
-| `headless.blood` | a counted run: resolve, check the limits, connect, turn the reactor, print |
+| `histogram.blood` | latencies counted in bounded memory, with the reference's percentiles |
+| `summary.blood` | the counts, layers and text of the summary |
+| `outbox.blood` | a bounded queue and a writer thread for each output stream |
+| `headless.blood` | a run without the terminal UI: resolve, check the limits, connect, turn the reactor, print; every way it ends |
 | `main.blood` | the entry point and the exit status |
 | `bench.blood` | a second entry point for measurements: the run, and what it counted and allocated |
 | `reference_vectors_tests.blood` | generated: what the reference's RPC code does with 439 inputs |
+| `statistics_vectors_tests.blood` | generated: what the reference's histogram says of 17 sets of latencies |
 | `watch_tests.blood` | for the tests only: a watchdog that fails a test whose loop waits without the simulated clock moving, or whose reactor turns without doing anything |
 
 ## Documents
@@ -158,8 +173,10 @@ build/           build output (ignored by git)
   first slice, what was found for each, and the commands and results.
 - [docs/validation-a1.md](docs/validation-a1.md): phase A1: the commands and results, the
   measurements against the reference, and what is still to be measured.
-- [docs/capacity.md](docs/capacity.md): what a run needs in memory, by endpoints, interval
-  and timeout, calculated and measured.
+- [docs/validation-a2.md](docs/validation-a2.md): phase A2: the same, with the soak, the
+  platforms, and every step that failed, was skipped or is pending.
+- [docs/capacity.md](docs/capacity.md): what a run needs in memory and open files, by
+  endpoints, interval and timeout, calculated and measured.
 - [docs/decisions/](docs/decisions/): one record for each architectural decision.
 - [AGENTS.md](AGENTS.md): the rules for anyone, human or not, who changes this directory.
 

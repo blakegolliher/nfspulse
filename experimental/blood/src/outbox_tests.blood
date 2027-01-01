@@ -1,0 +1,232 @@
+/// Tests of `nfspulse.outbox`.
+///
+/// Most of them play the writer themselves (`Outbox.held`), so that the moment at which a text
+/// leaves the queue is the test's to choose. The last ones start the real writer thread.
+namespace nfspulse.outbox
+
+priv const GAP_OF_1: str = "nfspulse: 1 note was not shown here, because this output was not read fast enough\n"
+
+/// After how many texts the stream of `report` failed for want of a reader. `None` if it did
+/// not fail so.
+priv fn failed_after(report: Report) -> Option<u64> {
+    match report.end {
+        .Delivered => .None,
+        .Failed { cause, after } => if cause.kind == .BrokenPipe { .Some(after) } else { .None },
+    }
+}
+
+/// Everything that is queued, oldest first.
+priv fn all_of(mut o: Outbox) -> Vec<str> {
+    let texts: Vec<str> = []
+    loop {
+        let .Some(text) = o.take() else { break }
+        texts.push(text)
+        continue
+    }
+    texts
+}
+
+test "a note is one line on its stream, and results are the text as it is" {
+    provide { std.sys.Stdio.Capture } {
+        let notes = Outbox.direct(.Err)
+        let out = Outbox.direct(.Out)
+        notes.note("first")
+        assert out.results("a table\nof two lines\n")
+        notes.note("second")
+        notes.close()
+        out.close()
+        assert notes.is_done() && out.is_done()
+        assert notes.finish() == Report { end: .Delivered, notes_left_out: 0 }
+        assert out.finish() == Report { end: .Delivered, notes_left_out: 0 }
+        assert std.sys.Stdio.Capture.stderr_text()? == "first\nsecond\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "a table\nof two lines\n"
+    }
+}
+
+test "a queue takes as many texts as it has room for, and a note that finds none is left out and counted" {
+    provide { std.sys.Stdio.Capture } {
+        let notes = Outbox.held(.Err, 3)
+        for number in 1..6u64 { notes.note("note $number") }
+        assert notes.notes_left_out() == 2
+        assert all_of(mut notes) == ["note 1\n", "note 2\n", "note 3\n"]
+        notes.close()
+        let report = notes.finish()
+        assert report == Report { end: .Delivered, notes_left_out: 2 }
+        // Nothing went to the stream by another way.
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "the reader is told of a gap once, before the next note that finds room, with the number of notes it missed" {
+    provide { std.sys.Stdio.Capture } {
+        let notes = Outbox.held(.Err, 2)
+        for number in 1..6u64 { notes.note("note $number") }
+        assert notes.notes_left_out() == 3
+        assert all_of(mut notes) == ["note 1\n", "note 2\n"]
+        notes.note("note 6")
+        notes.note("note 7")
+        // The line about the gap and the sixth note took the two places. The seventh is the
+        // first of a new gap.
+        assert notes.notes_left_out() == 4
+        assert all_of(mut notes) == ["nfspulse: 3 notes were not shown here, because this output was not read fast enough\n", "note 6\n"]
+        notes.note("note 8")
+        assert all_of(mut notes) == [GAP_OF_1, "note 8\n"]
+        // No gap, no line about one.
+        notes.note("note 9")
+        assert all_of(mut notes) == ["note 9\n"]
+        notes.close()
+        let report = notes.finish()
+        assert report == Report { end: .Delivered, notes_left_out: 4 }
+    }
+}
+
+test "with room for one text only, the line about the gap goes first and the note that brought it is counted as left out" {
+    provide { std.sys.Stdio.Capture } {
+        let notes = Outbox.held(.Err, 1)
+        notes.note("note 1")
+        notes.note("note 2")
+        assert all_of(mut notes) == ["note 1\n"]
+        notes.note("note 3")
+        assert all_of(mut notes) == [GAP_OF_1]
+        // The third note was left out in its turn, and the reader hears of that too.
+        assert notes.notes_left_out() == 2
+        notes.note("note 4")
+        assert all_of(mut notes) == [GAP_OF_1]
+        assert notes.notes_left_out() == 3
+        notes.close()
+        let _ = notes.finish()
+    }
+}
+
+test "results are never left out: without room they are refused whole, and nothing is counted as a note" {
+    provide { std.sys.Stdio.Capture } {
+        let out = Outbox.held(.Out, 1)
+        assert out.results("the first table\n")
+        // No room: the caller is told, and still has the text.
+        assert !out.results("the second table\n")
+        assert !out.results("the second table\n")
+        assert out.notes_left_out() == 0
+        assert all_of(mut out) == ["the first table\n"]
+        assert out.results("the second table\n")
+        assert all_of(mut out) == ["the second table\n"]
+        out.close()
+        let report = out.finish()
+        assert report == Report { end: .Delivered, notes_left_out: 0 }
+    }
+}
+
+test "the end of a stream tells of a gap the reader has not heard of" {
+    provide { std.sys.Stdio.Capture } {
+        let notes = Outbox.held(.Err, 2)
+        for number in 1..4u64 { notes.note("note $number") }
+        assert notes.take() == .Some("note 1\n")
+        notes.close()
+        // What was queued is still handed out after the end, and the line about the gap last.
+        assert all_of(mut notes) == ["note 2\n", GAP_OF_1]
+        let report = notes.finish()
+        assert report == Report { end: .Delivered, notes_left_out: 1 }
+    }
+}
+
+test "a stream that ends with its queue full tells of its last gap all the same" {
+    // The line about the gap has a place of its own in the queue, which no note and no result
+    // can take. Without it a reader that is behind when the run ends, as it is whenever notes
+    // are being left out, would never hear of the last ones.
+    provide { std.sys.Stdio.Capture } {
+        let notes = Outbox.held(.Err, 2)
+        for number in 1..4u64 { notes.note("note $number") }
+        assert !notes.results("a text that finds no room either\n")
+        notes.close()
+        assert all_of(mut notes) == ["note 1\n", "note 2\n", GAP_OF_1]
+        let report = notes.finish()
+        assert report == Report { end: .Delivered, notes_left_out: 1 }
+    }
+}
+
+test "a stream that cannot be written fails once, and its report says so" {
+    provide { std.sys.Stdio.BrokenPipe } {
+        let out = Outbox.direct(.Out)
+        assert out.results("a table\n")
+        assert out.results("another\n")
+        out.close()
+        let report = out.finish()
+        assert failed_after(report) == .Some(0)
+        assert report.notes_left_out == 0
+    }
+}
+
+test "the sentence about a writer that could not be started names its stream" {
+    let denied = std.sys.io(.Denied, "")
+    assert CannotStart { stream: .Out, cause: denied.clone() }.message() == "cannot start the thread that writes standard output: ${denied.kind.message()}"
+    assert CannotStart { stream: .Err, cause: denied.clone() }.message() == "cannot start the thread that writes standard error: ${denied.kind.message()}"
+}
+
+test "the limits of a stream are a few hundred lines and a few seconds" {
+    // 256 notes of some hundred bytes are some tens of kilobytes for each stream.
+    assert QUEUE_LENGTH == 256
+    // Five seconds for each stream bound the end of a run at ten.
+    assert GRACE_NS == 5_000_000_000
+}
+
+// ---------------------------------------------------------------------------------------------
+// The writer thread
+// ---------------------------------------------------------------------------------------------
+
+// A thread reaches only layers without state and without parameters (`worker_violation`
+// otherwise), so a test cannot hand the writer a standard error that keeps what it is given,
+// or one whose reader stops and comes back. These tests start the real thread over streams
+// that take everything or refuse everything. What a stuck reader does to the program is
+// tested on the program itself, with real pipes: `scripts/output-and-signals.py`.
+
+test "a system that starts no thread is a failure with its reason, and leaves nothing behind" {
+    provide { std.sys.Threads.Denied, std.sys.Stdio.Null } {
+        let opened = try Outbox.open(.Out)
+        match move opened {
+            .Ok(out) => {
+                out.close()
+                let _ = out.finish()
+                assert false
+            },
+            .Err(why) => {
+                assert why.stream == .Out
+                assert why.message().starts_with("cannot start the thread that writes standard output: ")
+            },
+        }
+    }
+}
+
+test "the writer thread takes everything that is queued, and ends when the stream does" {
+    provide { std.sys.Threads.Live, std.sys.Stdio.Null } {
+        let opened = try Outbox.open(.Err)
+        match move opened {
+            .Err(_) => assert false,
+            .Ok(notes) => {
+                // More than the queue holds at once: the writer takes them out as they come. A
+                // note that finds the queue full for a moment is left out and counted, so the
+                // two numbers add up to what was offered whatever the threads' turns were.
+                for number in 0..2_000u64 { notes.note("note $number") }
+                let left_out = notes.notes_left_out()
+                notes.close()
+                // `finish` waits for the writer, which has a reader here.
+                let report = notes.finish()
+                assert report == Report { end: .Delivered, notes_left_out: left_out }
+                assert left_out < 2_000
+            },
+        }
+    }
+}
+
+test "a writer whose stream has gone says so after its first write, and takes the rest out of the queue" {
+    provide { std.sys.Threads.Live, std.sys.Stdio.BrokenPipe } {
+        let opened = try Outbox.open(.Out)
+        match move opened {
+            .Err(_) => assert false,
+            .Ok(out) => {
+                for number in 0..50u64 { assert out.results("table $number\n") }
+                out.close()
+                let report = out.finish()
+                assert failed_after(report) == .Some(0)
+            },
+        }
+    }
+}

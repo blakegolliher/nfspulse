@@ -458,7 +458,8 @@ pub fn RecordTooLarge.message(e: RecordTooLarge) -> str {
 /// a record mark, or return several records at once. Add every read with `extend` or `receive`,
 /// then call `next` until it answers `None`.
 pub struct Assembler {
-    /// Bytes received but not yet consumed. It always starts at a record mark.
+    /// Bytes received. Those from `used` on are not consumed yet, and they start at a record
+    /// mark.
     priv unparsed: std.bytes.Bytes
     /// Data of the fragments already consumed for the record in progress, or the record that
     /// the last call of `next` lent out.
@@ -466,11 +467,16 @@ pub struct Assembler {
     /// Whether `record` holds a record that was lent out, which the next call starts by
     /// dropping.
     priv lent: bool
+    /// How many bytes at the front of `unparsed` are used up already. They are dropped in one
+    /// move when `next` runs out of whole fragments, and not after each fragment: a read can
+    /// hold hundreds of replies, and moving the rest of the buffer for each of them would cost
+    /// the square of what the read holds.
+    priv used: u64
 }
 
 /// An assembler with nothing buffered.
 pub fn Assembler.new() -> Assembler {
-    Assembler { unparsed: std.bytes.Bytes.new(), record: std.bytes.Bytes.new(), lent: false }
+    Assembler { unparsed: std.bytes.Bytes.new(), record: std.bytes.Bytes.new(), lent: false, used: 0 }
 }
 
 /// Forgets everything buffered, for the stream of a new connection. The buffers keep their
@@ -479,6 +485,7 @@ pub fn Assembler.reset(mut a: Assembler) {
     a.unparsed.clear()
     a.record.clear()
     a.lent = false
+    a.used = 0
 }
 
 /// Adds bytes that were received from the connection.
@@ -496,7 +503,7 @@ pub fn Assembler.receive(mut a: Assembler, fd: std.os.Fd, max_bytes: u64) -> u64
 /// Bytes held that are not part of a record lent out: received but not yet consumed, plus the
 /// fragments of the record in progress.
 pub fn Assembler.buffered(a: Assembler) -> u64 {
-    a.unparsed.len() + (if a.lent { 0 } else { a.record.len() })
+    a.unparsed.len() - a.used + (if a.lent { 0 } else { a.record.len() })
 }
 
 /// The next complete record without its record marks, or `None` if more bytes are needed.
@@ -514,8 +521,11 @@ pub fn Assembler.next(mut a: Assembler) -> Option<[u8]> fails { RecordTooLarge }
         a.lent = false
     }
     loop {
-        let mark_reader = std.bytes.Reader.new(a.unparsed.view_of())
-        let .Some(mark) = mark_reader.u32_be() else { return .None }
+        let mark_reader = std.bytes.Reader.new(a.unparsed.view_range(a.used, a.unparsed.len()))
+        let .Some(mark) = mark_reader.u32_be() else {
+            a.drop_used()
+            return .None
+        }
         let is_last_fragment = (mark & LAST_FRAGMENT_FLAG) != 0
         let fragment_length = (mark & FRAGMENT_LENGTH_MASK).to_u64()
 
@@ -527,14 +537,25 @@ pub fn Assembler.next(mut a: Assembler) -> Option<[u8]> fails { RecordTooLarge }
             fail RecordTooLarge { size: record_size }
         }
 
-        let fragment_end = RECORD_MARK_SIZE + fragment_length
-        if a.unparsed.len() < fragment_end { return .None }
-        a.record.push_bytes(a.unparsed.view_range(RECORD_MARK_SIZE, fragment_end))
-        a.unparsed.consume(fragment_end)
+        let fragment_end = a.used + RECORD_MARK_SIZE + fragment_length
+        if a.unparsed.len() < fragment_end {
+            a.drop_used()
+            return .None
+        }
+        a.record.push_bytes(a.unparsed.view_range(a.used + RECORD_MARK_SIZE, fragment_end))
+        a.used = fragment_end
         if is_last_fragment {
             a.lent = true
             return .Some(a.record.view_of())
         }
         continue
     }
+}
+
+/// Drops the bytes that are used up from the front of the buffer. What stays is the beginning
+/// of one fragment at the most.
+priv fn Assembler.drop_used(mut a: Assembler) {
+    if a.used == 0 { return }
+    a.unparsed.consume(a.used)
+    a.used = 0
 }

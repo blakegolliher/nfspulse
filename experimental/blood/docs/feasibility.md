@@ -3,7 +3,8 @@
 Milestone 0 asked whether Blood 0.0.28 can carry nfspulse at all, before any of it was
 built. This document has the findings: the experiments and what they showed, the inventory of
 native packages, and the assessment of Linux as the platform. The experiments themselves are
-in [`experiments/`](../experiments/README.md).
+in [`experiments/`](../experiments/README.md). It is a record of that milestone. Where a later
+phase settled something, a line says so.
 
 **Summary.** Nothing was found that blocks milestones 1 to 5. Two things are open for
 milestone 6: a static binary (not verified) and kernels before 5.11 (a millisecond fallback
@@ -82,7 +83,9 @@ message handed to a task on another thread arrives after a median of 6 microseco
 percentile 0.1 ms).
 
 Structured concurrency works. Milestone 1 does not use it; milestone 2 decides
-([decisions/0008](decisions/0008-concurrency-model.md)).
+([decisions/0008](decisions/0008-concurrency-model.md)). Settled in phases A1 and A2: one
+reactor for the endpoints, and a plain thread behind a bounded channel for each output stream
+([decisions/0015](decisions/0015-output-isolation.md)).
 
 ### JSON (`json_tests.blood`)
 
@@ -102,7 +105,8 @@ No separate experiment: the product's `options.blood` is the evidence. See
 `std.sys.Signals.open([.Int, .Term])` returns a watcher with a descriptor for the poller. The
 experiment registers it, waits, and is sent each signal from outside: both arrive as events,
 and the program then runs its own code and exits with status 0. So the reference's "print
-the summary when interrupted" can be done natively, inside the same wait as the sockets.
+the summary when interrupted" can be done natively, inside the same wait as the sockets. Since
+phase A2 the program does, and watches for SIGHUP too, which the reference also handles.
 
 ### Binding before connecting (`bind.blood`)
 
@@ -184,7 +188,7 @@ Only the standard library, which ships with the compiler. No package, no foreign
 | --- | --- | --- |
 | JSON Lines (M4) | `std.json` | Tried; reproduces the reference's line |
 | Signals (M2, M4) | `std.sys.Signals` | Tried |
-| Non-blocking connect for the handshake probe (M2) | `std.sys.Net.connect_start`, `connect_finish` | Found in the signatures, not tried |
+| Non-blocking connect for the handshake probe (M2) | `std.sys.Net.connect_start`, `connect_finish` | In use: for the RPC connections since phase A1, for the handshakes since phase A2 |
 | Tasks, scopes, channels (M2, if needed) | `std.tasks`, `std.sync.Channel` | Tried |
 | Source port below 1024 (M3) | `std.sys.Net.socket`, `bind`, `connect_fd` | Tried with an unprivileged port |
 | Host name for AUTH_SYS (M3) | `std.sys.Env.hostname()` | Found, not tried |
@@ -215,11 +219,11 @@ compared with what the reference needs:
 | Waiting on sockets with a nanosecond timeout | `epoll_pwait2`, Linux 5.11 and later; millisecond fallback before | **Gap on old kernels** (risk R4). The reference uses `ppoll`, which works everywhere |
 | Non-blocking TCP, `TCP_NODELAY` | Yes; `connect` sets `TCP_NODELAY` | Same |
 | No `SIGPIPE` from a write to a dead connection | `send` passes `MSG_NOSIGNAL` | Same effect |
-| `TCP_USER_TIMEOUT` | Through `std.os.set_option` and the foreign-call service | Possible, with `ffi` in the manifest |
+| `TCP_USER_TIMEOUT` | Through `std.os.set_option` and the foreign-call service | In use since phase A2, with `ffi` in the manifest |
 | A source port below 1024 | `bind` before `connect_fd` | Possible |
-| Signals as events | `signalfd` behind `std.sys.Signals` | Possible, and tidier than a handler thread |
+| Signals as events | `signalfd` behind `std.sys.Signals` | In use since phase A2, and tidier than a handler thread |
 | Name resolution | `std.sys.Dns.resolve`, the C library's resolver | Same resolver as the reference built against glibc; differs from its static musl release |
-| Threads | `std.tasks` pools | Available; not needed so far |
+| Threads | `std.tasks` pools, `std.sys.Thread` | Two plain threads since phase A2, one for each output stream |
 | A static binary that runs on any x86-64 Linux | Dynamic glibc by default; musl target unverified | **Open** (risk R5) |
 | IPv6 | Addresses and sockets exist; the simulation is IPv4 only | Real-socket tests needed (risk R9) |
 

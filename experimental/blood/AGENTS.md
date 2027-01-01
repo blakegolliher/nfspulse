@@ -52,21 +52,34 @@ The program never mounts a filesystem and never sends an NFS procedure that writ
   and where the documents and the compiler disagree, settle it with a minimal test and write
   the finding into `docs/blood-idioms.md`.
 - No FFI and no foreign dependency without a decision record that shows the missing native
-  capability, the alternatives, and a test of the boundary. The product has none today.
+  capability, the alternatives, and a test of the boundary. The product has one foreign call:
+  `setsockopt` for `TCP_USER_TIMEOUT`, in `sockopt.blood`, and nothing else names
+  `std.os.Libc` ([docs/decisions/0009](docs/decisions/0009-tcp-user-timeout.md)).
 - Tests sit beside the code as `*_tests.blood`, in the namespace of the file they test.
 - Order of priorities: correctness, measurement integrity, idiomatic Blood, simplicity,
   testability, performance, maintainability.
 - No unbounded queue or buffer. No allocation hidden in the path between the clock readings of
   a probe. No error swallowed without a sentence saying why that is right.
 - Nothing in the reactor waits but its one wait. An endpoint's step does a bounded amount of
-  work and returns (`SENDS_PER_TURN`, `SLOTS_PER_TURN`, `READ_MAX` in `endpoint.blood`), and
-  a failure of one endpoint never leaves that endpoint. A new step needs a bound and a test
-  of it with a neighbour that must not notice.
+  work and returns (`SENDS_PER_TURN`, `SLOTS_PER_TURN`, `SETTLES_PER_TURN`, `READ_MAX` in
+  `endpoint.blood`, `SLOTS_PER_TURN` in `handshake.blood`), and a failure of one endpoint
+  never leaves that endpoint. A new step needs a bound and a test of it with a neighbour that
+  must not notice. Work that moves or copies in proportion to what is in flight has no bound.
+- The simulated clock stands still while the program computes. A test that is about how much
+  work a turn does must charge the clock for it (`play_at_a_cost` in
+  `reactor_a2_tests.blood`), or it passes whatever the program does.
+- No request is written without a clock reading of its own just before it, and none when its
+  slot is further behind by that reading than the timeout. A slot refused there uses no XID.
 - The reactor's one wait always has a time limit, and it is what paces the loop. Whatever an
-  endpoint can be waiting for (a slot, a deadline, an attempt to connect, and whatever a
-  later phase adds) must show in `Endpoint.wake_ns`; a turn with work ahead and no moment to
-  wait for stops the program (`a_moment_to_wait_for` in `reactor.blood`), because the
-  alternative is a loop that spins in silence.
+  endpoint or its handshake probe can be waiting for (a slot, a deadline, an attempt to
+  connect, and whatever a later phase adds) must show in its `wake_ns`.
+- A fault of the loop itself is `nfspulse.reactor.Failure`, ends the run with status 3, and is
+  never told as lost probes ([docs/decisions/0016](docs/decisions/0016-engine-failure.md)).
+- The thread that probes writes to no stream and waits for no writer. Text goes to an
+  `Outbox`. A note may be left out and is counted; a result may not, and its caller must
+  handle `false`.
+- Nothing that a run keeps may grow with its length, and a sum of times must not be able to
+  overflow.
 - A change to what an endpoint can hold in flight changes `capacity.blood` and
   `scripts/ring-bound-search.py` with it
   ([docs/decisions/0014](docs/decisions/0014-resource-policy.md)).
@@ -106,6 +119,12 @@ The program never mounts a filesystem and never sends an NFS procedure that writ
   a test layer makes it pass. A real host can hold the program up anywhere. Before you
   conclude that something cannot happen, ask whether a stall between two particular lines
   would make it happen, and write the layer that puts one there.
+- `Outbox.direct` and `Outbox.held` are for tests only, as are the functions at the end of
+  `reactor_tests.blood`'s farm section, which exist because a private method is for its file
+  alone and `reactor_a2_tests.blood` needs them.
+- What threads, pipes and real signals do is not simulated. It is tested on the built program
+  by `scripts/output-and-signals.py`; a change to `outbox.blood` or to how a run ends needs
+  that script as well as the package's tests.
 - After a change, run `scripts/mutation-check.py` for the files you touched. A defect that
   survives is a missing test. A defect whose verdict is `HUNG` was caught by a time limit
   and not by a test, and counts as not caught.
@@ -124,23 +143,34 @@ scripts/compare-cli.py
 scripts/compare-probe.py           # it compares times; add --strict on an idle machine
 scripts/compare-probe.py --self-test
 scripts/ring-bound-search.py       # the ledger's size limit, over every placement of stalls
+scripts/output-and-signals.py      # the program with readers that stop, are slow or gone, and real signals
 scripts/mutation-check.py [NAME]   # all planted defects, or those in files matching NAME
 scripts/mutation-check.py --named TEXT   # the planted defects whose name contains TEXT
-scripts/validate.sh                # everything above except the mutation check
+scripts/validate.sh                # the correctness suite: everything above except the mutation check
+scripts/validate-performance.sh    # the strict timing suite, for a host with four processors that does nothing else
+scripts/soak.py --minutes 60       # an hour without an end: memory, open files, threads, every slot
+scripts/platform-check.sh          # build and test in containers of the three systems of the beta (podman)
+scripts/user-timeout-behaviour.py  # a server that vanishes behind a firewall rule on loopback (root)
 scripts/measure-reactor.py         # many servers on loopback: slots checked, lateness, CPU, memory
 scripts/measure-reactor.py --pin   # the same with a processor for the client alone
 scripts/measure-reactor.py --split K   # each program as K processes that share out the endpoints
 ```
 
+There are two suites. The correctness suite must pass on any machine, however busy. The
+performance suite keeps the strict limits, such as 5 ms for a quick reply, and says PENDING on
+a host that cannot decide them: fewer than four processors, or other work. Pending is not
+passed, and a limit is not changed because a busy machine missed it.
+
 The measurements say something only on a machine that does nothing else, and the script
 marks the runs during which other programs took processor time. Do not run tests, builds
-or the mutation check beside it.
+or the mutation check beside it, nor beside the soak.
 
 `blood` must be on the path: `export PATH="$HOME/.blood/bin:$PATH"`.
 
 ## At the end of a phase
 
-Run all Blood tests, the Rust baseline tests, the comparisons and the whole mutation check.
+Run all Blood tests, the Rust baseline tests, the comparisons, the whole mutation check and a
+soak of an hour, on sources that do not change any more.
 Record the exact commands and their results in `docs/validation-<phase>.md`, with what
 failed and what was not run. Bring `docs/compatibility.md`, `docs/risk-register.md` and
 `docs/milestones.md` up to date. Read the whole diff for changes that do not belong, and

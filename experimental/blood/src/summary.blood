@@ -1,11 +1,13 @@
-/// The summary that a counted run prints.
+/// The summary that a run prints when it ends, and the counting behind it.
 ///
-/// Every endpoint has a table, as in the reference, and so far each table has one row, for the
-/// NULL probes. The row has the columns of the reference's summary in the same widths, so the
-/// two can be read by the same eye and the same script. The handshake row and the layers come
-/// with phase A2, the GETATTR row with phase B1 and the reference's latency histograms with
-/// phase B2. Until then the percentiles here are exact: each is the value at its rank among
-/// the answered probes, where the reference reads them off a histogram.
+/// Every endpoint has a table, as in the reference: a row for its handshake probes, a row for
+/// its NULL probes, and a line that divides the latency into layers. The text is the
+/// reference's, character for character (`src/output.rs`), so the two can be read by the same
+/// eye and the same script. The GETATTR row and the metadata layer come with phase B1.
+///
+/// What a run keeps of its samples is a `Tally` for each kind of probe of each endpoint: four
+/// counts, the two extremes, and a histogram of the latencies (`nfspulse.histogram`). None of
+/// it grows with the length of the run, so a run without end is summarised like a short one.
 namespace nfspulse.summary
 
 /// Text for a figure that does not exist, such as a latency when no probe was answered.
@@ -22,9 +24,14 @@ priv const LATENCY_WIDTH: u64 = 10
 
 /// Fewest answered probes for which the 99.9th percentile is shown. Below that, the slowest
 /// 0.1% is fewer than ten probes, and a figure built on so few says little.
-priv const MIN_ANSWERS_FOR_P999: u64 = 10000
+pub const MIN_ANSWERS_FOR_P999: u64 = 10000
 
-/// What the probes of one kind came to.
+/// What the probes of one kind came to, so far or in the end.
+///
+/// Latency figures cover answered probes only. Lost probes and error replies are counted next
+/// to them and never enter a latency figure, because a lost probe has no latency: recording it
+/// as zero would make an outage look fast, and recording it as the timeout would invent a
+/// measurement.
 pub struct Tally {
     /// Number of probes that have an outcome.
     probes: u64
@@ -35,56 +42,67 @@ pub struct Tally {
     /// Number of probes sent more than a millisecond behind their schedule, or not sent at all
     /// because the client was too far behind.
     late_sends: u64
-    /// The latencies of the answered probes in nanoseconds, in rising order.
-    priv latencies: Vec<u64>
+    /// The histogram rounds, so the exact extremes are kept as well.
+    priv fastest: Option<u64>
+    priv slowest: Option<u64>
+    /// The latencies of the answered probes in nanoseconds.
+    priv latencies: nfspulse.histogram.Histogram
 }
 
-/// The outcomes of one kind of probe while the run lasts: what becomes a `Tally` at its end.
-///
-/// A run hands over each sample as it arrives and keeps none. What stays is four counts and
-/// one number for each answered probe, its latency, which the percentiles need until the
-/// histograms of phase B2.
-pub struct Counting {
-    priv probes: u64
-    priv lost: u64
-    priv error_replies: u64
-    priv late_sends: u64
-    /// The latencies of the answered probes in the order they arrived.
-    priv latencies: Vec<u64>
-}
-
-pub fn Counting.new() -> Counting {
-    Counting { probes: 0, lost: 0, error_replies: 0, late_sends: 0, latencies: [] }
-}
-
-/// Counts one sample.
-pub fn Counting.record(mut c: Counting, sample: nfspulse.prober.Sample) {
-    c.probes += 1
-    if sample.sent_late { c.late_sends += 1 }
-    match sample.outcome {
-        .Answered { latency_ns } => c.latencies.push(latency_ns),
-        .Lost => c.lost += 1,
-        .ErrorReply { .. } => c.error_replies += 1,
+/// Nothing counted yet, for probes that are lost after `timeout_ns`. No answered probe has a
+/// latency above the timeout, so the timeout bounds the histogram.
+pub fn Tally.new(timeout_ns: u64) -> Tally {
+    Tally {
+        probes: 0,
+        lost: 0,
+        error_replies: 0,
+        late_sends: 0,
+        fastest: .None,
+        slowest: .None,
+        latencies: nfspulse.histogram.Histogram.up_to(timeout_ns),
     }
 }
 
-/// Number of samples counted so far.
-pub fn Counting.probes(c: Counting) -> u64 {
-    c.probes
+/// Counts one RPC probe.
+pub fn Tally.record(mut t: Tally, sample: nfspulse.prober.Sample) {
+    t.probes += 1
+    if sample.sent_late { t.late_sends += 1 }
+    match sample.outcome {
+        .Answered { latency_ns } => t.record_latency(latency_ns),
+        .Lost => t.lost += 1,
+        .ErrorReply { .. } => t.error_replies += 1,
+    }
 }
 
-/// What the samples came to.
-pub fn Counting.tally(move c: Counting) -> Tally {
-    let Counting { probes, lost, error_replies, late_sends, latencies } = move c
-    latencies.sort()
-    Tally { probes, lost, error_replies, late_sends, latencies }
+/// Counts one handshake. A refusal is an answer of the server's that is no handshake, and
+/// counts where the error replies of the RPC probes do, as in the reference.
+pub fn Tally.record_handshake(mut t: Tally, sample: nfspulse.handshake.Sample) {
+    t.probes += 1
+    if sample.sent_late { t.late_sends += 1 }
+    match sample.outcome {
+        .Answered { latency_ns } => t.record_latency(latency_ns),
+        .Lost => t.lost += 1,
+        .Refused => t.error_replies += 1,
+    }
 }
 
-/// Counts the outcomes in `samples`.
-pub fn Tally.of(samples: [nfspulse.prober.Sample]) -> Tally {
-    let counting = Counting.new()
-    for sample in samples { counting.record(sample) }
-    counting.tally()
+priv fn Tally.record_latency(mut t: Tally, latency_ns: u64) {
+    t.latencies.record(latency_ns)
+    t.fastest = match t.fastest {
+        .Some(fastest) => .Some(std.num.min(fastest, latency_ns)),
+        .None => .Some(latency_ns),
+    }
+    t.slowest = match t.slowest {
+        .Some(slowest) => .Some(std.num.max(slowest, latency_ns)),
+        .None => .Some(latency_ns),
+    }
+}
+
+/// Counts the outcomes in `samples`, for probes that are lost after `timeout_ns`.
+pub fn Tally.of(samples: [nfspulse.prober.Sample], timeout_ns: u64) -> Tally {
+    let tally = Tally.new(timeout_ns)
+    for sample in samples { tally.record(sample) }
+    tally
 }
 
 /// Number of probes answered within the timeout.
@@ -94,37 +112,88 @@ pub fn Tally.answered(t: Tally) -> u64 {
 
 /// The lowest latency, or `None` if no probe was answered.
 pub fn Tally.fastest(t: Tally) -> Option<u64> {
-    if t.latencies.len() == 0 { return .None }
-    .Some(t.latencies[0])
+    t.fastest
 }
 
 /// The highest latency, or `None` if no probe was answered.
 pub fn Tally.slowest(t: Tally) -> Option<u64> {
-    if t.latencies.len() == 0 { return .None }
-    .Some(t.latencies[t.latencies.len() - 1])
+    t.slowest
+}
+
+/// Bytes of memory that the latencies take at this moment.
+pub fn Tally.bytes(t: Tally) -> u64 {
+    t.latencies.bytes()
 }
 
 /// The latency that `per_mille` thousandths of the answered probes did not exceed, by the
-/// nearest-rank rule: the value at rank `ceil(n * per_mille / 1000)`, counted from one. With
-/// two values the median is the lower one. `None` if no probe was answered.
+/// nearest-rank rule: the smallest latency such that at least that share of the latencies is
+/// no larger. It is a latency that was really observed, to within the histogram's precision
+/// of a thousandth, and never an average of two. `None` if no probe was answered.
 pub fn Tally.percentile(t: Tally, per_mille: u64) -> Option<u64>
     requires per_mille <= 1000
 {
-    let count = t.latencies.len()
-    if count == 0 { return .None }
-    let rank = (count * per_mille + 999) / 1000
-    .Some(t.latencies[if rank == 0 { 0 } else { rank - 1 }])
+    let .Some(slowest) = t.slowest else { return .None }
+    // The histogram gives the upper edge of the bucket a value fell in, which for the last
+    // bucket can lie just above the true maximum.
+    .Some(std.num.min(t.latencies.value_at(per_mille), slowest))
 }
 
-/// A latency in milliseconds with three decimals, rounded to the nearest microsecond with a
-/// half rounded up, or "n/a".
+/// The median latency, or `None` if no probe was answered.
+pub fn Tally.median(t: Tally) -> Option<u64> {
+    t.percentile(500)
+}
+
+/// An estimate of where the latency of an endpoint goes.
+///
+/// The probes reach successively deeper into the server. A handshake is answered by the
+/// server's kernel, so it costs a network round trip and little else. A NULL call also passes
+/// through the server's RPC layer. A layer is what one probe takes beyond the probe before it,
+/// by their medians. These are estimates: each is a difference between the medians of separate
+/// probes sent at different moments, and the handshake travels on a connection of its own.
+///
+/// A layer is `None` when a probe it rests on has no median. It is never reported as zero in
+/// that case, because that would show a measurement that was not made.
+@derive(Copy, Eq, Show)
+pub struct Layers {
+    /// Time in the network: the handshake's median.
+    network: Option<u64>
+    /// Time in the server's RPC layer: what NULL takes beyond the handshake.
+    rpc: Option<u64>
+}
+
+/// Divides the latency into layers, from the medians of the handshake and of NULL.
+///
+/// The upper edge of the network layer is the handshake's median, but never above NULL's:
+/// noise can put the median of the shallower probe above that of the deeper one, and the
+/// layer between them would come out negative.
+pub fn layers_of(handshake_ns: Option<u64>, null_ns: Option<u64>) -> Layers {
+    let network: Option<u64> = match handshake_ns {
+        .None => .None,
+        .Some(handshake) => match null_ns {
+            .Some(null) => .Some(std.num.min(handshake, null)),
+            .None => .Some(handshake),
+        },
+    }
+    let rpc: Option<u64> = match network {
+        .None => .None,
+        .Some(bottom) => match null_ns {
+            .Some(top) => .Some(top.saturating_sub(bottom)),
+            .None => .None,
+        },
+    }
+    Layers { network, rpc }
+}
+
+/// A latency in milliseconds with three decimals, or "n/a".
+///
+/// The reference formats the latency as a floating-point number of milliseconds, and so does
+/// this, with the same steps: seconds as a `f64`, times a thousand, rounded to three decimals.
+/// A latency that ends in half a microsecond is rounded up or down by what the floating-point
+/// number nearest to it happens to be, and the two programs agree on that too.
 pub fn milliseconds(latency_ns: Option<u64>) -> str {
     let .Some(ns) = latency_ns else { return NOT_AVAILABLE }
-    let microseconds = (ns + 500) / 1000
-    let whole = microseconds / 1000
-    let thousandths = microseconds % 1000
-    let zeros = if thousandths < 10 { "00" } else if thousandths < 100 { "0" } else { "" }
-    "$whole.$zeros$thousandths"
+    let seconds = (ns / 1_000_000_000).to_f64() + (ns % 1_000_000_000).to_f64() / 1_000_000_000.0
+    std.text.fmt_f64_fixed_ties_even(seconds * 1000.0, 3)
 }
 
 /// `text` moved to the right edge of a column `width` cells wide. Longer text is printed in
@@ -159,10 +228,17 @@ pub fn row(name: str, t: Tally) -> str {
     line
 }
 
+/// The line that divides an endpoint's latency into layers.
+pub fn layers_row(layers: Layers) -> str {
+    "  ${left("layers", LABEL_WIDTH)}network ${milliseconds(layers.network)}   rpc ${milliseconds(layers.rpc)}"
+}
+
 /// One endpoint's part of the summary.
 pub struct Part {
     /// The text that identifies the endpoint to the user.
     label: str
+    /// What its handshake probes came to.
+    handshake: Tally
     /// What its NULL probes came to.
     null: Tally
 }
@@ -172,22 +248,22 @@ pub struct Part {
 pub fn render(interval_ms: u64, timeout_ms: u64, parts: [Part]) -> str {
     let text = std.text.Builder.new()
     text.push_line("nfspulse summary: NFSv3 over TCP, interval $interval_ms ms, timeout $timeout_ms ms")
-    text.push_line("Experimental Blood build, phase A1: NULL probes, one connection for each endpoint.")
     for part in parts {
         text.push_line("")
         text.push_line(part.label)
         text.push_line(heading())
+        text.push_line(row("handshake", part.handshake))
         text.push_line(row("null", part.null))
+        text.push_line(layers_row(layers_of(part.handshake.median(), part.null.median())))
     }
     text.push_line("")
-    // What the figures mean, in lines that fit a terminal of 80 columns. The first four are
-    // the reference's. The reference's last three explain the layers, which this build does
-    // not show yet.
+    // What the figures mean, in the reference's lines, which fit a terminal of 80 columns.
     text.push_line("Latencies are in milliseconds and cover answered probes only.")
     text.push_line("'late' counts probes sent more than 1 ms behind schedule, which means the")
     text.push_line("client was short of CPU. A probe further behind than the timeout is not")
     text.push_line("sent: it counts as lost and as late.")
-    text.push_line("This build has no handshake probe yet, so it shows no layers. Its")
-    text.push_line("percentiles are exact, where the reference reads them off a histogram.")
+    text.push_line("Layers are estimates: network is the handshake's median (p50), rpc is what")
+    text.push_line("the null median adds to it, and metadata is what the getattr median adds to")
+    text.push_line("that.")
     text.finish()
 }

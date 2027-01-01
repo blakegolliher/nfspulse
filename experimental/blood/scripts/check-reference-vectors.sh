@@ -1,19 +1,29 @@
 #!/usr/bin/env bash
-# Fails if src/reference_vectors_tests.blood is not what the reference's RPC code writes today.
+# Fails if a generated test file is not what the reference's code writes today:
 #
-# The file is generated (harness/src/bin/refvectors.rs). It is kept in the repository so that
-# the Blood tests run without a Rust toolchain; this script is what keeps it honest.
+#   src/reference_vectors_tests.blood    from the reference's RPC code   (harness/src/bin/refvectors.rs)
+#   src/statistics_vectors_tests.blood   from its statistics and output  (harness/src/bin/statvectors.rs)
+#
+# The files are kept in the repository so that the Blood tests run without a Rust toolchain;
+# this script is what keeps them honest.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [[ ! -x harness/target/release/refvectors ]]; then
-    echo "harness/target/release/refvectors is not there; run scripts/build-reference.sh first" >&2
-    exit 1
-fi
-if harness/target/release/refvectors | cmp -s - src/reference_vectors_tests.blood; then
-    echo "src/reference_vectors_tests.blood is current"
-else
-    echo "src/reference_vectors_tests.blood differs from what the reference writes; regenerate it:" >&2
-    echo "  harness/target/release/refvectors > src/reference_vectors_tests.blood" >&2
-    exit 1
-fi
+status=0
+check() {
+    local program="$1" file="$2"
+    if [[ ! -x "harness/target/release/$program" ]]; then
+        echo "harness/target/release/$program is not there; run scripts/build-reference.sh first" >&2
+        exit 1
+    fi
+    if "harness/target/release/$program" | cmp -s - "$file"; then
+        echo "$file is current"
+    else
+        echo "$file differs from what the reference writes; regenerate it:" >&2
+        echo "  harness/target/release/$program > $file" >&2
+        status=1
+    fi
+}
+check refvectors src/reference_vectors_tests.blood
+check statvectors src/statistics_vectors_tests.blood
+exit "$status"

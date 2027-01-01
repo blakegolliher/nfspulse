@@ -1,0 +1,167 @@
+/// Tests of `nfspulse.histogram`. The expected figures are worked out by hand from the rule of
+/// the buckets: every value below 2048 has its own, and from there each power of two has 1024
+/// of equal width. That the percentiles are the reference's is shown by
+/// `statistics_vectors_tests.blood`, against the reference's own code.
+namespace nfspulse.histogram
+
+test "values below 2048 have a bucket each, and from there a bucket is 2 wide, then 4, and so on" {
+    for value in [0u64, 1, 2, 1_000, 2_046, 2_047] {
+        assert index_of(value) == value
+        assert lowest_equal(value) == value
+        assert highest_equal(value) == value
+    }
+    // 2048 and 2049 share a bucket, 4094 and 4095 the last of that width.
+    assert index_of(2_048) == 2_048
+    assert index_of(2_049) == 2_048
+    assert index_of(2_050) == 2_049
+    assert index_of(4_095) == 3_071
+    assert lowest_equal(2_049) == 2_048
+    assert highest_equal(2_048) == 2_049
+    assert highest_equal(4_094) == 4_095
+    // From 4096 on four values share one.
+    assert index_of(4_096) == 3_072
+    assert index_of(4_099) == 3_072
+    assert index_of(4_100) == 3_073
+    assert lowest_equal(4_099) == 4_096
+    assert highest_equal(4_096) == 4_099
+    // A latency of 50 ms lies where a bucket is 32,768 ns wide: 2^25 <= 50,000,000 < 2^26,
+    // and 2^25 / 1024 = 32,768. Its bucket begins at 1525 * 32,768.
+    assert lowest_equal(50_000_000) == 49_971_200
+    assert highest_equal(50_000_000) == 50_003_967
+    // The default timeout, 2 s, where a bucket is 2^20 ns wide.
+    assert lowest_equal(2_000_000_000) == 1_999_634_432
+    assert highest_equal(2_000_000_000) == 2_000_683_007
+}
+
+test "the buckets are numbered in the order of their values, and a bucket's number gives back its lowest value" {
+    let previous = 0u64
+    for index in 1..(12 * 1024) {
+        let value = value_of(index)
+        assert value > previous
+        assert index_of(value) == index
+        assert lowest_equal(value) == value
+        // The bucket ends where the next begins.
+        assert highest_equal(value) + 1 == value_of(index + 1)
+        assert index_of(highest_equal(value)) == index
+        previous = value
+    }
+}
+
+test "no bucket is wider than a 1024th of its values" (seed: u64, mut random: std.Tape) {
+    let value = random.pick(1 << (1 + random.pick(62)))
+    let low = lowest_equal(value)
+    let high = highest_equal(value)
+    assert low <= value
+    assert value <= high
+    assert index_of(low) == index_of(value)
+    assert index_of(high) == index_of(value)
+    // Three significant digits: the width is at most a thousandth of the value, and one for
+    // the values that have a bucket each.
+    assert high - low <= value / 1024
+    assert value_of(index_of(value)) == low
+}
+
+test "a histogram has the pieces that reach its highest value, and no fewer than two" {
+    // One piece for the values below 1024, one for those below 2048, and one for each power
+    // of two from there to the one that holds the highest value.
+    assert pieces_for(2) == 2
+    assert pieces_for(2_047) == 2
+    assert pieces_for(2_048) == 3
+    assert pieces_for(4_095) == 3
+    assert pieces_for(4_096) == 4
+    // The shortest timeout, a millisecond: 2^19 < 1,000,000 < 2^20, which is nine powers of
+    // two above 2^11.
+    assert pieces_for(1_000_000) == 11
+    // The default timeout, 2 s: 2^30 < 2,000,000,000 < 2^31.
+    assert pieces_for(2_000_000_000) == 22
+    // The longest, 60 s: 2^35 < 60,000,000,000 < 2^36.
+    assert pieces_for(60_000_000_000) == 27
+    assert pieces_for(std.u64.MAX) == 55
+    assert Histogram.up_to(0).pieces.len() == 2
+    assert Histogram.up_to(2_000_000_000).pieces.len() == 22
+}
+
+test "a piece is allocated when a value first falls into it, and the whole never exceeds what most_bytes says" {
+    let h = Histogram.up_to(2_000_000_000)
+    let empty = h.bytes()
+    // Nothing but the tables that name and count the 22 pieces.
+    assert empty == 22 * (std.mem.size_of<Vec<u64>>() + 8)
+    assert empty < 1024
+    // Latencies of one server: 300 to 340 microseconds lie within one power of two.
+    for n in 0..10_000u64 { h.record(300_000 + (n * 7) % 40_000) }
+    assert h.bytes() == empty + 8 * 1024
+    assert h.len() == 10_000
+    // An outlier of 40 ms takes a second piece, and a thousand more of them no third.
+    for _ in 0..1_000u64 { h.record(40_000_000) }
+    assert h.bytes() == empty + 2 * 8 * 1024
+    // Every piece in use: a value in each power of two up to the timeout.
+    let value = 1u64
+    loop {
+        if value > 2_000_000_000 { break }
+        h.record(value)
+        value = value * 2
+        continue
+    }
+    h.record(0)
+    assert h.bytes() == most_bytes(2_000_000_000)
+    assert most_bytes(2_000_000_000) == 22 * (8 * 1024 + std.mem.size_of<Vec<u64>>() + 8)
+    // 177 KiB at the default timeout and 217 KiB at the longest.
+    assert most_bytes(2_000_000_000) < 178 * 1024
+    assert most_bytes(60_000_000_000) < 218 * 1024
+    // Whatever is counted from here on, it takes no more.
+    for n in 0..5_000u64 { h.record(n * 399_983) }
+    assert h.bytes() == most_bytes(2_000_000_000)
+}
+
+test "the value at a share of the counts is the upper edge of the bucket at that rank" {
+    let h = Histogram.up_to(2_000_000_000)
+    assert h.value_at(500) == 0
+    // 1 ms to 100 ms, out of order.
+    for n in 0..100u64 { h.record((1 + (n * 37) % 100) * 1_000_000) }
+    // Rank 50 of 100 is 50 ms, whose bucket ends at 50,003,967.
+    assert h.value_at(500) == 50_003_967
+    // Rank 90 is 90 ms and rank 99 is 99 ms: 2^26 <= both < 2^27, buckets 65,536 wide.
+    assert h.value_at(900) == 90_046_463
+    assert h.value_at(990) == 99_024_895
+    // ceil(100 * 0.999) = 100: the highest, 100 ms.
+    assert h.value_at(999) == 100_007_935
+    assert h.value_at(1000) == 100_007_935
+    // The lowest, by the lower edge of its bucket: 1 ms, where a bucket is 512 wide.
+    assert h.value_at(0) == 999_936
+}
+
+test "the value at a share is in the bucket of the value a sorted list has at that rank" (seed: u64, mut random: std.Tape) {
+    let highest = 1 + random.pick(3_000_000_000)
+    let h = Histogram.up_to(highest)
+    let values: Vec<u64> = []
+    let count = 1 + random.pick(300)
+    for _ in 0..count {
+        // Within the histogram's reach, and crowded toward the low end.
+        let value = random.pick(highest + 1) >> random.pick(24)
+        values.push(value)
+        h.record(value)
+    }
+    values.sort()
+    for per_mille in [1u64, 250, 500, 900, 990, 999, 1000] {
+        // The rank by whole numbers: the smallest rank that covers the share.
+        let rank = std.num.max((count * per_mille + 999) / 1000, 1)
+        let exact = values[rank - 1]
+        assert h.value_at(per_mille) == highest_equal(exact)
+    }
+}
+
+test "a value beyond the buckets is counted as the highest value the histogram was made for" {
+    // A histogram to 1 ms has buckets to 2^20 - 1. A value past them cannot come up in a run,
+    // where no latency is above the timeout; it is counted all the same, as the timeout.
+    let h = Histogram.up_to(1_000_000)
+    h.record(1_048_575)
+    assert h.value_at(1000) == 1_048_575
+    h.record(1_048_576)
+    h.record(5_000_000_000)
+    h.record(std.u64.MAX)
+    assert h.len() == 4
+    // Three of the four are in the bucket of 1,000,000, which is 512 wide.
+    assert h.value_at(500) == highest_equal(1_000_000)
+    assert h.value_at(750) == highest_equal(1_000_000)
+    assert h.value_at(1000) == 1_048_575
+}

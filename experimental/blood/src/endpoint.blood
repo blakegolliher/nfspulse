@@ -2,14 +2,30 @@
 ///
 /// An `Endpoint` is a state machine that never waits. The reactor (`nfspulse.reactor`) owns the
 /// one poller of the run and calls each endpoint in turn: `tend` the connection, `send_due`
-/// probes, `expire` the overdue ones, and after the wait `ready` and `digest` for the endpoints
-/// whose sockets have something. Every step is bounded, so one endpoint cannot keep the others
-/// waiting, and nothing that one endpoint does touches the state of another: each has its own
-/// timetable, socket, record assembler, ledger of calls in flight, deadlines, XIDs and counters.
+/// probes, `settle` the calls that are over, and after the wait `ready` and `digest` for the
+/// endpoints whose sockets have something. Nothing that one endpoint does touches the state of
+/// another: each has its own timetable, socket, record assembler, ledger of calls in flight,
+/// deadlines, XIDs and counters.
 ///
-/// The rules of measurement are those of the single-endpoint prober of milestone 1, unchanged:
+/// Every step does a bounded amount of work, so that one endpoint cannot keep the others
+/// waiting, however far behind it is and whatever its server does:
+///
+/// | Step | The most it does in one turn |
+/// | --- | --- |
+/// | `tend` | starts one attempt to connect, or gives one up |
+/// | `send_due` | takes `SLOTS_PER_TURN` slots from the timetable and writes `SENDS_PER_TURN` requests |
+/// | `settle` | gives up `SETTLES_PER_TURN` calls, or gives back as many chunks of seats |
+/// | `ready` | reads once, `READ_MAX` bytes |
+/// | `digest` | handles the replies of that one read: 585, since a reply is 28 bytes or more |
+///
+/// What a turn leaves undone is there for the next one, which follows without a wait: the
+/// endpoint then names the present as the moment it is waiting for (`wake_ns`).
+///
+/// The rules of measurement are those of the single-endpoint prober of milestone 1:
 ///
 /// * A probe leaves at its scheduled time whatever became of the probes before it.
+/// * A request is never written once its slot is further behind than the timeout: the clock is
+///   read just before each write, and a slot that has grown that old by then is lost, and late.
 /// * A latency runs from just before the request is written to just after the read that
 ///   completed its reply. Every record that one read completes ends at that read.
 /// * A probe without a reply at its deadline is lost, and so is one whose reply is read after
@@ -42,6 +58,15 @@ pub const SENDS_PER_TURN: u64 = 4
 /// so the limit is higher than `SENDS_PER_TURN`, but there is one.
 pub const SLOTS_PER_TURN: u64 = 256
 
+/// Most calls one endpoint gives up in one turn, because their deadline has come or their
+/// connection is gone. A client that was stopped for longer than the timeout finds every call
+/// in flight overdue at once, and a connection that ends takes every call in flight with it:
+/// tens of thousands, with a short interval and a long timeout. They cost no system call, so
+/// the limit is higher than `SENDS_PER_TURN`. It must be: a turn may put `SENDS_PER_TURN`
+/// calls into the ledger, and takes out more than that whenever it leaves some for later,
+/// which is why the limit on the ledger's size holds (`nfspulse.flights`).
+pub const SETTLES_PER_TURN: u64 = 256
+
 /// Most bytes taken from a socket in one read, and so in one turn. A reply to a probe is under
 /// 200 bytes, so this holds every reply that can be waiting after a turn on time. What does not
 /// fit stays in the socket and is reported ready again at the next wait.
@@ -50,13 +75,19 @@ pub const READ_MAX: u64 = 16384
 /// Something that happened at an endpoint.
 @derive(Eq, Show)
 pub enum What {
-    /// A probe has its outcome.
-    Probe { sample: nfspulse.prober.Sample }
+    /// A probe has its outcome. `xid` is the transaction identifier that its request carried,
+    /// or `None` if no request was written for its slot. It says which call on the wire was
+    /// this slot's, which a sample does not: a slot that is not written uses no identifier, so
+    /// the identifiers do not count up with the slots.
+    Probe { sample: nfspulse.prober.Sample, xid: Option<nfspulse.rpc.Xid> }
+    /// A handshake has its outcome; see `nfspulse.handshake`.
+    Handshake { sample: nfspulse.handshake.Sample }
     /// A connection is up.
     Connected
-    /// The connection was lost. Every call in flight on it has been reported as lost before
-    /// this. `retry_in_ns` is the wait before the first attempt to reconnect, or `None` if
-    /// there will be none.
+    /// The connection was lost. Every call in flight on it is lost, and is reported so in the
+    /// turns that follow, `SETTLES_PER_TURN` at a time, before anything else becomes of the
+    /// endpoint's probes. `retry_in_ns` is the wait before the first attempt to reconnect, or
+    /// `None` if there will be none.
     Disconnected { why: nfspulse.prober.LinkLoss, retry_in_ns: Option<u64> }
     /// An attempt to connect failed. `retry_in_ns` is the wait before the next one, or `None`
     /// if none is planned yet.
@@ -75,7 +106,7 @@ pub struct Event {
 pub struct Counters {
     /// Requests written in full.
     sent: u64
-    /// Sum over those requests of the time from the slot to the write.
+    /// Sum over those requests of the time from the slot to the write (`add_lateness`).
     behind_total_ns: u64
     /// The longest time from a slot to its write.
     behind_most_ns: u64
@@ -89,17 +120,56 @@ pub struct Counters {
     reads: u64
     /// Replies that no call in flight was waiting for.
     stray_replies: u64
+    /// Slots that were not written because they had grown older than the timeout between the
+    /// clock reading that found them due and their turn to be written. Each is a lost probe and
+    /// a late send.
+    stale_slots: u64
+    /// Turns in which the endpoint had more requests to write than `SENDS_PER_TURN`.
+    sends_cut: u64
+    /// Turns in which it had more slots to take than `SLOTS_PER_TURN`.
+    slots_cut: u64
+    /// Turns in which it had more calls to give up than `SETTLES_PER_TURN`.
+    settles_cut: u64
+    /// Reads that returned `READ_MAX` bytes, so that more may have been waiting.
+    reads_cut: u64
+    /// Times the socket was reported ready again while a read of the same turn was still to
+    /// be handled. Nothing is read then.
+    repeated_events: u64
 }
 
-/// The poller's name for the socket of endpoint `index` in its connection number `generation`.
+/// The sum of latenesses `total_ns` with one more. It stops at the highest value there is: a
+/// client that is a minute late with each of a thousand requests a second would get there in
+/// three and a half days, and an addition that overflows ends the program.
+pub fn add_lateness(total_ns: u64, behind_ns: u64) -> u64 {
+    total_ns.saturating_add(behind_ns)
+}
+
+/// What a socket of an endpoint is for.
+@derive(Copy, Eq, Show)
+pub enum Purpose {
+    /// The connection that carries the RPC probes.
+    Rpc
+    /// The socket of one handshake probe (`nfspulse.handshake`).
+    Handshake
+}
+
+/// The poller's name for a socket of endpoint `index`: what it is for, and the number
+/// `generation` that its owner gave it.
 ///
 /// An event carries the token its socket was registered with. A socket that is closed takes
 /// its generation with it, so an event that was reported for it is recognised as stale, even
-/// if the operating system has given the same descriptor number to the socket that replaced it.
-pub fn token_of(index: u64, generation: u32) -> std.sys.Token
+/// if the operating system has given the same descriptor number to the socket that replaced
+/// it. The purpose keeps the handshake sockets and the RPC connections apart, so that a report
+/// for one is never taken for the other.
+pub fn token_of(index: u64, purpose: Purpose, generation: u32) -> std.sys.Token
     requires index < 0x8000_0000
+    requires generation < 0x8000_0000
 {
-    std.sys.Token { raw: (index << 32) | generation.to_u64() }
+    let kind = match purpose {
+        .Rpc => 0u64,
+        .Handshake => 0x8000_0000u64,
+    }
+    std.sys.Token { raw: (index << 32) | kind | generation.to_u64() }
 }
 
 /// The endpoint a token names.
@@ -107,9 +177,32 @@ pub fn index_of(token: std.sys.Token) -> u64 {
     token.raw >> 32
 }
 
-/// The connection number a token names.
+/// What the socket that a token names is for.
+pub fn purpose_of(token: std.sys.Token) -> Purpose {
+    if token.raw & 0x8000_0000 == 0 { .Rpc } else { .Handshake }
+}
+
+/// The generation a token names.
 pub fn generation_of(token: std.sys.Token) -> u32 {
-    (token.raw & 0xffff_ffff).to_u32()
+    (token.raw & 0x7fff_ffff).to_u32()
+}
+
+/// The generation after `generation`. There are 2^31 of them, and after the last comes the
+/// first again.
+pub fn next_generation(generation: u32) -> u32 {
+    (generation + 1) & 0x7fff_ffff
+}
+
+/// What an endpoint made of a report that its socket is ready.
+@derive(Copy, Eq, Show)
+pub enum Heard {
+    /// The report was for a socket that the endpoint has closed since. Nothing was done.
+    Stale
+    /// The socket is the endpoint's, and there was nothing to do: no bytes after all, or a
+    /// read of this turn that is still to be handled.
+    Nothing
+    /// Bytes were read, an attempt to connect ended, or the connection did.
+    Something
 }
 
 /// The connection of an endpoint.
@@ -207,6 +300,12 @@ pub fn Endpoint.new(index: u64, address: Option<std.sys.SocketAddr>, timeout_ns:
             failed_attempts: 0,
             reads: 0,
             stray_replies: 0,
+            stale_slots: 0,
+            sends_cut: 0,
+            slots_cut: 0,
+            settles_cut: 0,
+            reads_cut: 0,
+            repeated_events: 0,
         },
     }
 }
@@ -219,6 +318,16 @@ pub fn Endpoint.begin(mut e: Endpoint, timetable: nfspulse.schedule.Timetable, s
     e.schedule = nfspulse.schedule.Schedule.new(timetable, start_ns)
     e.begun = true
     if e.state() == .Down && e.address.is_some() { e.retry_ns = .Some(0) }
+}
+
+/// Where the endpoint connects, if it can.
+pub fn Endpoint.address(e: Endpoint) -> Option<std.sys.SocketAddr> {
+    e.address
+}
+
+/// The time after which a probe of this endpoint is lost.
+pub fn Endpoint.timeout_ns(e: Endpoint) -> u64 {
+    e.timeout_ns
 }
 
 pub fn Endpoint.index(e: Endpoint) -> u64 {
@@ -256,6 +365,11 @@ pub fn Endpoint.ledger_seats(e: Endpoint) -> u64 {
     e.flights.seats()
 }
 
+/// The most seats the ledger ever had at once.
+pub fn Endpoint.most_ledger_seats(e: Endpoint) -> u64 {
+    e.flights.most_seats()
+}
+
 /// Bytes of the reply stream that are held back for a record still incomplete.
 pub fn Endpoint.buffered(e: Endpoint) -> u64 {
     e.assembler.buffered()
@@ -277,15 +391,16 @@ pub fn Endpoint.is_finished(e: Endpoint) -> bool {
 }
 
 /// The earliest moment at which the endpoint has something to do without its socket becoming
-/// ready: a probe to send, a probe to give up, a connection to attempt or an attempt to give
-/// up. `None` if it is waiting for nothing but bytes.
+/// ready: a probe to send, a call to give up, a connection to attempt or an attempt to give
+/// up. It is zero, which is to say at once, while a turn has left work undone. `None` if the
+/// endpoint is waiting for nothing but bytes.
 pub fn Endpoint.wake_ns(e: Endpoint) -> Option<u64> {
     // The rest of a batch is due now.
     if e.batch_ns.is_some() { return .Some(0) }
     let wake_ns = std.u64.MAX
     if e.schedule.next_slot() is .Some(slot) { wake_ns = slot.due_ns }
-    if e.flights.next_deadline() is .Some(deadline_ns) {
-        if deadline_ns < wake_ns { wake_ns = deadline_ns }
+    if e.flights.next_due() is .Some(due_ns) {
+        if due_ns < wake_ns { wake_ns = due_ns }
     }
     match e.timer() {
         .Nothing => {},
@@ -326,7 +441,7 @@ priv fn Endpoint.shut(mut e: Endpoint, mut poller: std.sys.Poller, move fd: std.
     // so that nothing depends on that.
     let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
     std.sys.Net.close_quiet(move fd)
-    e.generation = e.generation.wrapping_add(1)
+    e.generation = next_generation(e.generation)
 }
 
 /// Decides when to try for a connection after a loss or a failed attempt, plans it, and
@@ -364,7 +479,7 @@ priv fn Endpoint.watch(e: Endpoint, mut poller: std.sys.Poller, fd: std.os.Fd)
     fails { nfspulse.prober.LinkLoss }
 {
     std.sys.Net.set_nonblocking(fd, true) catch { cause => fail nfspulse.prober.LinkLoss.Failed { cause } }
-    let token = token_of(e.index, e.generation)
+    let token = token_of(e.index, .Rpc, e.generation)
     std.sys.Poll.register_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Readable)) catch { cause => fail nfspulse.prober.LinkLoss.CannotWait { cause } }
 }
 
@@ -384,7 +499,7 @@ priv fn Endpoint.come_up(mut e: Endpoint, mut poller: std.sys.Poller, move fd: s
 
 /// Starts an attempt to connect, unless the endpoint has a link or nowhere to connect to.
 pub fn Endpoint.dial(mut e: Endpoint, mut poller: std.sys.Poller, mut out: Vec<Event>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
 {
     if e.state() != .Down { return }
     let .Some(address) = e.address else { return }
@@ -394,10 +509,27 @@ pub fn Endpoint.dial(mut e: Endpoint, mut poller: std.sys.Poller, mut out: Vec<E
         .Err(cause) => e.attempt_failed(move cause, mut out),
         .Ok(start) => match move start {
             // The server's answer was there at once, as it is on the loopback interface.
-            .Connected { fd } => e.adopt(mut poller, move fd, mut out),
+            .Connected { fd } => match try nfspulse.sockopt.UserTimeout.set(fd, nfspulse.sockopt.milliseconds_for(e.timeout_ns)) {
+                .Ok(_) => e.adopt(mut poller, move fd, mut out),
+                // A connection that cannot be told to give up is not used, as in the
+                // reference: it could look alive for minutes after its server has gone.
+                .Err(cause) => {
+                    e.shut(mut poller, move fd)
+                    e.attempt_failed(move cause, mut out)
+                },
+            },
             .InProgress { fd } => {
+                let tuned: Result<(), std.sys.IoError> = try nfspulse.sockopt.UserTimeout.set(fd, nfspulse.sockopt.milliseconds_for(e.timeout_ns))
+                match move tuned {
+                    .Ok(_) => {},
+                    .Err(cause) => {
+                        e.shut(mut poller, move fd)
+                        e.attempt_failed(move cause, mut out)
+                        return
+                    },
+                }
                 // The end of the attempt, good or bad, makes the socket writable.
-                let token = token_of(e.index, e.generation)
+                let token = token_of(e.index, .Rpc, e.generation)
                 let registered = try std.sys.Poll.register_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Writable))
                 match move registered {
                     .Ok(_) => {
@@ -425,7 +557,7 @@ priv fn Endpoint.finish_dial(mut e: Endpoint, mut poller: std.sys.Poller, mut ou
             match move finished {
                 .Ok(_) => {
                     // From here on the socket is watched for replies, under the same token.
-                    let token = token_of(e.index, e.generation)
+                    let token = token_of(e.index, .Rpc, e.generation)
                     let watched = try std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Readable))
                     match move watched {
                         .Ok(_) => e.come_up(mut poller, move fd, mut out),
@@ -461,11 +593,9 @@ priv fn Endpoint.lose_link(mut e: Endpoint, mut poller: std.sys.Poller, move why
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     e.swap_link(mut poller, .Down)
-    loop {
-        let .Some(flight) = e.flights.take_oldest() else { break }
-        out.push(Event { endpoint: e.index, what: .Probe { sample: lost(flight) } })
-        continue
-    }
+    // There can be tens of thousands of them. `settle` reports them, so many to a turn, and
+    // from here on no reply can answer one of them.
+    e.flights.doom()
     // Bytes of a reply that the connection did not live to complete are of no use to the next.
     e.assembler.reset()
     e.read_ns = .None
@@ -474,29 +604,23 @@ priv fn Endpoint.lose_link(mut e: Endpoint, mut poller: std.sys.Poller, move why
     out.push(Event { endpoint: e.index, what: .Disconnected { why: move why, retry_in_ns } })
 }
 
-/// The run cannot wait on sockets any more, so the endpoint gives up its connection for good.
-pub fn Endpoint.lose_poller(mut e: Endpoint, mut poller: std.sys.Poller, cause: std.sys.IoError, mut out: Vec<Event>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
-{
-    e.address = .None
-    if e.state() == .Down {
-        e.retry_ns = .None
-        return
-    }
-    e.lose_link(mut poller, nfspulse.prober.LinkLoss.CannotWait { cause: cause.clone() }, mut out)
-}
-
 /// Looks after the connection at the start of a turn: starts the attempt that is due, and
-/// gives up the attempt that has taken as long as a probe may.
-pub fn Endpoint.tend(mut e: Endpoint, mut poller: std.sys.Poller, mut out: Vec<Event>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+/// gives up the attempt that has taken as long as a probe may. True if it did either.
+pub fn Endpoint.tend(mut e: Endpoint, mut poller: std.sys.Poller, mut out: Vec<Event>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
 {
     match e.timer() {
-        .Nothing => {},
-        .Dial { at_ns } => if std.sys.Clock.now() >= at_ns { e.dial(mut poller, mut out) },
-        .GiveUp { at_ns } => if std.sys.Clock.now() >= at_ns {
+        .Nothing => false,
+        .Dial { at_ns } => {
+            if std.sys.Clock.now() < at_ns { return false }
+            e.dial(mut poller, mut out)
+            true
+        },
+        .GiveUp { at_ns } => {
+            if std.sys.Clock.now() < at_ns { return false }
             e.swap_link(mut poller, .Down)
             e.attempt_failed(std.sys.io(.TimedOut, ""), mut out)
+            true
         },
     }
 }
@@ -530,12 +654,20 @@ pub fn Endpoint.close(move e: Endpoint) needs { std.sys.Net } {
 
 /// Sends a probe for every slot that has come due, a few in one turn. A slot that cannot be
 /// served is reported as lost instead: there is no connection, or the client is too far behind;
-/// see `nfspulse.prober.is_too_late_to_send`.
+/// see `nfspulse.prober.is_too_late_to_send`. True if it took a slot from the timetable.
 ///
-/// All the slots that are due at one reading of the clock are a batch, and the whole batch is
-/// judged by that reading: which of its slots are too late to send does not depend on how many
-/// turns it takes, nor on a write that fails in the middle of it.
-pub fn Endpoint.send_due(mut e: Endpoint, mut poller: std.sys.Poller, mut out: Vec<Event>)
+/// All the slots that are due at one reading of the clock are a batch, and the batch keeps
+/// that reading for as many turns as it takes. The reading decides which slots belong to the
+/// batch, and what becomes of a slot that is not written: whether it is lost for want of a
+/// connection or as a late send does not depend on how many turns the batch takes, nor on a
+/// write that fails in the middle of it.
+///
+/// The reading does not decide that a request is written. The clock is read again just before
+/// each write, which is the reading the latency counts from, and a slot that is further
+/// behind by then than the timeout is not written, whatever the batch's reading said of it.
+///
+/// How far behind its slot each request was written is counted in `lateness`.
+pub fn Endpoint.send_due(mut e: Endpoint, mut poller: std.sys.Poller, mut lateness: nfspulse.histogram.Histogram, mut out: Vec<Event>) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let now_ns = match e.batch_ns {
@@ -550,7 +682,10 @@ pub fn Endpoint.send_due(mut e: Endpoint, mut poller: std.sys.Poller, mut out: V
         if sends == SENDS_PER_TURN || taken == SLOTS_PER_TURN {
             // The rest of the batch keeps its clock reading and goes on in the next turn.
             if e.schedule.next_slot() is .Some(next) {
-                if next.due_ns <= now_ns { e.batch_ns = .Some(now_ns) }
+                if next.due_ns <= now_ns {
+                    e.batch_ns = .Some(now_ns)
+                    if sends == SENDS_PER_TURN { e.counters.sends_cut += 1 } else { e.counters.slots_cut += 1 }
+                }
             }
             break
         }
@@ -560,30 +695,42 @@ pub fn Endpoint.send_due(mut e: Endpoint, mut poller: std.sys.Poller, mut out: V
             // It came due while a connection was being opened. A request that was never written
             // was not written late either: a late send says that the client is struggling, and
             // this loss is not the client's doing.
-            e.report(slot, false, .Lost, mut out)
+            e.report(slot, false, .Lost, .None, mut out)
         } else if nfspulse.prober.is_too_late_to_send(slot.due_ns, now_ns, e.timeout_ns) {
             // That it did not leave on time is the client's doing, so it is a late send too,
             // with a connection or without one.
-            e.report(slot, true, .Lost, mut out)
+            e.report(slot, true, .Lost, .None, mut out)
         } else if e.state() == .Up {
-            sends += 1
-            e.send_probe(slot, mut poller, mut out)
+            // A slot that turns out to have grown too old is not a write, and does not count
+            // against the writes of the turn.
+            if e.send_probe(slot, mut poller, mut lateness, mut out) { sends += 1 }
         } else {
-            e.report(slot, false, .Lost, mut out)
+            e.report(slot, false, .Lost, .None, mut out)
         }
         continue
     }
+    taken > 0
 }
 
-/// Sends the probe of one slot and keeps it as a call in flight.
-priv fn Endpoint.send_probe(mut e: Endpoint, slot: nfspulse.schedule.Slot, mut poller: std.sys.Poller, mut out: Vec<Event>)
+/// Sends the probe of one slot and keeps it as a call in flight. False if nothing was written
+/// because the slot has grown too old; the slot then has its outcome all the same.
+priv fn Endpoint.send_probe(mut e: Endpoint, slot: nfspulse.schedule.Slot, mut poller: std.sys.Poller, mut lateness: nfspulse.histogram.Histogram, mut out: Vec<Event>) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
-    let .Up { fd } = e.link else { return }
+    let .Up { fd } = e.link else { return false }
     e.request.clear()
     nfspulse.rpc.encode_call(mut e.request, e.flights.next_xid(), nfspulse.nfs3.NULL, .None, b"")
     // The latency counts from here, just before the request is written.
     let sent_ns = std.sys.Clock.now()
+    // The batch's reading found this slot in time, and may be many turns old by now. A request
+    // that is written further behind its slot than the timeout measures nothing: had it left on
+    // time and not been answered, it would have been given up as lost already. Its XID is not
+    // used, since nothing was written.
+    if nfspulse.prober.is_too_late_to_send(slot.due_ns, sent_ns, e.timeout_ns) {
+        e.counters.stale_slots += 1
+        e.report(slot, true, .Lost, .None, mut out)
+        return false
+    }
     // One write, so that the request leaves in one segment.
     let written = try std.sys.Net.send_from(fd, e.request, 0)
     let sent_late = nfspulse.prober.is_late_send(slot.due_ns, sent_ns)
@@ -597,9 +744,9 @@ priv fn Endpoint.send_probe(mut e: Endpoint, slot: nfspulse.schedule.Slot, mut p
     }
     match move failure {
         .Some(loss) => {
-            e.report(slot, sent_late, .Lost, mut out)
-            e.lose_link(mut poller, move loss, mut out)
             // The server may have the request, or a part of it. Its XID is used up.
+            e.report(slot, sent_late, .Lost, .Some(e.flights.next_xid()), mut out)
+            e.lose_link(mut poller, move loss, mut out)
             e.flights.skip_xid()
         },
         .None => {
@@ -612,45 +759,71 @@ priv fn Endpoint.send_probe(mut e: Endpoint, slot: nfspulse.schedule.Slot, mut p
             })
             let behind_ns = sent_ns.saturating_sub(slot.due_ns)
             e.counters.sent += 1
-            e.counters.behind_total_ns += behind_ns
+            e.counters.behind_total_ns = add_lateness(e.counters.behind_total_ns, behind_ns)
+            lateness.record(behind_ns)
             if behind_ns > e.counters.behind_most_ns { e.counters.behind_most_ns = behind_ns }
         },
-    }
-}
-
-/// Reports every call whose deadline has come as lost.
-pub fn Endpoint.expire(mut e: Endpoint, mut out: Vec<Event>) needs { std.sys.Clock } {
-    if e.flights.open() == 0 { return }
-    let now_ns = std.sys.Clock.now()
-    loop {
-        let .Some(flight) = e.flights.take_overdue(now_ns) else { break }
-        out.push(Event { endpoint: e.index, what: .Probe { sample: lost(flight) } })
-        continue
-    }
-}
-
-/// The poller reported the socket of connection number `generation` ready. False if that is
-/// not the endpoint's socket any more, and then nothing is done.
-///
-/// For a connection this reads once, at most `READ_MAX` bytes, and notes when the read ended.
-/// The records are handled by `digest`, which the reactor calls after it has read from every
-/// socket that was ready, so that no endpoint's read waits for another endpoint's decoding.
-pub fn Endpoint.ready(mut e: Endpoint, mut poller: std.sys.Poller, generation: u32, mut out: Vec<Event>) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
-{
-    if generation != e.generation { return false }
-    match e.state() {
-        .Down => return false,
-        .Connecting => e.finish_dial(mut poller, mut out),
-        .Up => e.receive(mut poller, mut out),
     }
     true
 }
 
-priv fn Endpoint.receive(mut e: Endpoint, mut poller: std.sys.Poller, mut out: Vec<Event>)
+/// Reports as lost the calls whose deadline has come and those of a connection that is gone,
+/// at most `SETTLES_PER_TURN` in one turn, and gives back the seats of calls that are over.
+/// True if there was any of that to do.
+pub fn Endpoint.settle(mut e: Endpoint, mut out: Vec<Event>) -> bool needs { std.sys.Clock } {
+    if e.flights.next_due().is_none() { return false }
+    let now_ns = std.sys.Clock.now()
+    let steps = 0u64
+    loop {
+        if steps == SETTLES_PER_TURN {
+            // What is left is due at once, and `wake_ns` says so.
+            if e.flights.next_due() is .Some(due_ns) {
+                if due_ns <= now_ns { e.counters.settles_cut += 1 }
+            }
+            break
+        }
+        // The call that is given up is the oldest one.
+        let xid = e.flights.oldest_xid()
+        match e.flights.settle(now_ns) {
+            .Nothing => break,
+            .Tidied => {},
+            .GivenUp { flight } => out.push(Event { endpoint: e.index, what: .Probe { sample: lost(flight), xid: .Some(xid) } }),
+        }
+        steps += 1
+        continue
+    }
+    steps > 0
+}
+
+/// The poller reported the socket of connection number `generation` ready.
+///
+/// For a connection this reads once, at most `READ_MAX` bytes, and notes when the read ended.
+/// The records are handled by `digest`, which the reactor calls after it has read from every
+/// socket that was ready, so that no endpoint's read waits for another endpoint's decoding.
+pub fn Endpoint.ready(mut e: Endpoint, mut poller: std.sys.Poller, generation: u32, mut out: Vec<Event>) -> Heard
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
-    let .Up { fd } = e.link else { return }
+    if generation != e.generation { return .Stale }
+    match e.state() {
+        .Down => .Stale,
+        .Connecting => {
+            e.finish_dial(mut poller, mut out)
+            .Something
+        },
+        .Up => e.receive(mut poller, mut out),
+    }
+}
+
+priv fn Endpoint.receive(mut e: Endpoint, mut poller: std.sys.Poller, mut out: Vec<Event>) -> Heard
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let .Up { fd } = e.link else { return .Nothing }
+    // One read to a turn, however often the socket is reported. A second read would move the
+    // end of the latencies that the first one completed, and would be a second helping.
+    if e.read_ns.is_some() {
+        e.counters.repeated_events += 1
+        return .Nothing
+    }
     let received = try e.assembler.receive(fd, READ_MAX)
     // The latency of every reply completed by this read ends here, before any decoding.
     let received_ns = std.sys.Clock.now()
@@ -658,19 +831,24 @@ priv fn Endpoint.receive(mut e: Endpoint, mut poller: std.sys.Poller, mut out: V
         .Ok(count) => {
             if count == 0 {
                 e.lose_link(mut poller, nfspulse.prober.LinkLoss.ServerClosed, mut out)
-                return
+                return .Something
             }
             e.counters.reads += 1
+            if count == READ_MAX { e.counters.reads_cut += 1 }
             e.read_ns = .Some(received_ns)
+            .Something
         },
         // Nothing to read after all, or a signal interrupted the read.
-        .Err(cause) => if !(cause.kind is .WouldBlock || cause.is_interrupted()) {
+        .Err(cause) => {
+            if cause.kind is .WouldBlock || cause.is_interrupted() { return .Nothing }
             e.lose_link(mut poller, nfspulse.prober.LinkLoss.Failed { cause }, mut out)
+            .Something
         },
     }
 }
 
 /// Handles every reply that the last read completed. Each ends at the moment that read did.
+/// One read holds at most `READ_MAX` bytes, which bounds the replies handled here.
 pub fn Endpoint.digest(mut e: Endpoint, mut poller: std.sys.Poller, mut out: Vec<Event>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
@@ -699,7 +877,7 @@ priv fn Endpoint.handle_records(mut e: Endpoint, received_ns: u64, mut out: Vec<
                 sent_late: flight.sent_late,
                 outcome: nfspulse.prober.outcome_of(flight, reply.verdict, received_ns),
             }
-            out.push(Event { endpoint: e.index, what: .Probe { sample } })
+            out.push(Event { endpoint: e.index, what: .Probe { sample, xid: .Some(reply.xid) } })
         } else {
             e.counters.stray_replies += 1
         }
@@ -707,9 +885,9 @@ priv fn Endpoint.handle_records(mut e: Endpoint, received_ns: u64, mut out: Vec<
     }
 }
 
-priv fn Endpoint.report(e: Endpoint, slot: nfspulse.schedule.Slot, sent_late: bool, outcome: nfspulse.prober.Outcome, mut out: Vec<Event>) {
+priv fn Endpoint.report(e: Endpoint, slot: nfspulse.schedule.Slot, sent_late: bool, outcome: nfspulse.prober.Outcome, xid: Option<nfspulse.rpc.Xid>, mut out: Vec<Event>) {
     let sample = nfspulse.prober.Sample { slot: slot.number, scheduled_ns: slot.offset_ns, sent_late, outcome }
-    out.push(Event { endpoint: e.index, what: .Probe { sample } })
+    out.push(Event { endpoint: e.index, what: .Probe { sample, xid } })
 }
 
 /// The sample of a call that was sent and got no answer in time.

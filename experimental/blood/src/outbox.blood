@@ -1,0 +1,350 @@
+/// Output that cannot hold up the probing.
+///
+/// A write to standard output or standard error blocks for as long as its reader does not
+/// read: a pipe that is full, a terminal that was stopped with Ctrl-S, a file on a server that
+/// has gone away. The thread that probes writes nothing itself for that reason. Each stream
+/// has an `Outbox`: a queue of bounded length, and a thread of its own that takes the texts
+/// from the queue and writes them, waiting for the reader as long as it must.
+///
+/// The probing thread only ever offers a text to the queue, which takes it or refuses it at
+/// once. What happens to a text that the queue has no room for depends on what it is:
+///
+/// * A note says what happened to a connection. Notes may be left out under pressure, and are
+///   counted when they are: the next note that finds room is preceded by a line that says how
+///   many were not shown, and the end of the stream by another if there is no such note. That
+///   last line has a place of its own in the queue, so the numbers a reader is told add up to
+///   every note it was not shown.
+/// * Results are never left out. A result that finds no room is the caller's to keep or to
+///   fail for; see `Outbox.results`. In this phase the only result is the summary at the end
+///   of the run, which is offered to an empty queue.
+///
+/// At the end of a run the writers get a limited time, `GRACE_NS`, to write what is queued. A
+/// writer that is still waiting for its reader then is left where it is
+/// (`abandon`), and the program ends with a status that says so: a run ends when it is told
+/// to, whatever its readers do.
+///
+/// # Why a thread, and not the reactor
+///
+/// The reactor could write when the poller says a descriptor is writable. But the poller does
+/// not take a regular file, a descriptor has to be set non-blocking for it, which changes it
+/// for every other process that shares it (the shell, the next program of a pipeline), and a
+/// write to a file on a hung mount blocks all the same. A thread that may block is the honest
+/// mechanism. It is a plain thread and not a task of a scope, because a scope must join its
+/// tasks before it ends, and a task that waits in a write cannot be cancelled: the scope of
+/// the run could never end while a reader is stuck, which is the very case this is for.
+namespace nfspulse.outbox
+
+/// Most texts that wait for one stream. A note is one line of some hundred bytes, so the
+/// queue of a stream holds some tens of kilobytes at the most.
+pub const QUEUE_LENGTH: u64 = 256
+
+/// How long the end of a run waits for a stream's writer: five seconds. A reader that has not
+/// taken the output by then is not reading.
+pub const GRACE_NS: u64 = 5_000_000_000
+
+/// Which of the two streams an outbox writes to.
+@derive(Copy, Eq, Show)
+pub enum Stream {
+    /// Standard output: the results.
+    Out
+    /// Standard error: the notes.
+    Err
+}
+
+/// What the writer of a stream did.
+@derive(Eq, Show)
+pub struct Written {
+    /// Texts written in full.
+    texts: u64
+    /// The first failure of a write, after which the writer wrote nothing more: it took the
+    /// remaining texts from the queue and dropped them, so that the queue never filled for a
+    /// stream that is gone.
+    failure: Option<std.sys.IoError>
+    /// Texts dropped after that failure.
+    dropped: u64
+}
+
+/// How a stream ended.
+@derive(Eq, Show)
+pub enum End {
+    /// Everything that was queued is written.
+    Delivered
+    /// A write failed, and `after` texts had been written before it.
+    Failed { cause: std.sys.IoError, after: u64 }
+}
+
+/// What `finish` reports about a stream.
+@derive(Eq, Show)
+pub struct Report {
+    end: End
+    /// Notes that were not shown during the whole run, because the queue had no room.
+    notes_left_out: u64
+}
+
+/// How the texts reach the stream.
+priv enum Carrier {
+    /// Written at once by the calling thread. For tests that capture the output, and for
+    /// nothing else: such an outbox waits for its reader.
+    Direct
+    /// Queued for the writer thread.
+    Queued { lines: std.sync.Channel<str>, writer: std.sys.Thread<Written> }
+    /// Queued, with nobody to write: the caller takes the texts out itself, with `take`. For
+    /// tests of what the probing thread does while a reader is slow or has stopped.
+    Held { lines: std.sync.Channel<str> }
+}
+
+pub struct Outbox {
+    priv stream: Stream
+    priv carrier: Carrier
+    /// Texts that the queue takes. It has one place more, for the line that `close` may have to
+    /// add about notes that were left out.
+    priv room: u64
+    /// Notes left out since the last note that found room.
+    priv owed: u64
+    /// Notes left out in all.
+    priv left_out: u64
+    /// A failure to write in the calling thread (`Direct` only).
+    priv failure: Option<std.sys.IoError>
+}
+
+/// Why the writer of a stream could not be started.
+@derive(Eq, Show)
+pub struct CannotStart {
+    stream: Stream
+    cause: std.sys.IoError
+}
+
+pub fn CannotStart.message(c: CannotStart) -> str {
+    let which = match c.stream {
+        .Out => "standard output",
+        .Err => "standard error",
+    }
+    "cannot start the thread that writes $which: ${c.cause.kind.message()}"
+}
+
+/// An outbox for `stream` with a thread of its own.
+///
+/// A thread inherits the signals that its creator has blocked. Open the watcher for Ctrl-C
+/// before this, or the signal may be delivered to the writer, which does not watch for it.
+pub fn Outbox.open(stream: Stream) -> Outbox needs { std.sys.Threads, std.sys.Stdio } fails { CannotStart } {
+    let lines = std.sync.Channel.new<str>(QUEUE_LENGTH + 1)
+    // The thread's entry can take nothing from here but its argument, so each stream has an
+    // entry of its own.
+    let spawned = match stream {
+        .Out => lines.with_receiver { queue => std.sys.Thread.spawn(queue.share(), std.sys.Thread.Options { name: .Some("stdout") }) { move mine => {
+            let written = write_all(mine, .Out)
+            std.sync.Receiver.release(move mine)
+            written
+        } } },
+        .Err => lines.with_receiver { queue => std.sys.Thread.spawn(queue.share(), std.sys.Thread.Options { name: .Some("stderr") }) { move mine => {
+            let written = write_all(mine, .Err)
+            std.sync.Receiver.release(move mine)
+            written
+        } } },
+    }
+    match move spawned {
+        .Ok(writer) => Outbox { stream, carrier: .Queued { lines: move lines, writer: move writer }, room: QUEUE_LENGTH, owed: 0, left_out: 0, failure: .None },
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg, error: cause } = move error
+            std.sync.Receiver.release(move arg)
+            std.sync.Channel.release(move lines)
+            fail CannotStart { stream, cause }
+        },
+    }
+}
+
+/// An outbox that writes in the calling thread. Only for tests that capture the output.
+pub fn Outbox.direct(stream: Stream) -> Outbox {
+    Outbox { stream, carrier: .Direct, room: 0, owed: 0, left_out: 0, failure: .None }
+}
+
+/// An outbox with a queue of `length` texts and no writer. What is queued stays there until
+/// the caller takes it out with `take`.
+///
+/// Only for tests. A thread cannot be simulated, so a test that wants to see what the probing
+/// thread does when the queue is full, and what it would have written, plays the writer
+/// itself.
+pub fn Outbox.held(stream: Stream, length: u64) -> Outbox {
+    Outbox { stream, carrier: .Held { lines: std.sync.Channel.new<str>(length + 1) }, room: length, owed: 0, left_out: 0, failure: .None }
+}
+
+/// Takes the oldest text out of the queue of a `held` outbox, as its writer would. `None` if
+/// the queue is empty, or if the outbox has a writer of its own.
+pub fn Outbox.take(mut o: Outbox) -> Option<str> {
+    match o.carrier {
+        .Held { lines } => match lines.try_recv() {
+            .Ok(text) => .Some(text),
+            .Err(_) => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// The writer of a stream: takes texts from the queue until the queue is closed and empty.
+priv fn write_all(queue: std.sync.Receiver<str>, stream: Stream) -> Written needs { std.sys.Stdio } {
+    let written = Written { texts: 0, failure: .None, dropped: 0 }
+    loop {
+        let text = try { queue.recv()? } catch { std.sync.ChannelClosed {} => break }
+        if written.failure.is_some() {
+            written.dropped += 1
+            continue
+        }
+        match try write(stream, text) {
+            .Ok(_) => written.texts += 1,
+            .Err(cause) => written.failure = .Some(cause),
+        }
+        continue
+    }
+    written
+}
+
+/// Writes `text` to `stream`, all of it. A reader that has gone is a failure, and not a signal
+/// that ends the program.
+priv fn write(stream: Stream, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match stream {
+        .Out => std.sys.Stdio.write_out_no_sigpipe(text)?,
+        .Err => std.sys.Stdio.write_err_bytes_no_sigpipe(text)?,
+    }
+}
+
+/// Offers one text to the queue. True if it was taken.
+priv fn Outbox.offer(mut o: Outbox, text: str) -> bool needs { std.sys.Stdio } {
+    // Only this thread puts texts into the queue, and the writer only takes them out. So the
+    // place that is free here is still free when the text is sent.
+    let waiting: Option<u64> = match o.carrier {
+        .Direct => .None,
+        .Queued { lines, .. } => .Some(lines.len()),
+        .Held { lines } => .Some(lines.len()),
+    }
+    if waiting is .Some(length) {
+        if length >= o.room { return false }
+    }
+    o.put(text)
+}
+
+/// Puts one text into the queue, in the place that `offer` keeps free if there is no other.
+/// True if it was taken.
+priv fn Outbox.put(mut o: Outbox, text: str) -> bool needs { std.sys.Stdio } {
+    match o.carrier {
+        .Direct => {
+            if o.failure.is_none() {
+                match try write(o.stream, text) {
+                    .Ok(_) => {},
+                    .Err(cause) => o.failure = .Some(cause),
+                }
+            }
+            true
+        },
+        .Queued { lines, .. } => lines.try_send(text.clone()) is .Ok(_),
+        .Held { lines } => lines.try_send(text.clone()) is .Ok(_),
+    }
+}
+
+/// Shows a note: one line, which this ends. A note that finds no room is left out and counted.
+pub fn Outbox.note(mut o: Outbox, line: str) needs { std.sys.Stdio } {
+    if o.owed > 0 {
+        // The reader is told of the gap before it is told anything else.
+        if !o.offer("nfspulse: ${left_out_sentence(o.owed)}\n") {
+            o.owed += 1
+            o.left_out += 1
+            return
+        }
+        o.owed = 0
+    }
+    if !o.offer("$line\n") {
+        o.owed += 1
+        o.left_out += 1
+    }
+}
+
+priv fn left_out_sentence(count: u64) -> str {
+    let notes = if count == 1 { "1 note was" } else { "$count notes were" }
+    "$notes not shown here, because this output was not read fast enough"
+}
+
+/// Offers results, whole and as they are. False if there was no room: nothing was queued, and
+/// the text is still the caller's to deliver or to fail for. Results are never left out.
+pub fn Outbox.results(mut o: Outbox, text: str) -> bool needs { std.sys.Stdio } {
+    o.offer(text)
+}
+
+/// Notes that were not shown so far, because the queue had no room.
+pub fn Outbox.notes_left_out(o: Outbox) -> u64 {
+    o.left_out
+}
+
+/// Says that no more texts will come. The writer writes what is queued and then ends.
+///
+/// If notes were left out and the reader has not heard of it, a last line says so. There is
+/// always a place for it in the queue.
+pub fn Outbox.close(mut o: Outbox) needs { std.sys.Stdio } {
+    if o.owed > 0 {
+        let _ = o.put("nfspulse: ${left_out_sentence(o.owed)}\n")
+        o.owed = 0
+    }
+    match o.carrier {
+        .Direct => {},
+        // Closed, the queue still hands out what it holds, and then tells the writer that
+        // there is no more.
+        .Queued { lines, .. } => lines.close(),
+        .Held { lines } => lines.close(),
+    }
+}
+
+/// True once the writer has ended: everything queued is written, or a write has failed and
+/// the rest is dropped. Only after `close`.
+pub fn Outbox.is_done(o: Outbox) -> bool {
+    match o.carrier {
+        .Direct => true,
+        .Queued { writer, .. } => writer.is_finished(),
+        .Held { .. } => true,
+    }
+}
+
+/// Takes the outbox apart and says how its stream ended. A writer that has not ended is
+/// joined, which waits for its reader: ask `is_done` first, and `abandon` a writer that is
+/// stuck.
+pub fn Outbox.finish(move o: Outbox) -> Report {
+    let Outbox { carrier, left_out, failure, .. } = move o
+    match move carrier {
+        .Direct => {
+            let end = match move failure {
+                .Some(cause) => End.Failed { cause, after: 0 },
+                .None => End.Delivered,
+            }
+            Report { end, notes_left_out: left_out }
+        },
+        .Held { lines } => {
+            std.sync.Channel.release(move lines)
+            Report { end: .Delivered, notes_left_out: left_out }
+        },
+        .Queued { lines, writer } => {
+            let written = std.sys.Thread.join(move writer)
+            std.sync.Channel.release(move lines)
+            let Written { texts, failure: failed, .. } = move written
+            let end = match move failed {
+                .Some(cause) => End.Failed { cause, after: texts },
+                .None => End.Delivered,
+            }
+            Report { end, notes_left_out: left_out }
+        },
+    }
+}
+
+/// Ends the program with `status`, at once, leaving the writer where it is: inside a write
+/// that its reader does not take. Joining it would wait for that reader, and a run ends when
+/// it is told to. The thread ends with the process.
+pub fn Outbox.abandon(move o: Outbox, status: u8) needs { std.sys.Process } {
+    std.sys.Process.exit(status)
+    // Not reached in a program. Where a test has put another `Process` in place, the outbox is
+    // taken apart as usual.
+    let _ = o.finish()
+}
+
+/// `abandon` for two: ends the program with `status`, leaving the writers of both where they
+/// are.
+pub fn Outbox.abandon_with(move o: Outbox, move other: Outbox, status: u8) needs { std.sys.Process } {
+    std.sys.Process.exit(status)
+    let _ = other.finish()
+    let _ = o.finish()
+}

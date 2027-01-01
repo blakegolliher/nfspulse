@@ -25,7 +25,7 @@ priv const START: u64 = 1_050 * MS
 /// a test whose prober waits without the clock moving; see `nfspulse.watch`.
 priv layer World = {
     std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
-    nfspulse.watch.WatchedPoll, nfspulse.watch.WatchedClock,
+    nfspulse.watch.WatchedPoll, nfspulse.watch.WatchedClock, nfspulse.watch.AnyUserTimeout,
 }
 
 /// A poller whose wait comes back late once: a wait that is under way at `from_ns` returns at
@@ -222,26 +222,30 @@ priv layer HeldWrite(at: u64, ns: u64): std.sys.Net needs { std.sys.Net, std.sim
     ..
 }
 
-priv struct Once {
-    done: bool
+priv struct Readings {
+    count: u64
 }
 
-/// A client that is held up between two clock readings: the first reading at or after `at_ns`
-/// is given as it is, and the clock is `ns` further on for whatever comes after it. This puts
-/// a stall between the reading that a turn takes for its batch of slots and the reading it
-/// takes for the first request of the batch, where neither a wait nor a write is.
-priv layer HeldAfterReading(at_ns: u64, ns: u64): std.sys.Clock needs { std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl } {
-    let once: std.sync.Shared<std.sync.Mutex<Once>> = std.sync.Shared.new_mutex<Once>(Once { done: false })
+/// A client that is held up between two clock readings: of the readings at or after `at_ns`,
+/// number `which`, counted from zero, is given as it is, and the clock is `ns` further on for
+/// whatever comes after it. This puts a stall between the reading that a turn takes for its
+/// batch of slots and the reading it takes for the first request of the batch, where neither
+/// a wait nor a write is.
+///
+/// Which reading is the batch's depends on what the loop reads before it. A test that uses
+/// this says how many slots the reading before the write refused (`stale_slots`), so that a
+/// change to the loop's readings cannot move the stall elsewhere unnoticed.
+priv layer HeldAfterReading(at_ns: u64, which: u64, ns: u64): std.sys.Clock needs { std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl } {
+    let readings: std.sync.Shared<std.sync.Mutex<Readings>> = std.sync.Shared.new_mutex<Readings>(Readings { count: 0 })
 
     fn now() -> u64 {
         let reading_ns = std.sys.Clock.now()
         if reading_ns < at_ns { return reading_ns }
-        let first = std.sync.Shared.with_mutex<Once, bool>(once, |mut o: Once| -> bool {
-            let first = !o.done
-            o.done = true
-            first
+        let number = std.sync.Shared.with_mutex<Readings, u64>(readings, |mut r: Readings| -> u64 {
+            r.count += 1
+            r.count - 1
         })
-        if first { std.sim.Env.advance_ns(ns) }
+        if number == which { std.sim.Env.advance_ns(ns) }
         reading_ns
     }
     ..
@@ -279,37 +283,42 @@ priv fn calls(count: u64) -> Vec<u8> {
 priv struct Looked {
     most_in_flight: u64
     seats: u64
+    /// Slots that were not written because the clock reading taken just before their write
+    /// found them further behind than the timeout.
+    stale_slots: u64
     lost_link: Option<LinkLoss>
 }
 
 /// Probes as `probe` does, with one endpoint on a connection that is not reopened, and says
 /// what the ledger had to hold.
 priv fn probe_and_look(move client: std.os.Fd, plan: Plan, mut samples: Vec<Sample>) -> Looked
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
-    fails { std.sys.IoError }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
+    fails { nfspulse.reactor.Failure }
 {
     let timetable = nfspulse.schedule.Timetable { first_offset_ns: 0, interval_ns: plan.interval_ns, limit: .Some(plan.count) }
     let opened = try nfspulse.reactor.Reactor.open()
     let reactor = match move opened {
         .Ok(reactor) => reactor,
-        .Err(cause) => {
+        .Err(failure) => {
             std.sys.Net.close_quiet(move client)
-            fail cause
+            fail failure
         },
     }
     let events: Vec<nfspulse.endpoint.Event> = []
     reactor.add(nfspulse.endpoint.Endpoint.new(0, .None, plan.timeout_ns, FIRST_XID))
     reactor.begin(0, timetable, plan.start_ns)
     reactor.adopt(0, move client, mut events)
-    reactor.run(mut events)
-    let looked = Looked { most_in_flight: reactor.most_in_flight(0), seats: reactor.ledger_seats(0), lost_link: .None }
+    let ran = try reactor.run(mut events)
+    let looked = Looked { most_in_flight: reactor.most_in_flight(0), seats: reactor.most_ledger_seats(0), stale_slots: reactor.counters(0).stale_slots, lost_link: .None }
     reactor.close()
+    if ran is .Err(failure) { fail failure }
     for event in move events {
         match move event.what {
-            .Probe { sample } => samples.push(sample),
+            .Probe { sample, .. } => samples.push(sample),
             .Disconnected { why, .. } => looked.lost_link = .Some(move why),
             .Connected => {},
             .CannotConnect { .. } => {},
+            .Handshake { .. } => {},
         }
     }
     looked
@@ -380,7 +389,7 @@ test "a latency is the time from the write of the call to the read of its reply"
         deliver_at(server, null_reply(FIRST_XID + 2), START + 200 * MS + 1)
 
         let samples: Vec<Sample> = []
-        let loss = probe(move client, plan(100, 2_000, 3), FIRST_XID, mut samples)
+        let loss = probe(move client, plan(100, 2_000, 3), FIRST_XID, mut samples)?
 
         assert loss == .None
         assert samples == [
@@ -409,7 +418,7 @@ test "a slow server does not hold back the next probes" {
         }
 
         let samples: Vec<Sample> = []
-        let loss = probe(move client, plan(10, 2_000, 6), FIRST_XID, mut samples)
+        let loss = probe(move client, plan(10, 2_000, 6), FIRST_XID, mut samples)?
 
         assert loss == .None
         assert samples == [
@@ -437,7 +446,7 @@ test "replies are matched by XID, not by order" {
         deliver_at(server, null_reply(FIRST_XID), START + 40 * MS)
 
         let samples: Vec<Sample> = []
-        let loss = probe(move client, plan(10, 2_000, 3), FIRST_XID, mut samples)
+        let loss = probe(move client, plan(10, 2_000, 3), FIRST_XID, mut samples)?
 
         assert loss == .None
         assert samples == [
@@ -460,7 +469,7 @@ test "a loss is reported at its deadline, before an answer that arrives after it
         deliver_at(server, null_reply(FIRST_XID + 2), START + 5 * MS + MS / 2)
 
         let samples: Vec<Sample> = []
-        let loss = probe(move client, plan(2, 5, 4), FIRST_XID, mut samples)
+        let loss = probe(move client, plan(2, 5, 4), FIRST_XID, mut samples)?
 
         assert loss == .None
         assert samples == [
@@ -483,7 +492,7 @@ test "two replies that one read returns each end at that read" {
         deliver_at(server, both, START + 15 * MS)
 
         let samples: Vec<Sample> = []
-        let loss = probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)
+        let loss = probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)?
 
         assert loss == .None
         assert samples == [answered(0, 0, 15 * MS), answered(1, 10 * MS, 5 * MS)]
@@ -509,7 +518,7 @@ test "a reply that arrives in pieces ends at the read that completes it" {
         deliver_at(server, pieces.view_range(31, 32), START + 4 * MS)
 
         let samples: Vec<Sample> = []
-        let loss = probe(move client, plan(100, 2_000, 1), FIRST_XID, mut samples)
+        let loss = probe(move client, plan(100, 2_000, 1), FIRST_XID, mut samples)?
 
         assert loss == .None
         assert samples == [answered(0, 0, 4 * MS)]
@@ -527,7 +536,7 @@ test "identifiers wrap past the highest without losing a reply" {
         deliver_at(server, null_reply(1), START + 33 * MS)
 
         let samples: Vec<Sample> = []
-        let loss = probe(move client, plan(10, 2_000, 4), 0xffff_fffe, mut samples)
+        let loss = probe(move client, plan(10, 2_000, 4), 0xffff_fffe, mut samples)?
 
         assert loss == .None
         assert samples == [
@@ -552,7 +561,7 @@ test "a latency includes the time the write and the read take" {
 
         let samples: Vec<Sample> = []
         let loss = provide { SlowSocket(300_000, 200_000) } {
-            probe(move client, plan(100, 2_000, 1), FIRST_XID, mut samples)
+            probe(move client, plan(100, 2_000, 1), FIRST_XID, mut samples)?
         }
 
         assert loss == .None
@@ -571,7 +580,7 @@ test "a reply whose read ends after the deadline is a loss, though it arrived be
 
         let samples: Vec<Sample> = []
         let loss = provide { SlowSocket(0, 200_000) } {
-            probe(move client, plan(100, 20, 1), FIRST_XID, mut samples)
+            probe(move client, plan(100, 20, 1), FIRST_XID, mut samples)?
         }
 
         assert loss == .None
@@ -583,8 +592,8 @@ test "a reply whose read ends after the deadline is a loss, though it arrived be
 /// the identifier `first` before the other, on a clock that moves by a microsecond every time
 /// it is read. Returns the samples.
 priv fn two_replies_in_one_read(first: u32, second: u32) -> Vec<Sample>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, std.test.Asserts }
-    fails { std.sys.IoError }
+    needs { nfspulse.sockopt.UserTimeout, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, std.test.Asserts }
+    fails { std.sys.IoError, nfspulse.reactor.Failure }
 {
     let (client, server) = std.sim.SimNet.pair()?
     defer std.sys.Net.close_quiet(move server)
@@ -597,7 +606,7 @@ priv fn two_replies_in_one_read(first: u32, second: u32) -> Vec<Sample>
     std.sim.ClockCtrl.set_step(1_000)
 
     let samples: Vec<Sample> = []
-    let loss = probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)
+    let loss = probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)?
     assert loss == .None
     assert samples.len() == 2
     samples
@@ -636,7 +645,7 @@ test "a probe without a reply is lost at its deadline, and the others are not di
         deliver_at(server, null_reply(FIRST_XID + 2), START + 20 * MS + 2 * MS)
 
         let samples: Vec<Sample> = []
-        let loss = probe(move client, plan(10, 500, 3), FIRST_XID, mut samples)
+        let loss = probe(move client, plan(10, 500, 3), FIRST_XID, mut samples)?
 
         assert loss == .None
         assert samples == [
@@ -660,7 +669,7 @@ test "a reply one nanosecond after the deadline does not change the loss" {
         deliver_at(server, null_reply(FIRST_XID + 1), START + 30 * MS + 5 * MS)
 
         let samples: Vec<Sample> = []
-        let loss = probe(move client, plan(30, 20, 2), FIRST_XID, mut samples)
+        let loss = probe(move client, plan(30, 20, 2), FIRST_XID, mut samples)?
 
         assert loss == .None
         assert samples == [lost_on_time(0, 0), answered(1, 30 * MS, 5 * MS)]
@@ -675,7 +684,7 @@ test "a reply that is read at the deadline exactly still counts" {
         deliver_at(server, null_reply(FIRST_XID), START + 20 * MS)
 
         let samples: Vec<Sample> = []
-        let loss = probe(move client, plan(30, 20, 1), FIRST_XID, mut samples)
+        let loss = probe(move client, plan(30, 20, 1), FIRST_XID, mut samples)?
 
         assert loss == .None
         assert samples == [answered(0, 0, 20 * MS)]
@@ -694,7 +703,7 @@ test "a reply that the prober reads late, after the deadline, is a loss" {
 
         let samples: Vec<Sample> = []
         let loss = provide { Stall(START + 2 * MS, START + 30 * MS) } {
-            probe(move client, plan(100, 20, 1), FIRST_XID, mut samples)
+            probe(move client, plan(100, 20, 1), FIRST_XID, mut samples)?
         }
 
         assert loss == .None
@@ -714,7 +723,7 @@ test "replies that no call in flight is waiting for are ignored" {
         deliver_at(server, null_reply(FIRST_XID + 1), START + 10 * MS + 4 * MS)
 
         let samples: Vec<Sample> = []
-        let loss = probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)
+        let loss = probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)?
 
         assert loss == .None
         assert samples == [answered(0, 0, 2 * MS), answered(1, 10 * MS, 4 * MS)]
@@ -736,7 +745,7 @@ test "a reply at the deadline exactly is lost if the poller reports the timeout 
 
         let samples: Vec<Sample> = []
         let loss = provide { TimeoutFirst(START + 20 * MS) } {
-            probe(move client, plan(30, 20, 2), FIRST_XID, mut samples)
+            probe(move client, plan(30, 20, 2), FIRST_XID, mut samples)?
         }
 
         assert loss == .None
@@ -757,7 +766,7 @@ test "one read returns a reply that is past its deadline and one that is not: on
 
         let samples: Vec<Sample> = []
         let loss = provide { Stall(START + 12 * MS, START + 25 * MS) } {
-            probe(move client, plan(10, 20, 2), FIRST_XID, mut samples)
+            probe(move client, plan(10, 20, 2), FIRST_XID, mut samples)?
         }
 
         assert loss == .None
@@ -778,7 +787,7 @@ test "a probe given up before the identifiers wrap stays lost when its reply com
         deliver_at(server, null_reply(1), START + 20 * MS + 3 * MS)
 
         let samples: Vec<Sample> = []
-        let loss = probe(move client, plan(10, 15, 3), 0xffff_ffff, mut samples)
+        let loss = probe(move client, plan(10, 15, 3), 0xffff_ffff, mut samples)?
 
         assert loss == .None
         assert samples == [
@@ -807,7 +816,7 @@ test "a refusal is an error reply without a latency, and probing goes on" {
         deliver_at(server, null_reply(FIRST_XID + 3), START + 30 * MS + 1 * MS)
 
         let samples: Vec<Sample> = []
-        let loss = probe(move client, plan(10, 2_000, 4), FIRST_XID, mut samples)
+        let loss = probe(move client, plan(10, 2_000, 4), FIRST_XID, mut samples)?
 
         assert loss == .None
         assert samples == [
@@ -828,7 +837,7 @@ test "a NULL reply with results is an error reply" {
         deliver_at(server, record([FIRST_XID, 1, 0, 0, 0, 0, 7]), START + 1 * MS)
 
         let samples: Vec<Sample> = []
-        let loss = probe(move client, plan(10, 2_000, 1), FIRST_XID, mut samples)
+        let loss = probe(move client, plan(10, 2_000, 1), FIRST_XID, mut samples)?
 
         assert loss == .None
         let why = Refusal.BadResults { why: nfspulse.nfs3.Malformed { cause: .TrailingBytes { count: 4 } } }
@@ -848,7 +857,7 @@ test "a refusal that is read after the deadline is a loss, not an error reply" {
 
         let samples: Vec<Sample> = []
         let loss = provide { Stall(START + 2 * MS, START + 30 * MS) } {
-            probe(move client, plan(100, 20, 1), FIRST_XID, mut samples)
+            probe(move client, plan(100, 20, 1), FIRST_XID, mut samples)?
         }
 
         assert loss == .None
@@ -876,7 +885,7 @@ test "when the server hangs up, the calls in flight are lost at once and the res
         hang_up_at(server, START + 25 * MS)
 
         let samples: Vec<Sample> = []
-        let loss = probe(move client, plan(10, 2_000, 5), FIRST_XID, mut samples)
+        let loss = probe(move client, plan(10, 2_000, 5), FIRST_XID, mut samples)?
 
         assert loss == .Some(LinkLoss.ServerClosed)
         assert samples == [
@@ -907,7 +916,7 @@ test "a read that fails ends the connection with the system's reason" {
 
         let samples: Vec<Sample> = []
         let loss = provide { FailedRead(1, .Reset) } {
-            probe(move client, plan(10, 2_000, 4), FIRST_XID, mut samples)
+            probe(move client, plan(10, 2_000, 4), FIRST_XID, mut samples)?
         }
 
         // The reference says "the connection failed: Connection reset by peer (os error 104)".
@@ -936,7 +945,7 @@ test "a read that finds nothing after all, or is interrupted, is tried again and
 
             let samples: Vec<Sample> = []
             let loss = provide { FailedRead(1, how) } {
-                probe(move client, plan(10, 2_000, 3), FIRST_XID, mut samples)
+                probe(move client, plan(10, 2_000, 3), FIRST_XID, mut samples)?
             }
 
             // The reply is still there, and the socket is still readable: the next read, at
@@ -958,7 +967,7 @@ test "a record that is no RPC reply ends the connection" {
         deliver_at(server, record([FIRST_XID, 0, 2, 100003, 3, 0, 0, 0, 0, 0]), START + 1 * MS)
 
         let samples: Vec<Sample> = []
-        let loss = probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)
+        let loss = probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)?
 
         assert loss == .Some(LinkLoss.MalformedReply { cause: .NotAReply { message_type: 0 } })
         assert samples == [lost_on_time(0, 0), lost_on_time(1, 10 * MS)]
@@ -974,7 +983,7 @@ test "bytes that are not RPC at all end the connection without being buffered" {
         deliver_at(server, b"HTTP/1.1 400 Bad Request\r\n", START + 1 * MS)
 
         let samples: Vec<Sample> = []
-        let loss = probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)
+        let loss = probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)?
 
         // "HTTP" read as a record mark: not the last fragment, 0x48545450 & 0x7fffffff bytes.
         assert loss == .Some(LinkLoss.OversizedRecord { cause: nfspulse.rpc.RecordTooLarge { size: 0x4854_5450 } })
@@ -992,7 +1001,7 @@ test "a record of no bytes ends the connection" {
         deliver_at(server, [0x80, 0x00, 0x00, 0x00], START + 1 * MS)
 
         let samples: Vec<Sample> = []
-        let loss = probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)
+        let loss = probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)?
 
         assert loss == .Some(LinkLoss.MalformedReply { cause: .Xdr { cause: .Truncated { needed: 4, available: 0 } } })
         assert samples == [lost_on_time(0, 0), lost_on_time(1, 10 * MS)]
@@ -1011,7 +1020,7 @@ test "a call that the socket takes only part of ends the connection, and nothing
 
         let samples: Vec<Sample> = []
         let loss = provide { RefusedWrite(1, .Part { bytes: 10 }) } {
-            probe(move client, plan(10, 2_000, 4), FIRST_XID, mut samples)
+            probe(move client, plan(10, 2_000, 4), FIRST_XID, mut samples)?
         }
 
         assert loss == .Some(LinkLoss.SendBufferFull)
@@ -1040,7 +1049,7 @@ test "a socket that takes nothing of a call ends the connection as a full send b
 
         let samples: Vec<Sample> = []
         let loss = provide { RefusedWrite(2, .Full) } {
-            probe(move client, plan(10, 2_000, 4), FIRST_XID, mut samples)
+            probe(move client, plan(10, 2_000, 4), FIRST_XID, mut samples)?
         }
 
         assert loss == .Some(LinkLoss.SendBufferFull)
@@ -1062,7 +1071,7 @@ test "a write that fails ends the connection with the system's reason" {
 
         let samples: Vec<Sample> = []
         let loss = provide { RefusedWrite(0, .Broken) } {
-            probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)
+            probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)?
         }
 
         // The reference says "cannot send a request: Broken pipe (os error 32)". The number in
@@ -1086,7 +1095,7 @@ test "a call that is written late and not taken is lost and late" {
         let samples: Vec<Sample> = []
         let loss = provide { Stall(START + 5 * MS, START + 17 * MS) } {
             provide { RefusedWrite(1, .Full) } {
-                probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)
+                probe(move client, plan(10, 2_000, 2), FIRST_XID, mut samples)?
             }
         }
 
@@ -1102,32 +1111,39 @@ test "without a connection every probe is lost when it comes due" {
     provide { World } {
         std.sim.Env.advance_ns(1_000 * MS)
         let samples: Vec<Sample> = []
-        probe_without_link(plan(10, 2_000, 3), mut samples)
+        probe_without_link(plan(10, 2_000, 3), mut samples)?
         assert samples == [lost_on_time(0, 0), lost_on_time(1, 10 * MS), lost_on_time(2, 20 * MS)]
         assert std.sys.Clock.now() == START + 20 * MS
     }
 }
 
-test "without a poller nothing is sent, and every probe is lost when it comes due and not before" {
-    // A program that cannot wait for replies does not probe. It still owes every slot its
-    // outcome, at the slot's own time: the run lasts as long as its timetable, and the
-    // connection it was given is closed.
+test "without a poller the run fails as the monitor's own failure, and no probe is reported as lost" {
+    // A program that cannot wait for replies cannot probe. That is a failure of the monitor and
+    // says nothing about the server, so no slot gets an outcome: a lost probe would say that
+    // the server did not answer. Nothing is sent, no time passes, and the connection that the
+    // run was given is closed.
     provide { World } {
         let (client, server) = std.sim.SimNet.pair()?
         defer std.sys.Net.close_quiet(move server)
         begin(server)
 
         let samples: Vec<Sample> = []
-        let loss = provide { NoPoller } {
-            probe(move client, plan(10, 2_000, 3), FIRST_XID, mut samples)
+        let result = provide { NoPoller } {
+            try probe(move client, plan(10, 2_000, 3), FIRST_XID, mut samples)
         }
 
-        assert LinkLoss.CannotWait { cause: std.sys.IoError { kind: .Invalid, path: "" } }.message() == "cannot wait for replies: Invalid argument"
-        assert loss == .Some(LinkLoss.CannotWait { cause: std.sys.IoError { kind: .Invalid, path: "" } })
-        assert samples == [lost_on_time(0, 0), lost_on_time(1, 10 * MS), lost_on_time(2, 20 * MS)]
-        assert std.sys.Clock.now() == START + 20 * MS
+        let failure = nfspulse.reactor.Failure.NoPoller { cause: std.sys.IoError { kind: .Invalid, path: "" } }
+        assert result == .Err(failure.clone())
+        assert failure.message() == "cannot set up the probing loop: the system gave no poller (epoll): Invalid argument"
+        assert samples.len() == 0
+        assert std.sys.Clock.now() == START - 50 * MS
         let nothing: Vec<u8> = []
         assert received_by(server) == nothing
+
+        // The same without a connection: it fails, and reports nothing.
+        let none = provide { NoPoller } { try probe_without_link(plan(10, 2_000, 3), mut samples) }
+        assert none == .Err(failure.clone())
+        assert samples.len() == 0
     }
 }
 
@@ -1142,7 +1158,7 @@ test "without a connection, a probe that the client is too far behind to serve i
         std.sim.Env.advance_ns(1_000 * MS)
         let samples: Vec<Sample> = []
         provide { Stall(START + 5 * MS, START + 47 * MS) } {
-            probe_without_link(plan(10, 20, 5), mut samples)
+            probe_without_link(plan(10, 20, 5), mut samples)?
         }
         assert samples == [
             lost_on_time(0, 0),
@@ -1164,7 +1180,7 @@ test "after the connection is lost, a probe that the client is too far behind to
 
         let samples: Vec<Sample> = []
         let loss = provide { Stall(START + 5 * MS, START + 47 * MS) } {
-            probe(move client, plan(10, 20, 5), FIRST_XID, mut samples)
+            probe(move client, plan(10, 20, 5), FIRST_XID, mut samples)?
         }
 
         assert loss == .Some(LinkLoss.ServerClosed)
@@ -1223,7 +1239,7 @@ test "a stalled client sends its overdue probes at once, late, and measures from
 
         let samples: Vec<Sample> = []
         let loss = provide { Stall(START + 5 * MS, START + 27 * MS) } {
-            probe(move client, plan(10, 2_000, 4), FIRST_XID, mut samples)
+            probe(move client, plan(10, 2_000, 4), FIRST_XID, mut samples)?
         }
 
         assert loss == .None
@@ -1252,7 +1268,7 @@ test "a probe further behind than the timeout is not sent: it is lost and late" 
 
         let samples: Vec<Sample> = []
         let loss = provide { Stall(START + 5 * MS, START + 47 * MS) } {
-            probe(move client, plan(10, 20, 5), FIRST_XID, mut samples)
+            probe(move client, plan(10, 20, 5), FIRST_XID, mut samples)?
         }
 
         assert loss == .None
@@ -1276,10 +1292,11 @@ test "two stalls against a silent server leave every call lost once, and the led
     // time. The client is held up again from 240 to 360 ms, and 13 more slots are due.
     //
     // The loop of milestone 1 wrote all 13 before it got round to the 24 calls that had become
-    // overdue, so its ledger held 37 calls for a moment and had to double. The reactor writes
-    // four in a turn (`SENDS_PER_TURN`) and gives up the overdue calls at the end of that same
-    // turn: 28 calls at the fullest, and the ledger keeps its 32 seats. Nothing else differs:
-    // the same calls leave at the same moments and are lost at the same moments.
+    // overdue, so its ledger held 37 calls for a moment. The reactor writes four in a turn
+    // (`SENDS_PER_TURN`) and gives up the overdue calls at the end of that same turn: 28 calls
+    // at the fullest, in the one chunk that the ledger began with. Nothing else differs: the
+    // same calls leave at the same moments and are lost at the same moments. No slot is
+    // further behind the moment of its write than the 120 ms, so every one is sent.
     provide { World } {
         let (client, server) = std.sim.SimNet.pair()?
         defer std.sys.Net.close_quiet(move server)
@@ -1292,7 +1309,7 @@ test "two stalls against a silent server leave every call lost once, and the led
 
         assert ledger.lost_link == .None
         assert ledger.most_in_flight == 24 + nfspulse.endpoint.SENDS_PER_TURN
-        assert ledger.seats == 32
+        assert ledger.seats == nfspulse.flights.CHUNK_SEATS
         // Every slot has its one sample, in the order of the slots: the first 24 are given up
         // together at 360 ms and the last 13 at 480 ms. A probe is late unless it was due at
         // the very moment a stall ended.
@@ -1325,6 +1342,10 @@ test "after a write fails in the middle of a batch, the rest of the batch is jud
     // so does the reactor. The loop of milestone 1 took a fresh reading here, which the review
     // of phase A0 found.
     //
+    //  * The turn then gives up the call in flight, which is lost with its connection. Its
+    //    sample comes after those of the batch: the calls of a lost connection are reported
+    //    when the turn settles its ledger, a limited number in one turn, and not all at the
+    //    moment the connection ends.
     //  * The slots at 50, 60 and 70 ms are the next batch, read at 71 ms: lost when noticed,
     //    and not late sends.
     provide { World } {
@@ -1338,7 +1359,7 @@ test "after a write fails in the middle of a batch, the rest of the batch is jud
         let loss = provide { Stall(START - 1, START + 40 * MS) } {
             provide { RefusedWrite(1, .Broken) } {
                 provide { HeldWrite(1, 31 * MS) } {
-                    probe(move client, plan(10, 50, 8), FIRST_XID, mut samples)
+                    probe(move client, plan(10, 50, 8), FIRST_XID, mut samples)?
                 }
             }
         }
@@ -1346,10 +1367,10 @@ test "after a write fails in the middle of a batch, the rest of the batch is jud
         assert loss == .Some(LinkLoss.CannotSend { cause: std.sys.IoError { kind: .BrokenPipe, path: "" } })
         assert samples == [
             Sample { slot: 1, scheduled_ns: 10 * MS, sent_late: true, outcome: .Lost },
-            Sample { slot: 0, scheduled_ns: 0, sent_late: true, outcome: .Lost },
             lost_on_time(2, 20 * MS),
             lost_on_time(3, 30 * MS),
             lost_on_time(4, 40 * MS),
+            Sample { slot: 0, scheduled_ns: 0, sent_late: true, outcome: .Lost },
             lost_on_time(5, 50 * MS),
             lost_on_time(6, 60 * MS),
             lost_on_time(7, 70 * MS),
@@ -1359,41 +1380,101 @@ test "after a write fails in the middle of a batch, the rest of the batch is jud
     }
 }
 
-test "a batch that takes several turns is judged by the clock reading it began with" {
+test "no request is written further behind its slot than the timeout, however long the writes of its batch take, and such a slot uses no identifier" {
     // A probe every 10 ms with 50 ms to be answered, no answers, and a socket that takes 15 ms
     // for every write. The client is held up until 50 ms and finds six slots due, none more
-    // than 50 ms behind.
+    // than 50 ms behind by that reading of the clock.
     //
-    //  * First turn: four calls, written at 50, 65, 80 and 95 ms. It is 110 ms now.
-    //  * Second turn: the slots at 40 and 50 ms belong to the batch that was read at 50 ms, so
-    //    they are sent, at 110 and 125 ms, although the first is 70 ms behind by now. The calls
-    //    written at 50, 65 and 80 ms are given up at 140 ms.
-    //  * Third turn, a new batch read at 140 ms: the slots at 60, 70 and 80 ms are more than
-    //    50 ms behind and are not sent. Those at 90, 100 and 110 ms are, at 140, 155 and 170 ms.
+    // The reading says which slots belong to the batch. It does not say that a request may
+    // still be written: the clock is read again just before each write, and a slot that is
+    // more than 50 ms behind by then is lost and late, and nothing is written for it.
     //
-    // Nine calls leave. With a clock reading for every turn it would be eight.
+    //  * The slot at 0 ms is written at 50 ms, 50 ms behind. The write takes until 65 ms.
+    //  * The slot at 10 ms would be written at 65 ms, 55 ms behind: not written.
+    //  * The slots at 20 and 30 ms are written at 65 and 80 ms, 45 and 50 ms behind.
+    //  * The slot at 40 ms would be written at 95 ms, 55 ms behind: not written.
+    //  * The slot at 50 ms is written at 95 ms. It is 110 ms now, and the call of the first
+    //    slot is given up.
+    //  * The next batch is read at 110 ms: the six slots from 60 to 110 ms. The same happens
+    //    to them, 60 ms later: written at 110, 125, 140 and 155 ms, and the slots at 70 and
+    //    100 ms are not written.
+    //
+    // Eight calls leave, with eight consecutive identifiers. Before the clock was read for
+    // each write, the whole first batch left, its fifth request 70 ms behind its slot and 20 ms
+    // after it would have been given up as lost had it left on time: nine calls. That is what
+    // the review of phase A1 found.
     provide { World } {
         let (client, server) = std.sim.SimNet.pair()?
         defer std.sys.Net.close_quiet(move server)
         begin(server)
 
         let samples: Vec<Sample> = []
-        let loss = provide { Stall(START - 1, START + 50 * MS) } {
+        let ledger = provide { Stall(START - 1, START + 50 * MS) } {
             provide { SlowSocket(15 * MS, 0) } {
-                probe(move client, plan(10, 50, 12), FIRST_XID, mut samples)
+                probe_and_look(move client, plan(10, 50, 12), mut samples)?
             }
         }
 
-        assert loss == .None
-        let order = [0u64, 1, 2, 6, 7, 8, 3, 4, 5, 9, 10, 11]
+        assert ledger.lost_link == .None
+        // The slots that were not written are known at once. The calls are given up in the
+        // order they left: the first at the end of its own turn, four more at 170 ms, and the
+        // last three at 175, 190 and 205 ms.
+        let order = [1u64, 4, 0, 7, 10, 2, 3, 5, 6, 8, 9, 11]
         assert samples.len() == 12
         for position in 0..12u64 {
             let slot = order[position]
             assert samples[position] == Sample { slot, scheduled_ns: slot * 10 * MS, sent_late: true, outcome: .Lost }
         }
-        // The last call was written at 170 ms and is given up 50 ms later.
-        assert std.sys.Clock.now() == START + 220 * MS
-        assert received_by(server) == calls(9)
+        // The last call was written at 155 ms and is given up 50 ms later.
+        assert std.sys.Clock.now() == START + 205 * MS
+        // Eight calls, and the identifiers count up without a gap: a slot that was not written
+        // used none.
+        assert received_by(server) == calls(8)
+        // The four that were not written were found too old by the reading before their
+        // write, and not by the reading of their batch.
+        assert ledger.stale_slots == 4
+        // At the fullest: the three calls of the first batch that are not overdue at 110 ms,
+        // and the four of the second.
+        assert ledger.most_in_flight == 7
+    }
+}
+
+test "a request that would be written the whole timeout behind its slot is written, and one a nanosecond further behind is not" {
+    // One probe with 50 ms to be answered, and no answer. The client wakes on time and reads
+    // the clock for its batch: the slot is due, and not behind at all. Before it reads the
+    // clock for the write it is held up: for a nanosecond less than the timeout, for the
+    // timeout exactly, and for a nanosecond more.
+    for held_ns in [50 * MS - 1, 50 * MS, 50 * MS + 1] {
+        provide { World } {
+            let (client, server) = std.sim.SimNet.pair()?
+            defer std.sys.Net.close_quiet(move server)
+            begin(server)
+
+            let samples: Vec<Sample> = []
+            // The first reading at the start is the loop's, after its wait, and the second is
+            // the batch's.
+            let ledger = provide { HeldAfterReading(START, 1, held_ns) } {
+                probe_and_look(move client, plan(10, 50, 1), mut samples)?
+            }
+
+            // Lost and late either way: the request left more than a millisecond behind, or
+            // not at all because the client was too far behind.
+            assert samples == [Sample { slot: 0, scheduled_ns: 0, sent_late: true, outcome: .Lost }]
+            assert ledger.lost_link == .None
+            if held_ns <= 50 * MS {
+                // Written, and given up 50 ms after the write.
+                assert received_by(server) == calls(1)
+                assert ledger.stale_slots == 0
+                assert ledger.most_in_flight == 1
+                assert std.sys.Clock.now() == START + held_ns + 50 * MS
+            } else {
+                // Not written, and known at once.
+                assert received_by(server) == calls(0)
+                assert ledger.stale_slots == 1
+                assert ledger.most_in_flight == 0
+                assert std.sys.Clock.now() == START + held_ns
+            }
+        }
     }
 }
 
@@ -1431,8 +1512,8 @@ priv struct Arrival {
 ///
 /// The caller provides the simulated world, a fresh one for each script.
 priv fn check_script(seed: u64)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, std.test.Asserts }
-    fails { std.sys.IoError }
+    needs { nfspulse.sockopt.UserTimeout, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, std.test.Asserts }
+    fails { std.sys.IoError, nfspulse.reactor.Failure }
 {
     let dice = Dice { state: seed * 2 + 1 }
     let interval_ns = (1 + dice.roll(20)) * 500_000
@@ -1466,7 +1547,7 @@ priv fn check_script(seed: u64)
     }
 
     let samples: Vec<Sample> = []
-    let loss = probe(move client, Plan { start_ns: START, interval_ns, timeout_ns, count }, FIRST_XID, mut samples)
+    let loss = probe(move client, Plan { start_ns: START, interval_ns, timeout_ns, count }, FIRST_XID, mut samples)?
 
     assert loss == .None
     // Every probe has exactly one sample.
@@ -1501,22 +1582,24 @@ priv fn check_script(seed: u64)
     }
 }
 
-test "a client held up between the writes of one turn and twice more leaves every call lost once, in a ledger that doubles once" {
+test "a client held up between the writes of one turn sends none of the requests that grew too old meanwhile, and every slot still has its one outcome" {
     // A probe every 10 ms with 200 ms to be answered, and no answers: the proportion of the
     // default settings.
     //
     //  * Held up from before the start until 200 ms. The loop reads the clock and finds 21
     //    slots due. It writes the first call, and is held up again until 399 ms before it
-    //    writes the other 20, whose deadlines are therefore at 599 ms. They belong to the batch
-    //    of the clock reading at 200 ms, so none of them is too late to send.
+    //    gets to the second. By then the 19 slots from 10 to 190 ms are more than 200 ms
+    //    behind: they are lost and late, and nothing is written for them. Only the slot at
+    //    200 ms is still in time, and leaves at 399 ms. Before the clock was read for each
+    //    write, all twenty left here, the second of them 389 ms behind its slot.
     //  * The next batch follows at once: the 19 slots due from 210 to 390 ms leave at 399 ms.
-    //  * Held up from 400 to 598 ms: the 20 slots due in that time leave. Only the very first
-    //    call is overdue; 59 are left, with their deadlines at 599 and 798 ms.
+    //  * Held up from 400 to 598 ms: the 20 slots due in that time leave, and the very first
+    //    call is given up. 40 calls are in flight, with their deadlines at 599 and 798 ms.
     //  * Held up from 599 to 798 ms: 20 more slots are due. The reactor writes four of them and
-    //    then gives up the 59, all overdue by now: 63 calls at the fullest.
+    //    then gives up the 40, all overdue by now: 44 calls at the fullest.
     //
-    // The loop of milestone 1 wrote all 20 first and held 79 calls in 128 seats. The reactor
-    // needs 64. The test after this one has the limit for every case, and a case that reaches it.
+    // The pause of 199 ms in the middle of a batch leads to no burst of what was missed: 61
+    // calls leave in all, and each of the 80 slots has one outcome.
     provide { World } {
         let (client, server) = std.sim.SimNet.pair()?
         defer std.sys.Net.close_quiet(move server)
@@ -1532,38 +1615,45 @@ test "a client held up between the writes of one turn and twice more leaves ever
         }
 
         assert ledger.lost_link == .None
-        assert ledger.most_in_flight == 59 + nfspulse.endpoint.SENDS_PER_TURN
-        // The ledger doubled once, and went back to its first size when it was empty.
-        assert ledger.seats == 32
-        // Every slot has its one sample, in the order of the slots, and every call left late.
+        assert ledger.most_in_flight == 40 + nfspulse.endpoint.SENDS_PER_TURN
+        assert ledger.seats == nfspulse.flights.CHUNK_SEATS
+        // Every slot has its one sample. The 19 that were not written are known first, then
+        // the calls in the order they left. Every one is late: written late, or not written
+        // because the client was too far behind.
         assert samples.len() == 80
-        for slot in 0..80u64 {
-            assert samples[slot] == Sample { slot, scheduled_ns: slot * 10 * MS, sent_late: true, outcome: .Lost }
+        for position in 0..80u64 {
+            let slot = if position < 19 { position + 1 } else if position == 19 { 0 } else { position }
+            assert samples[position] == Sample { slot, scheduled_ns: slot * 10 * MS, sent_late: true, outcome: .Lost }
         }
         assert std.sys.Clock.now() == START + 998 * MS
-        assert received_by(server) == calls(80)
+        assert received_by(server) == calls(61)
+        // The 19 were in time by the reading of their batch, and too old by the reading
+        // before their write.
+        assert ledger.stale_slots == 19
     }
 }
 
-test "the stalls that fill the ledger most leave 3q + 3 calls and a turn's writes in it, and each call is lost once" {
+test "the stalls that fill the ledger most leave 2q + 2 calls and a turn's writes in it, and each slot has its one outcome" {
     // A probe every 10 ms with 59 ms to be answered, and no answers: q = 59 / 10 = 5, and a
     // turn writes four calls. `scripts/ring-bound-search.py` visits every placement of stalls
     // on a model of the reactor and finds that the ledger never holds more than
-    // q + 1 + ceil(2 * 59 / 10) + 4 = 22 calls, which is 3q + 3 + 4. This is the way there
-    // that the search gives, through the reactor itself. Times are from the start of the run.
+    // ceil(2 * 59 / 10) + 4 = 16 calls, which is 2q + 2 + 4. This is a way there, through the
+    // reactor itself. Times are from the start of the run.
     //
     //  * Held up in its first wait until 59 ms, the client reads the clock and finds the six
     //    slots from 0 to 50 ms due, none more than 59 ms behind.
-    //  * Held up again before it writes the first of them, until 117 ms. The six calls leave
-    //    at 117 ms, four in one turn and two in the next, and are given up at 176 ms.
+    //  * Held up again before it writes the first of them, until 117 ms. By then each of the
+    //    six is more than 59 ms behind: none is written, and all are lost and late. Before
+    //    the clock was read for each write, the six left here, which is where the limit of
+    //    phase A1 had its third `q + 1` from.
     //  * The next batch is read at 117 ms: the six slots from 60 to 110 ms, none more than
-    //    59 ms behind. Their calls leave at 117 ms as well: twelve calls, all to be given up
-    //    at 176 ms.
-    //  * The slots from 120 to 170 ms are served on time: eighteen calls, none overdue yet.
+    //    59 ms behind. Their calls leave at 117 ms, four in one turn and two in the next, and
+    //    are to be given up at 176 ms.
+    //  * The slots from 120 to 170 ms are served on time: twelve calls, none overdue yet.
     //  * Held up in the wait that ends at 176 ms, until 210 ms. The slots from 180 to 210 ms
-    //    are due, and the turn writes their four calls before it looks for overdue ones: 22.
+    //    are due, and the turn writes their four calls before it looks for overdue ones: 16.
     //
-    // After that the turn gives up the first twelve and four of the six that were on time:
+    // After that the turn gives up the first six and four of the six that were on time:
     // 210 ms is past the deadline of each.
     provide { World } {
         let (client, server) = std.sim.SimNet.pair()?
@@ -1572,18 +1662,21 @@ test "the stalls that fill the ledger most leave 3q + 3 calls and a turn's write
 
         let samples: Vec<Sample> = []
         let ledger = provide { TwoStalls(START - 1, START + 59 * MS, START + 176 * MS, START + 210 * MS) } {
-            provide { HeldAfterReading(START + 59 * MS, 58 * MS) } {
+            // The first reading at 59 ms is the loop's, after its wait, and the second is the
+            // batch's.
+            provide { HeldAfterReading(START + 59 * MS, 1, 58 * MS) } {
                 probe_and_look(move client, plan(10, 59, 22), mut samples)?
             }
         }
 
         let q = 59 / 10
         assert ledger.lost_link == .None
-        assert ledger.most_in_flight == 3 * q + 3 + nfspulse.endpoint.SENDS_PER_TURN
+        assert ledger.most_in_flight == 2 * q + 2 + nfspulse.endpoint.SENDS_PER_TURN
         assert ledger.most_in_flight == nfspulse.capacity.most_calls(10 * MS, 59 * MS, 1)
-        assert ledger.seats == 32
+        assert ledger.seats == nfspulse.flights.CHUNK_SEATS
         // Every slot has its one sample, in the order of the slots. Only the six that were
-        // served in their own turn left on time.
+        // served in their own turn, and the one due at the very moment the second stall ended,
+        // left on time.
         assert samples.len() == 22
         for slot in 0..22u64 {
             let sent_late = slot < 12 || (slot >= 18 && slot < 21)
@@ -1591,7 +1684,11 @@ test "the stalls that fill the ledger most leave 3q + 3 calls and a turn's write
         }
         // The last call left at 210 ms and is given up 59 ms later.
         assert std.sys.Clock.now() == START + 269 * MS
-        assert received_by(server) == calls(22)
+        // The six slots that were not written used no identifier.
+        assert received_by(server) == calls(16)
+        // They were in time by the reading of their batch, and too old by the reading before
+        // their write: the client was held up between the two.
+        assert ledger.stale_slots == 6
     }
 }
 

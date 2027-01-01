@@ -9,27 +9,85 @@ there. The sources in this directory are never changed.
     scripts/mutation-check.py                   # every defect
     scripts/mutation-check.py flights prober    # only the defects in files whose name contains one of these
     scripts/mutation-check.py --named TEXT      # only the defects whose name contains TEXT; may be given several times
+    scripts/mutation-check.py --jobs 1          # one defect at a time; the default is two side by side
+    scripts/mutation-check.py --whole           # the whole suite for every defect, as before phase A2
+    scripts/mutation-check.py --plant-only      # only check that every defect can still be planted
 
 Exit status 0 if every defect was caught, 1 if one survived or hung, 2 if a defect could not be
-planted because its text is no longer in the source (then this list needs an update). A defect
-that the compiler refuses is counted apart: it is caught, but it says nothing about the tests.
+planted because its text is no longer in the source, or is there more than once (then this list
+needs an update). A defect that the compiler refuses is counted apart: it is caught, but it
+says nothing about the tests.
+
+The whole suite takes about a minute, which is too long for some hundreds of defects. So the
+tests that are written for the file with the defect run first (`TESTS_FOR`), and a defect that
+one of them catches is caught. Only a defect that gets past them is run against the whole
+suite, and only one that gets past that has SURVIVED. What this leaves out: a defect that its
+own tests catch is not shown to the other tests, so a test elsewhere that it would have hung
+is not seen. `--whole` shows every defect to every test.
 
 A defect must be caught by a test that fails, not by a clock that runs out. A run that does not
 end within the time limit, or in which the test runner had to stop a test after its own limit
 of 30 seconds, gets the verdict HUNG and fails the check. On the simulated clock a wrong loop
 can wait for ever at one instant; the watchdog of src/watch_tests.blood turns that into a test
 failure within seconds, and HUNG says that some loop got past it.
+
+The time limit is for one run of `blood test`. It was 120 seconds while the suite took 25, and
+is 300 now that the suite takes 60 and two runs share the machine's two processors.
 """
 
+import argparse
+import concurrent.futures
 import os
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TIME_LIMIT_SECONDS = 120
+TIME_LIMIT_SECONDS = 300
+
+# The tests that are written for each source file, in the order they are tried: a list of runs
+# of `blood test`, each with the test files of that run. The whole suite follows them.
+TESTS_FOR = {
+    "src/xdr.blood": [["xdr"]],
+    "src/rpc.blood": [["rpc", "reference_vectors"]],
+    "src/nfs3.blood": [["nfs3", "reference_vectors"]],
+    "src/schedule.blood": [["schedule", "statistics_vectors"]],
+    "src/flights.blood": [["flights"]],
+    "src/prober.blood": [["prober"]],
+    "src/endpoint.blood": [["endpoint", "prober"], ["reactor", "reactor_a2"]],
+    "src/reactor.blood": [["reactor", "reactor_a2"]],
+    "src/handshake.blood": [["reactor_a2"]],
+    "src/capacity.blood": [["capacity"]],
+    "src/histogram.blood": [["histogram", "statistics_vectors"]],
+    "src/summary.blood": [["summary", "statistics_vectors"]],
+    "src/outbox.blood": [["outbox"], ["headless"]],
+    "src/sockopt.blood": [["sockopt"]],
+    "src/headless.blood": [["headless"]],
+    "src/options.blood": [["options"]],
+}
+
+# The counting of one RPC probe and of one handshake in summary.blood, which several defects
+# below rearrange.
+RPC_COUNTED = (
+    "    t.probes += 1\n"
+    "    if sample.sent_late { t.late_sends += 1 }\n"
+    "    match sample.outcome {\n"
+    "        .Answered { latency_ns } => t.record_latency(latency_ns),\n"
+    "        .Lost => t.lost += 1,\n"
+    "        .ErrorReply { .. } => t.error_replies += 1,\n"
+)
+HANDSHAKE_COUNTED = (
+    "    t.probes += 1\n"
+    "    if sample.sent_late { t.late_sends += 1 }\n"
+    "    match sample.outcome {\n"
+    "        .Answered { latency_ns } => t.record_latency(latency_ns),\n"
+    "        .Lost => t.lost += 1,\n"
+    "        .Refused => t.error_replies += 1,\n"
+)
 
 # (name, file, old text, new text). The old text must occur exactly once in the file.
 DEFECTS = [
@@ -111,7 +169,22 @@ DEFECTS = [
     ("rpc: lent record not dropped", "src/rpc.blood",
      "    if a.lent {\n        a.record.clear()\n        a.lent = false\n    }\n", ""),
     ("rpc: fragment data includes its mark", "src/rpc.blood",
-     "a.record.push_bytes(a.unparsed.view_range(RECORD_MARK_SIZE, fragment_end))", "a.record.push_bytes(a.unparsed.view_range(0, fragment_end))"),
+     "a.record.push_bytes(a.unparsed.view_range(a.used + RECORD_MARK_SIZE, fragment_end))",
+     "a.record.push_bytes(a.unparsed.view_range(a.used, fragment_end))"),
+    # The assembler keeps the bytes it has used up until it runs out of whole fragments.
+    ("rpc: the bytes used up count as held back", "src/rpc.blood",
+     "a.unparsed.len() - a.used + (if a.lent", "a.unparsed.len() + (if a.lent"),
+    ("rpc: the bytes used up are dropped and still counted as used up", "src/rpc.blood",
+     "    a.unparsed.consume(a.used)\n    a.used = 0\n", "    a.unparsed.consume(a.used)\n"),
+    ("rpc: the bytes used up are forgotten, not dropped", "src/rpc.blood",
+     "    a.unparsed.consume(a.used)\n    a.used = 0\n", "    a.used = 0\n"),
+    ("rpc: the end of a fragment is counted from the start of the buffer", "src/rpc.blood",
+     "let fragment_end = a.used + RECORD_MARK_SIZE + fragment_length", "let fragment_end = RECORD_MARK_SIZE + fragment_length"),
+    ("rpc: the record mark is read at the start of the buffer", "src/rpc.blood",
+     "std.bytes.Reader.new(a.unparsed.view_range(a.used, a.unparsed.len()))",
+     "std.bytes.Reader.new(a.unparsed.view_range(0, a.unparsed.len()))"),
+    ("rpc: a new stream starts where the old one was used up to", "src/rpc.blood",
+     "    a.lent = false\n    a.used = 0\n}", "    a.lent = false\n}"),
 
     # --- nfs3.blood ---
     ("nfs3: NULL is procedure 1", "src/nfs3.blood",
@@ -143,42 +216,99 @@ DEFECTS = [
      "    if s.remaining == .Some(0) { return .None }\n    .Some(Slot {", "    if s.remaining == .None { return .None }\n    .Some(Slot {"),
     ("schedule: slot numbers do not advance", "src/schedule.blood",
      "    s.next_number += 1\n", ""),
+    ("schedule: a handshake is due with its endpoint's NULL probe", "src/schedule.blood",
+     "    part * position + part / 2\n", "    part * position\n"),
+    ("schedule: a handshake is due with the next endpoint's NULL probe", "src/schedule.blood",
+     "    part * position + part / 2\n", "    part * position + part\n"),
+    ("schedule: the handshakes are spread over the whole interval", "src/schedule.blood",
+     "    let part = interval_ns / 2 / endpoints\n", "    let part = interval_ns / endpoints\n"),
 
     # --- flights.blood ---
-    ('flights: skipping an XID does nothing', 'src/flights.blood',
-     '    requires f.count == 0\n{\n    f.oldest_xid = f.oldest_xid.wrapping_add(1)\n}',
-     '    requires f.count == 0\n{\n    f.oldest_xid = f.oldest_xid.wrapping_add(0)\n}'),
-    ('flights: the ring never shrinks', 'src/flights.blood',
-     'if f.count == 0 && f.seats.len() > INITIAL_SEATS {',
-     'if f.count == 0 && f.seats.len() > INITIAL_SEATS * 1_000_000 {'),
-    ('flights: the ring shrinks while calls are in it', 'src/flights.blood',
-     'if f.count == 0 && f.seats.len() > INITIAL_SEATS {',
-     'if f.count <= 1 && f.seats.len() > INITIAL_SEATS {'),
+    # The ring of phase A1 is a ledger of chunks now, so the defects of growing and shrinking
+    # a ring are replaced by those of chunks, their table, and calls that are doomed.
+    ("flights: an XID that was used up without a call goes to the next call", "src/flights.blood",
+     "    f.seat_next(Seat { flight: NO_FLIGHT, open: false })\n    f.tidy(1)\n", ""),
+    ("flights: the seat of an XID without a call is not given back at once", "src/flights.blood",
+     "    f.tidy(1)\n", ""),
+    ("flights: emptied chunks are never given back", "src/flights.blood",
+     "        if f.oldest_seq & (CHUNK_SEATS - 1) == 0 { f.give_back_chunk(place) }\n", ""),
+    ("flights: the table of chunks shrinks while several chunks are in use", "src/flights.blood",
+     "if f.count == 0 && f.chunks.len() > FIRST_TABLE {",
+     "if f.count <= 2 * CHUNK_SEATS && f.chunks.len() > FIRST_TABLE {"),
     ('flights: the most in use is not kept', 'src/flights.blood',
      '    if f.count > f.peak { f.peak = f.count }\n',
      '    f.peak = f.count\n'),
-    ('flights: the seats for a number of calls are one doubling short', 'src/flights.blood',
-     '    while seats < calls { seats = seats * 2 }\n',
-     '    while seats * 2 < calls { seats = seats * 2 }\n'),
+    ("flights: the most chunks is not kept", "src/flights.blood",
+     "if f.allocated > f.peak_allocated { f.peak_allocated = f.allocated }",
+     "f.peak_allocated = f.allocated"),
+    ("flights: the chunks for a number of calls leave out the spare one", "src/flights.blood",
+     "(calls + CHUNK_SEATS - 1) / CHUNK_SEATS + 2", "(calls + CHUNK_SEATS - 1) / CHUNK_SEATS + 1"),
+    ("flights: the chunks for a number of calls are rounded down", "src/flights.blood",
+     "(calls + CHUNK_SEATS - 1) / CHUNK_SEATS + 2", "calls / CHUNK_SEATS + 2"),
+    ("flights: the table for a number of chunks is one doubling short", "src/flights.blood",
+     "    while places < chunks { places = places * 2 }\n",
+     "    while places * 2 < chunks { places = places * 2 }\n"),
+    ("flights: the bytes for a number of calls leave out the table", "src/flights.blood",
+     "chunks * chunk_bytes() + table_places_for(chunks) * std.mem.size_of<Vec<Seat>>()",
+     "chunks * chunk_bytes()"),
     ("flights: replies matched by order, not by XID", "src/flights.blood",
      "    let age = xid.raw.wrapping_sub(f.oldest_xid).to_u64()\n", "    let age = 0u64\n"),
     ("flights: an answered call can be answered again", "src/flights.blood",
-     "    if !f.seats[at].open { return .None }\n", ""),
+     "    if !f.chunks[place][at].open { return .None }\n", ""),
+    ("flights: a reply answers a call of the connection before", "src/flights.blood",
+     "    if age < f.doomed { return .None }\n", ""),
     ("flights: a call is overdue one nanosecond late", "src/flights.blood",
-     "if now_ns < flight.deadline_ns { return .None }", "if now_ns <= flight.deadline_ns { return .None }"),
+     "if f.doomed == 0 && now_ns < flight.deadline_ns { return .Nothing }",
+     "if f.doomed == 0 && now_ns <= flight.deadline_ns { return .Nothing }"),
     ("flights: overdue calls never leave", "src/flights.blood",
-     "    if now_ns < flight.deadline_ns { return .None }\n    f.take_oldest()\n", "    .None\n"),
-    ("flights: growing forgets the order", "src/flights.blood",
-     "let from = (f.head + index) & (old_length - 1)", "let from = index & (old_length - 1)"),
+     "if f.doomed == 0 && now_ns < flight.deadline_ns { return .Nothing }",
+     "if f.doomed == 0 { return .Nothing }"),
+    ("flights: a call of a lost connection waits for its deadline", "src/flights.blood",
+     "if f.doomed == 0 && now_ns < flight.deadline_ns { return .Nothing }",
+     "if now_ns < flight.deadline_ns { return .Nothing }"),
+    ("flights: a lost connection takes no call with it", "src/flights.blood",
+     "    f.doomed = f.count\n", ""),
+    ("flights: a lost connection spares its newest call", "src/flights.blood",
+     "    f.doomed = f.count\n", "    f.doomed = f.count.saturating_sub(1)\n"),
+    ("flights: a seat of a lost connection that is given back stays counted", "src/flights.blood",
+     "        if f.doomed > 0 { f.doomed -= 1 }\n", ""),
+    ("flights: calls of a lost connection are not due at once", "src/flights.blood",
+     "    if f.doomed > 0 { return .Some(0) }\n", ""),
+    ("flights: seats to give back are not due at once", "src/flights.blood",
+     "    if !f.chunks[place][at].open { return .Some(0) }\n", ""),
+    ("flights: a wider table keeps the chunks at their old places", "src/flights.blood",
+     "wider[number & (old_places * 2 - 1)] = std.mem.take(mut f.chunks[number & (old_places - 1)])",
+     "wider[number & (old_places - 1)] = std.mem.take(mut f.chunks[number & (old_places - 1)])"),
+    ("flights: the table is widened a chunk too late", "src/flights.blood",
+     "if span > f.chunks.len() { f.widen_table() }", "if span > f.chunks.len() + 1 { f.widen_table() }"),
+    ("flights: the place of a chunk ignores that the table has grown", "src/flights.blood",
+     "(seq / CHUNK_SEATS) & (f.chunks.len() - 1)", "(seq / CHUNK_SEATS) & (FIRST_TABLE - 1)"),
+    ("flights: a table that shrinks puts the chunk of the next seat at its first place", "src/flights.blood",
+     "small[(f.oldest_seq / CHUNK_SEATS) & (FIRST_TABLE - 1)] = std.mem.take(mut f.chunks[place])",
+     "small[0] = std.mem.take(mut f.chunks[place])"),
+    ("flights: a chunk is allocated while a spare one is kept", "src/flights.blood",
+     "        if f.spare.len() == 0 {\n            f.chunks[place] = Vec.filled(",
+     "        if true {\n            f.chunks[place] = Vec.filled("),
+    ("flights: a chunk that is freed stays counted", "src/flights.blood",
+     "        f.allocated -= 1\n", ""),
     ("flights: XID of the oldest does not advance", "src/flights.blood",
      "        f.oldest_xid = f.oldest_xid.wrapping_add(1)\n", ""),
-    ("flights: the ring grows a call too late", "src/flights.blood",
-     "    if f.count == f.seats.len() { f.grow() }\n", "    if f.count > f.seats.len() { f.grow() }\n"),
-    ("flights: the ring grows on every call", "src/flights.blood",
-     "    if f.count == f.seats.len() { f.grow() }\n", "    if f.count + 1 >= f.seats.len() / 2 { f.grow() }\n"),
-    ("flights: answered seats are never given back", "src/flights.blood",
-     "    f.open_count -= 1\n    f.give_back_seats()\n    .Some(flight)\n}\n\n/// The oldest open call",
-     "    f.open_count -= 1\n    .Some(flight)\n}\n\n/// The oldest open call"),
+    ("flights: the XID of the oldest call is one too high", "src/flights.blood",
+     "nfspulse.rpc.Xid { raw: f.oldest_xid }", "nfspulse.rpc.Xid { raw: f.oldest_xid.wrapping_add(1) }"),
+    ("flights: the next XID ignores the seats in use", "src/flights.blood",
+     "nfspulse.rpc.Xid { raw: f.oldest_xid.wrapping_add(f.count.to_u32()) }", "nfspulse.rpc.Xid { raw: f.oldest_xid }"),
+    ("flights: the seat of an answered call is not given back at once", "src/flights.blood",
+     "    f.open_count -= 1\n    f.tidy(CHUNK_SEATS)\n    .Some(flight)\n",
+     "    f.open_count -= 1\n    .Some(flight)\n"),
+    ("flights: the seat of a call that is given up is not given back at once", "src/flights.blood",
+     "    f.open_count -= 1\n    f.tidy(CHUNK_SEATS)\n    .GivenUp { flight }\n",
+     "    f.open_count -= 1\n    .GivenUp { flight }\n"),
+    ("flights: seats are given back without a limit", "src/flights.blood",
+     "if f.count == 0 || given_back == most { break }", "if f.count == 0 { break }"),
+    ("flights: seats are given back while their calls are open", "src/flights.blood",
+     "        if f.chunks[place][f.oldest_seq & (CHUNK_SEATS - 1)].open { break }\n", ""),
+    # Not planted: "the table of chunks never goes back to its first size". Nothing outside
+    # the ledger can see how many places its table has: `seats` counts the chunks.
 
     # --- prober.blood ---
     ("prober: a late reply counts", "src/prober.blood",
@@ -202,23 +332,25 @@ DEFECTS = [
      "    sent_ns.saturating_sub(due_ns) > LATE_SEND_THRESHOLD_NS\n", "    false\n"),
     ("prober: a send is late at the threshold", "src/prober.blood",
      "    sent_ns.saturating_sub(due_ns) > LATE_SEND_THRESHOLD_NS\n", "    sent_ns.saturating_sub(due_ns) >= LATE_SEND_THRESHOLD_NS\n"),
-    ("prober: probes after a lost connection are lost at once", "src/prober.blood",
-     "        std.sys.Clock.sleep(std.time.Duration { ns: wait_ns.to_i64() })\n", "        let _ = wait_ns\n        schedule.skip_ahead()\n"),
     ("prober: a late refusal is an error reply", "src/prober.blood",
      "    if received_ns > flight.deadline_ns { return .Lost }\n    match verdict {\n        .Refused { why } => .ErrorReply { why: .Rejected { why } },\n",
      "    if verdict is .Refused { why } { return .ErrorReply { why: .Rejected { why } } }\n    if received_ns > flight.deadline_ns { return .Lost }\n    match verdict {\n        .Refused { why } => .ErrorReply { why: .Rejected { why } },\n"),
+    # "probes after a lost connection are lost at once" was a defect of the prober's own loop.
+    # The loop is the reactor's now, and the defect is the endpoint's, below.
 
-    # --- endpoint.blood ---
+    # --- endpoint.blood: which slots are sent, and what becomes of the others ---
     ('endpoint: an overdue probe that is not sent is not late', 'src/endpoint.blood',
-     'e.report(slot, true, .Lost, mut out)',
-     'e.report(slot, false, .Lost, mut out)'),
+     '            // with a connection or without one.\n            e.report(slot, true, .Lost, .None, mut out)',
+     '            // with a connection or without one.\n            e.report(slot, false, .Lost, .None, mut out)'),
     ('endpoint: a probe without a connection counts as late', 'src/endpoint.blood',
-     '        } else {\n            e.report(slot, false, .Lost, mut out)\n        }',
-     '        } else {\n            e.report(slot, true, .Lost, mut out)\n        }'),
+     '        } else {\n            e.report(slot, false, .Lost, .None, mut out)\n        }',
+     '        } else {\n            e.report(slot, true, .Lost, .None, mut out)\n        }'),
     ('endpoint: without a connection, a probe far behind is not late', 'src/endpoint.blood',
      '} else if nfspulse.prober.is_too_late_to_send(slot.due_ns, now_ns, e.timeout_ns) {',
      '} else if e.state() == .Up && nfspulse.prober.is_too_late_to_send(slot.due_ns, now_ns, e.timeout_ns) {'),
-    ('endpoint: overdue probes are always sent', 'src/endpoint.blood',
+    # With a connection, a slot that the batch's reading lets through is stopped by the reading
+    # before its write. What tells the two apart is the count of slots that grew too old.
+    ('endpoint: a slot far behind is found out only before its write', 'src/endpoint.blood',
      '} else if nfspulse.prober.is_too_late_to_send(slot.due_ns, now_ns, e.timeout_ns) {',
      '} else if e.state() != .Up && nfspulse.prober.is_too_late_to_send(slot.due_ns, now_ns, e.timeout_ns) {'),
     ('endpoint: slots that came due during an attempt to connect are judged by their age', 'src/endpoint.blood',
@@ -237,17 +369,58 @@ DEFECTS = [
      'nfspulse.prober.is_too_late_to_send(slot.due_ns, now_ns, e.timeout_ns)',
      'nfspulse.prober.is_too_late_to_send(slot.due_ns, std.sys.Clock.now(), e.timeout_ns)'),
     ('endpoint: a batch that goes on in the next turn takes a new clock reading', 'src/endpoint.blood',
-     'if next.due_ns <= now_ns { e.batch_ns = .Some(now_ns) }',
-     'if next.due_ns <= now_ns { e.batch_ns = .Some(std.sys.Clock.now()) }'),
+     'e.batch_ns = .Some(now_ns)',
+     'e.batch_ns = .Some(std.sys.Clock.now())'),
     ('endpoint: a batch goes on when nothing more is due', 'src/endpoint.blood',
-     'if next.due_ns <= now_ns { e.batch_ns = .Some(now_ns) }',
-     'if next.due_ns > now_ns { e.batch_ns = .Some(now_ns) }'),
+     'if next.due_ns <= now_ns {\n                    e.batch_ns = .Some(now_ns)',
+     'if next.due_ns > now_ns {\n                    e.batch_ns = .Some(now_ns)'),
     ('endpoint: no limit on the writes of a turn', 'src/endpoint.blood',
      'if sends == SENDS_PER_TURN || taken == SLOTS_PER_TURN {',
      'if taken == SLOTS_PER_TURN {'),
     ('endpoint: no limit on the slots of a turn', 'src/endpoint.blood',
      'if sends == SENDS_PER_TURN || taken == SLOTS_PER_TURN {',
      'if sends == SENDS_PER_TURN {'),
+    ('endpoint: five writes to a turn', 'src/endpoint.blood',
+     'pub const SENDS_PER_TURN: u64 = 4', 'pub const SENDS_PER_TURN: u64 = 5'),
+    ('endpoint: one slot more to a turn', 'src/endpoint.blood',
+     'pub const SLOTS_PER_TURN: u64 = 256', 'pub const SLOTS_PER_TURN: u64 = 257'),
+    ('endpoint: a turn cut short by its writes is counted as cut short by its slots', 'src/endpoint.blood',
+     'if sends == SENDS_PER_TURN { e.counters.sends_cut += 1 } else { e.counters.slots_cut += 1 }',
+     'if sends == SENDS_PER_TURN { e.counters.slots_cut += 1 } else { e.counters.sends_cut += 1 }'),
+    ('endpoint: turns cut short by their writes are not counted', 'src/endpoint.blood',
+     'if sends == SENDS_PER_TURN { e.counters.sends_cut += 1 } else', 'if sends == SENDS_PER_TURN { } else'),
+    ('endpoint: without a connection the probes are lost before they are due', 'src/endpoint.blood',
+     'let .Some(slot) = e.schedule.take_due(now_ns) else { break }',
+     'let .Some(slot) = e.schedule.take_due(if e.state() == .Down { std.u64.MAX } else { now_ns }) else { break }'),
+    ('endpoint: an endpoint that starts down does not try to connect', 'src/endpoint.blood',
+     '    if e.state() == .Down && e.address.is_some() { e.retry_ns = .Some(0) }\n', ''),
+
+    # --- endpoint.blood: the clock reading before each write (review finding of phase A1) ---
+    ('endpoint: a request is written however old its slot has grown', 'src/endpoint.blood',
+     '    if nfspulse.prober.is_too_late_to_send(slot.due_ns, sent_ns, e.timeout_ns) {\n'
+     '        e.counters.stale_slots += 1\n'
+     '        e.report(slot, true, .Lost, .None, mut out)\n'
+     '        return false\n'
+     '    }\n', ''),
+    ('endpoint: a request is not written when its slot is exactly the timeout behind', 'src/endpoint.blood',
+     'if nfspulse.prober.is_too_late_to_send(slot.due_ns, sent_ns, e.timeout_ns) {',
+     'if sent_ns.saturating_sub(slot.due_ns) >= e.timeout_ns {'),
+    ('endpoint: a slot that has grown too old uses up an XID', 'src/endpoint.blood',
+     '        e.report(slot, true, .Lost, .None, mut out)\n        return false\n',
+     '        e.report(slot, true, .Lost, .None, mut out)\n        e.flights.skip_xid()\n        return false\n'),
+    ('endpoint: a slot that has grown too old has no outcome', 'src/endpoint.blood',
+     '        e.counters.stale_slots += 1\n        e.report(slot, true, .Lost, .None, mut out)\n',
+     '        e.counters.stale_slots += 1\n'),
+    ('endpoint: a slot that has grown too old is not a late send', 'src/endpoint.blood',
+     '        e.counters.stale_slots += 1\n        e.report(slot, true, .Lost, .None, mut out)\n',
+     '        e.counters.stale_slots += 1\n        e.report(slot, false, .Lost, .None, mut out)\n'),
+    ('endpoint: slots that have grown too old are not counted', 'src/endpoint.blood',
+     '        e.counters.stale_slots += 1\n', ''),
+    ('endpoint: a slot that has grown too old counts as a write of the turn', 'src/endpoint.blood',
+     '        return false\n    }\n    // One write, so that',
+     '        return true\n    }\n    // One write, so that'),
+
+    # --- endpoint.blood: writing a request ---
     ('endpoint: the XID of a write that failed is used again', 'src/endpoint.blood',
      '            e.flights.skip_xid()\n',
      ''),
@@ -255,14 +428,8 @@ DEFECTS = [
      '    e.request.clear()\n',
      ''),
     ('endpoint: the latency starts after the write', 'src/endpoint.blood',
-     '    let sent_ns = std.sys.Clock.now()\n    // One write, so that the request leaves in one segment.\n    let written = try std.sys.Net.send_from(fd, e.request, 0)\n',
-     '    let written = try std.sys.Net.send_from(fd, e.request, 0)\n    let sent_ns = std.sys.Clock.now()\n'),
-    ('endpoint: the latency ends before the read', 'src/endpoint.blood',
-     '    let received = try e.assembler.receive(fd, READ_MAX)\n    // The latency of every reply completed by this read ends here, before any decoding.\n    let received_ns = std.sys.Clock.now()\n',
-     '    let received_ns = std.sys.Clock.now()\n    let received = try e.assembler.receive(fd, READ_MAX)\n'),
-    ('endpoint: replies are timed when they are decoded, not when they were read', 'src/endpoint.blood',
-     'try e.handle_records(received_ns, mut out)',
-     'try e.handle_records(received_ns + (std.sys.Clock.now() - received_ns), mut out)'),
+     '    let written = try std.sys.Net.send_from(fd, e.request, 0)\n    let sent_late = nfspulse.prober.is_late_send(slot.due_ns, sent_ns)\n',
+     '    let written = try std.sys.Net.send_from(fd, e.request, 0)\n    let sent_ns = std.sys.Clock.now()\n    let sent_late = nfspulse.prober.is_late_send(slot.due_ns, sent_ns)\n'),
     ('endpoint: part of a call is taken for the whole', 'src/endpoint.blood',
      '.Ok(count) => if count == e.request.len() { .None }',
      '.Ok(count) => if count > 0 { .None }'),
@@ -270,50 +437,143 @@ DEFECTS = [
      '=> if cause.kind is .WouldBlock {',
      '=> if cause.kind is .BrokenPipe {'),
     ('endpoint: the probe of a failed write vanishes', 'src/endpoint.blood',
-     '        .Some(loss) => {\n            e.report(slot, sent_late, .Lost, mut out)\n',
-     '        .Some(loss) => {\n'),
+     '            e.report(slot, sent_late, .Lost, .Some(e.flights.next_xid()), mut out)\n',
+     ''),
     ('endpoint: the probe of a failed write is never late', 'src/endpoint.blood',
-     'e.report(slot, sent_late, .Lost, mut out)',
-     'e.report(slot, false, .Lost, mut out)'),
+     'e.report(slot, sent_late, .Lost, .Some(e.flights.next_xid()), mut out)',
+     'e.report(slot, false, .Lost, .Some(e.flights.next_xid()), mut out)'),
     ('endpoint: a failed write does not end the connection', 'src/endpoint.blood',
-     '            e.lose_link(mut poller, move loss, mut out)\n            // The server may have the request, or a part of it. Its XID is used up.\n            e.flights.skip_xid()\n',
-     '            let _ = loss\n'),
+     '            e.lose_link(mut poller, move loss, mut out)\n            e.flights.skip_xid()\n',
+     '            let _ = loss\n            e.flights.skip_xid()\n'),
     ('endpoint: the deadline ignores the timeout', 'src/endpoint.blood',
      'deadline_ns: sent_ns + e.timeout_ns,',
      'deadline_ns: sent_ns,'),
     ('endpoint: late sends are not noted on the call', 'src/endpoint.blood',
      '                deadline_ns: sent_ns + e.timeout_ns,\n                sent_late,\n',
      '                deadline_ns: sent_ns + e.timeout_ns,\n                sent_late: false,\n'),
-    ('endpoint: calls in flight vanish with the connection', 'src/endpoint.blood',
-     '        let .Some(flight) = e.flights.take_oldest() else { break }\n        out.push(Event { endpoint: e.index, what: .Probe { sample: lost(flight) } })\n',
-     '        let .Some(_) = e.flights.take_oldest() else { break }\n'),
-    ('endpoint: overdue calls vanish', 'src/endpoint.blood',
-     '        let .Some(flight) = e.flights.take_overdue(now_ns) else { break }\n        out.push(Event { endpoint: e.index, what: .Probe { sample: lost(flight) } })\n',
-     '        let .Some(_) = e.flights.take_overdue(now_ns) else { break }\n'),
+    ('endpoint: the longest time behind is the last one', 'src/endpoint.blood',
+     'if behind_ns > e.counters.behind_most_ns { e.counters.behind_most_ns = behind_ns }',
+     'e.counters.behind_most_ns = behind_ns'),
+    ('endpoint: the sum of the times behind is the last one', 'src/endpoint.blood',
+     'e.counters.behind_total_ns = add_lateness(e.counters.behind_total_ns, behind_ns)',
+     'e.counters.behind_total_ns = behind_ns'),
+    ('endpoint: the sum of the times behind overflows', 'src/endpoint.blood',
+     '    total_ns.saturating_add(behind_ns)\n', '    total_ns + behind_ns\n'),
+    ('endpoint: how far behind a request was written is not counted', 'src/endpoint.blood',
+     '            lateness.record(behind_ns)\n', ''),
+
+    # --- endpoint.blood: the XID that each outcome carries ---
+    ('endpoint: an answered probe carries no XID', 'src/endpoint.blood',
+     '.Probe { sample, xid: .Some(reply.xid) }', '.Probe { sample, xid: .None }'),
+    ('endpoint: a probe that was given up carries no XID', 'src/endpoint.blood',
+     '.Probe { sample: lost(flight), xid: .Some(xid) }', '.Probe { sample: lost(flight), xid: .None }'),
+    ('endpoint: a probe that was given up carries the XID of the call after it', 'src/endpoint.blood',
+     '.Probe { sample: lost(flight), xid: .Some(xid) }',
+     '.Probe { sample: lost(flight), xid: .Some(e.flights.oldest_xid()) }'),
+    ('endpoint: the probe of a failed write carries no XID', 'src/endpoint.blood',
+     'e.report(slot, sent_late, .Lost, .Some(e.flights.next_xid()), mut out)',
+     'e.report(slot, sent_late, .Lost, .None, mut out)'),
+    ('endpoint: the probe of a failed write carries the XID of the next call', 'src/endpoint.blood',
+     'e.report(slot, sent_late, .Lost, .Some(e.flights.next_xid()), mut out)',
+     'e.report(slot, sent_late, .Lost, .Some(nfspulse.rpc.Xid { raw: e.flights.next_xid().raw.wrapping_add(1) }), mut out)'),
+    ('endpoint: a probe that came due while a connection was opened carries an XID', 'src/endpoint.blood',
+     '            e.report(slot, false, .Lost, .None, mut out)\n        } else if',
+     '            e.report(slot, false, .Lost, .Some(e.flights.next_xid()), mut out)\n        } else if'),
+    ('endpoint: a probe without a connection carries an XID', 'src/endpoint.blood',
+     '        } else {\n            e.report(slot, false, .Lost, .None, mut out)\n        }',
+     '        } else {\n            e.report(slot, false, .Lost, .Some(e.flights.next_xid()), mut out)\n        }'),
+
+    # --- endpoint.blood: giving calls up ---
+    ('endpoint: calls that are given up vanish', 'src/endpoint.blood',
+     '.GivenUp { flight } => out.push(Event { endpoint: e.index, what: .Probe { sample: lost(flight), xid: .Some(xid) } }),',
+     '.GivenUp { .. } => {},'),
+    ('endpoint: calls in flight outlive their connection', 'src/endpoint.blood',
+     '    e.flights.doom()\n', ''),
+    ('endpoint: no limit on the calls given up in a turn', 'src/endpoint.blood',
+     'if steps == SETTLES_PER_TURN {', 'if steps == SETTLES_PER_TURN * 1_000_000 {'),
+    ('endpoint: one call fewer given up in a turn', 'src/endpoint.blood',
+     'pub const SETTLES_PER_TURN: u64 = 256', 'pub const SETTLES_PER_TURN: u64 = 255'),
+    ('endpoint: turns that leave calls to give up are not counted', 'src/endpoint.blood',
+     'if due_ns <= now_ns { e.counters.settles_cut += 1 }', 'if due_ns <= now_ns { e.counters.settles_cut += 0 }'),
+    ('endpoint: a turn that took slots says that it did nothing', 'src/endpoint.blood',
+     '    taken > 0\n}', '    false\n}'),
+    ('endpoint: a turn that gave calls up says that it did nothing', 'src/endpoint.blood',
+     '    steps > 0\n}', '    false\n}'),
+    ('endpoint: the wait ignores the next deadline', 'src/endpoint.blood',
+     '        if due_ns < wake_ns { wake_ns = due_ns }\n',
+     '        if due_ns < wake_ns { wake_ns = wake_ns }\n'),
+    ('endpoint: the wait ignores the next slot', 'src/endpoint.blood',
+     'if e.schedule.next_slot() is .Some(slot) { wake_ns = slot.due_ns }',
+     'if e.schedule.next_slot() is .Some(slot) { wake_ns = slot.due_ns + slot.due_ns / slot.due_ns }'),
+    ('endpoint: the wait ignores the next attempt to connect', 'src/endpoint.blood',
+     '        .Dial { at_ns } => if at_ns < wake_ns { wake_ns = at_ns },\n',
+     '        .Dial { at_ns } => if at_ns < wake_ns { wake_ns = wake_ns },\n'),
+    ('endpoint: the wait ignores the end of an attempt to connect', 'src/endpoint.blood',
+     '        .GiveUp { at_ns } => if at_ns < wake_ns { wake_ns = at_ns },\n',
+     '        .GiveUp { at_ns } => if at_ns < wake_ns { wake_ns = wake_ns },\n'),
+    ('endpoint: finished while calls are in flight', 'src/endpoint.blood',
+     'e.begun && e.schedule.is_finished() && e.flights.open() == 0',
+     'e.begun && e.schedule.is_finished()'),
+
+    # --- endpoint.blood: reading ---
+    ('endpoint: the latency ends before the read', 'src/endpoint.blood',
+     '    let received = try e.assembler.receive(fd, READ_MAX)\n    // The latency of every reply completed by this read ends here, before any decoding.\n    let received_ns = std.sys.Clock.now()\n',
+     '    let received_ns = std.sys.Clock.now()\n    let received = try e.assembler.receive(fd, READ_MAX)\n'),
+    ('endpoint: replies are timed when they are decoded, not when they were read', 'src/endpoint.blood',
+     'try e.handle_records(received_ns, mut out)',
+     'try e.handle_records(received_ns + (std.sys.Clock.now() - received_ns), mut out)'),
     ('endpoint: the end of the stream is ignored', 'src/endpoint.blood',
-     '            if count == 0 {\n                e.lose_link(mut poller, nfspulse.prober.LinkLoss.ServerClosed, mut out)\n                return\n            }\n',
+     '            if count == 0 {\n                e.lose_link(mut poller, nfspulse.prober.LinkLoss.ServerClosed, mut out)\n                return .Something\n            }\n',
      ''),
     ('endpoint: a read that fails is ignored', 'src/endpoint.blood',
-     '.Err(cause) => if !(cause.kind is .WouldBlock || cause.is_interrupted()) {',
-     '.Err(cause) => if cause.kind is .WouldBlock && cause.is_interrupted() {'),
+     '            if cause.kind is .WouldBlock || cause.is_interrupted() { return .Nothing }\n'
+     '            e.lose_link(mut poller, nfspulse.prober.LinkLoss.Failed { cause }, mut out)\n'
+     '            .Something\n',
+     '            let _ = cause\n            .Nothing\n'),
     ('endpoint: a read that finds nothing after all ends the connection', 'src/endpoint.blood',
-     '.Err(cause) => if !(cause.kind is .WouldBlock || cause.is_interrupted()) {',
-     '.Err(cause) => if !cause.is_interrupted() {'),
+     'if cause.kind is .WouldBlock || cause.is_interrupted() { return .Nothing }',
+     'if cause.is_interrupted() { return .Nothing }'),
     ('endpoint: an interrupted read ends the connection', 'src/endpoint.blood',
-     '.Err(cause) => if !(cause.kind is .WouldBlock || cause.is_interrupted()) {',
-     '.Err(cause) => if !(cause.kind is .WouldBlock) {'),
+     'if cause.kind is .WouldBlock || cause.is_interrupted() { return .Nothing }',
+     'if cause.kind is .WouldBlock { return .Nothing }'),
+    ('endpoint: a socket that is reported twice is read twice', 'src/endpoint.blood',
+     '    if e.read_ns.is_some() {\n        e.counters.repeated_events += 1\n        return .Nothing\n    }\n', ''),
+    ('endpoint: repeated reports of a socket are not counted', 'src/endpoint.blood',
+     '        e.counters.repeated_events += 1\n', ''),
+    # Not planted: "a repeated report of a socket counts as something heard" (`.Something` for
+    # `.Nothing` after the count above). It changes nothing: a report is a repeated one only
+    # after a read of the same turn, which has said `.Something` already, and the reactor asks
+    # only whether any report of the turn did. It survived the run of 2027-01-01.
+    ('endpoint: reads that took all there was room for are not counted', 'src/endpoint.blood',
+     'if count == READ_MAX { e.counters.reads_cut += 1 }', 'if count > READ_MAX { e.counters.reads_cut += 1 }'),
+    ('endpoint: a read takes twice as much', 'src/endpoint.blood',
+     'pub const READ_MAX: u64 = 16384', 'pub const READ_MAX: u64 = 32768'),
+    ('endpoint: replies that no call was waiting for are not counted', 'src/endpoint.blood',
+     '            e.counters.stray_replies += 1\n', ''),
     ('endpoint: what is left of a record goes to the next connection', 'src/endpoint.blood',
      '    e.swap_link(mut poller, .Up { fd: move fd })\n    e.assembler.reset()\n',
      '    e.swap_link(mut poller, .Up { fd: move fd })\n'),
+
+    # --- endpoint.blood: the connection, its sockets and their tokens ---
     ('endpoint: an event for the connection before is taken for this one', 'src/endpoint.blood',
-     '    if generation != e.generation { return false }\n',
+     '    if generation != e.generation { return .Stale }\n',
      ''),
     ('endpoint: the connection number stays when a socket is closed', 'src/endpoint.blood',
-     '    e.generation = e.generation.wrapping_add(1)\n',
+     '    e.generation = next_generation(e.generation)\n',
      ''),
     ('endpoint: the token leaves out the connection number', 'src/endpoint.blood',
-     'std.sys.Token { raw: (index << 32) | generation.to_u64() }',
-     'std.sys.Token { raw: (index << 32) | (generation.to_u64() & 0) }'),
+     'std.sys.Token { raw: (index << 32) | kind | generation.to_u64() }',
+     'std.sys.Token { raw: (index << 32) | kind | (generation.to_u64() & 0) }'),
+    ('endpoint: the token leaves out what the socket is for', 'src/endpoint.blood',
+     'std.sys.Token { raw: (index << 32) | kind | generation.to_u64() }',
+     'std.sys.Token { raw: (index << 32) | generation.to_u64() }'),
+    ('endpoint: the purposes that a token names are swapped', 'src/endpoint.blood',
+     'if token.raw & 0x8000_0000 == 0 { .Rpc } else { .Handshake }',
+     'if token.raw & 0x8000_0000 == 0 { .Handshake } else { .Rpc }'),
+    ('endpoint: the generation of a token takes in the bit of its purpose', 'src/endpoint.blood',
+     '(token.raw & 0x7fff_ffff).to_u32()', '(token.raw & 0xffff_ffff).to_u32()'),
+    ('endpoint: after the last generation comes one that no token can hold', 'src/endpoint.blood',
+     '    (generation + 1) & 0x7fff_ffff\n', '    generation + 1\n'),
     ('endpoint: the wait before the next attempt never grows', 'src/endpoint.blood',
      'e.retry_delay_ns = if delay_ns >= MAX_RETRY_DELAY_NS / 2 { MAX_RETRY_DELAY_NS } else { delay_ns * 2 }',
      'e.retry_delay_ns = delay_ns'),
@@ -329,35 +589,106 @@ DEFECTS = [
     ('endpoint: no attempt after the first', 'src/endpoint.blood',
      'e.retry_ns = .Some(std.sys.Clock.now() + delay_ns)',
      'e.retry_ns = .None'),
+    ('endpoint: attempts are planned before the run has begun', 'src/endpoint.blood',
+     'if e.address.is_none() || !e.begun {', 'if e.address.is_none() {'),
     ('endpoint: an attempt to connect is never given up', 'src/endpoint.blood',
      'let give_up_ns = std.sys.Clock.now() + e.timeout_ns',
      'let give_up_ns = std.u64.MAX - 1'),
     ('endpoint: an attempt to connect is given up at once', 'src/endpoint.blood',
      'let give_up_ns = std.sys.Clock.now() + e.timeout_ns',
      'let give_up_ns = std.sys.Clock.now()'),
-    ('endpoint: the wait ignores the next deadline', 'src/endpoint.blood',
-     '        if deadline_ns < wake_ns { wake_ns = deadline_ns }\n',
-     '        if deadline_ns < wake_ns { wake_ns = wake_ns }\n'),
-    ('endpoint: the wait ignores the next slot', 'src/endpoint.blood',
-     'if e.schedule.next_slot() is .Some(slot) { wake_ns = slot.due_ns }',
-     'if e.schedule.next_slot() is .Some(slot) { wake_ns = slot.due_ns + slot.due_ns / slot.due_ns }'),
-    ('endpoint: the wait ignores the next attempt to connect', 'src/endpoint.blood',
-     '        .Dial { at_ns } => if at_ns < wake_ns { wake_ns = at_ns },\n',
-     '        .Dial { at_ns } => if at_ns < wake_ns { wake_ns = wake_ns },\n'),
-    ('endpoint: the wait ignores the end of an attempt to connect', 'src/endpoint.blood',
-     '        .GiveUp { at_ns } => if at_ns < wake_ns { wake_ns = at_ns },\n',
-     '        .GiveUp { at_ns } => if at_ns < wake_ns { wake_ns = wake_ns },\n'),
-    ('endpoint: finished while calls are in flight', 'src/endpoint.blood',
-     'e.begun && e.schedule.is_finished() && e.flights.open() == 0',
-     'e.begun && e.schedule.is_finished()'),
-    ("endpoint: the poller's failure leaves the connection up", 'src/endpoint.blood',
-     '    e.lose_link(mut poller, nfspulse.prober.LinkLoss.CannotWait { cause: cause.clone() }, mut out)\n',
-     '    let _ = cause\n'),
+    ('endpoint: a socket that cannot be watched becomes the connection all the same', 'src/endpoint.blood',
+     '        .Err(why) => {\n            e.shut(mut poller, move fd)\n            e.lose_link(mut poller, move why, mut out)\n        },',
+     '        .Err(why) => {\n            let _ = why\n            e.come_up(mut poller, move fd, mut out)\n        },'),
+    ('endpoint: a socket that cannot be kept from blocking is used all the same', 'src/endpoint.blood',
+     'std.sys.Net.set_nonblocking(fd, true) catch { cause => fail nfspulse.prober.LinkLoss.Failed { cause } }',
+     'let _ = try std.sys.Net.set_nonblocking(fd, true)'),
+    ('endpoint: an attempt that ended badly becomes the connection', 'src/endpoint.blood',
+     '                .Err(cause) => {\n'
+     '                    e.shut(mut poller, move fd)\n'
+     '                    e.attempt_failed(move cause, mut out)\n'
+     '                },\n'
+     '            }\n'
+     '        },\n'
+     '        // Not an attempt: put it back as it was.\n',
+     '                .Err(cause) => {\n'
+     '                    let _ = cause\n'
+     '                    e.come_up(mut poller, move fd, mut out)\n'
+     '                },\n'
+     '            }\n'
+     '        },\n'
+     '        // Not an attempt: put it back as it was.\n'),
+    ('endpoint: an attempt whose socket cannot be watched goes on all the same', 'src/endpoint.blood',
+     'e.swap_link(mut poller, .Connecting { fd: move fd, give_up_ns })\n                    },\n'
+     '                    .Err(cause) => {\n'
+     '                        e.shut(mut poller, move fd)\n'
+     '                        e.attempt_failed(move cause, mut out)\n'
+     '                    },\n',
+     'e.swap_link(mut poller, .Connecting { fd: move fd, give_up_ns })\n                    },\n'
+     '                    .Err(cause) => {\n'
+     '                        let _ = cause\n'
+     '                        e.swap_link(mut poller, .Connecting { fd: move fd, give_up_ns: std.sys.Clock.now() + e.timeout_ns })\n'
+     '                    },\n'),
+    ('endpoint: an attempt that ended well becomes the connection though its socket cannot be watched', 'src/endpoint.blood',
+     '.Ok(_) => e.come_up(mut poller, move fd, mut out),\n'
+     '                        .Err(cause) => {\n'
+     '                            e.shut(mut poller, move fd)\n'
+     '                            e.attempt_failed(move cause, mut out)\n'
+     '                        },\n',
+     '.Ok(_) => e.come_up(mut poller, move fd, mut out),\n'
+     '                        .Err(cause) => {\n'
+     '                            let _ = cause\n'
+     '                            e.come_up(mut poller, move fd, mut out)\n'
+     '                        },\n'),
+    ('endpoint: lost connections are not counted', 'src/endpoint.blood',
+     '    e.counters.lost_links += 1\n', ''),
+    ('endpoint: failed attempts are not counted', 'src/endpoint.blood',
+     '    e.counters.failed_attempts += 1\n', ''),
     ('endpoint: a retired endpoint keeps its socket', 'src/endpoint.blood',
      '    e.swap_link(mut poller, .Down)\n    e.retry_ns = .None\n    e.address = .None\n    e.retired = true\n',
      '    e.retry_ns = .None\n    e.address = .None\n    e.retired = true\n'),
+    # Not planted: "a closed socket stays with the poller" (`shut` without `deregister_fd`, and
+    # the same in `Shaker.end`). Closing a descriptor takes it off the poller, on Linux and on
+    # the simulated host, and the program is written not to depend on either.
 
-    # --- reactor.blood ---
+    # --- endpoint.blood: TCP_USER_TIMEOUT on every RPC connection ---
+    ('endpoint: a connection that is there at once is not told when to give up', 'src/endpoint.blood',
+     '            .Connected { fd } => match try nfspulse.sockopt.UserTimeout.set(fd, nfspulse.sockopt.milliseconds_for(e.timeout_ns)) {\n'
+     '                .Ok(_) => e.adopt(mut poller, move fd, mut out),\n'
+     '                // A connection that cannot be told to give up is not used, as in the\n'
+     '                // reference: it could look alive for minutes after its server has gone.\n'
+     '                .Err(cause) => {\n'
+     '                    e.shut(mut poller, move fd)\n'
+     '                    e.attempt_failed(move cause, mut out)\n'
+     '                },\n'
+     '            },\n',
+     '            .Connected { fd } => e.adopt(mut poller, move fd, mut out),\n'),
+    ('endpoint: a connection that cannot be told when to give up is used', 'src/endpoint.blood',
+     '                .Err(cause) => {\n'
+     '                    e.shut(mut poller, move fd)\n'
+     '                    e.attempt_failed(move cause, mut out)\n'
+     '                },\n'
+     '            },\n',
+     '                .Err(cause) => {\n'
+     '                    let _ = cause\n'
+     '                    e.adopt(mut poller, move fd, mut out)\n'
+     '                },\n'
+     '            },\n'),
+    ('endpoint: an attempt under way is not told when to give up', 'src/endpoint.blood',
+     'let tuned: Result<(), std.sys.IoError> = try nfspulse.sockopt.UserTimeout.set(fd, nfspulse.sockopt.milliseconds_for(e.timeout_ns))',
+     'let tuned: Result<(), std.sys.IoError> = .Ok(())'),
+    ('endpoint: an attempt under way is told to give up after twice the timeout', 'src/endpoint.blood',
+     'let tuned: Result<(), std.sys.IoError> = try nfspulse.sockopt.UserTimeout.set(fd, nfspulse.sockopt.milliseconds_for(e.timeout_ns))',
+     'let tuned: Result<(), std.sys.IoError> = try nfspulse.sockopt.UserTimeout.set(fd, nfspulse.sockopt.milliseconds_for(e.timeout_ns * 2))'),
+    ('endpoint: an attempt goes on though it cannot be told when to give up', 'src/endpoint.blood',
+     '                    .Err(cause) => {\n'
+     '                        e.shut(mut poller, move fd)\n'
+     '                        e.attempt_failed(move cause, mut out)\n'
+     '                        return\n'
+     '                    },\n',
+     '                    .Err(_) => {},\n'),
+
+    # --- reactor.blood: a turn ---
     ('reactor: every turn starts with the first endpoint', 'src/reactor.blood',
      'let first = r.stats.turns % count',
      'let first = r.stats.turns % count * 0'),
@@ -365,63 +696,271 @@ DEFECTS = [
      '    for step in 0..count {\n        let at = (first + step) % count\n',
      '    for step in 0..count - 1 {\n        let at = (first + step) % count\n'),
     ('reactor: calls are not given up', 'src/reactor.blood',
-     '        r.endpoints[at].expire(mut out)\n',
+     '            if r.endpoints[at].settle(mut out) { worked = true }\n',
      ''),
     ('reactor: attempts to connect are not tended', 'src/reactor.blood',
-     '        r.endpoints[at].tend(mut r.poller, mut out)\n',
+     '            if r.endpoints[at].tend(mut r.poller, mut out) { worked = true }\n',
      ''),
     ('reactor: overdue calls are given up before the due probes are sent', 'src/reactor.blood',
-     '        r.endpoints[at].send_due(mut r.poller, mut out)\n        r.endpoints[at].expire(mut out)\n',
-     '        r.endpoints[at].expire(mut out)\n        r.endpoints[at].send_due(mut r.poller, mut out)\n'),
+     '            if r.endpoints[at].send_due(mut r.poller, mut r.lateness, mut out) { worked = true }\n            if r.endpoints[at].settle(mut out) { worked = true }\n',
+     '            if r.endpoints[at].settle(mut out) { worked = true }\n            if r.endpoints[at].send_due(mut r.poller, mut r.lateness, mut out) { worked = true }\n'),
     ('reactor: the wait is for the latest endpoint, not the earliest', 'src/reactor.blood',
-     '            if at_ns < wake_ns { wake_ns = at_ns }\n        }\n    }\n',
-     '            if at_ns > wake_ns || wake_ns == std.u64.MAX { wake_ns = at_ns }\n        }\n    }\n'),
+     '                if at_ns < wake_ns { wake_ns = at_ns }\n            }\n        }\n        if r.shakers[at].step',
+     '                if at_ns > wake_ns || wake_ns == std.u64.MAX { wake_ns = at_ns }\n            }\n        }\n        if r.shakers[at].step'),
+    ('reactor: the wait ignores the handshakes', 'src/reactor.blood',
+     '        if r.shakers[at].wake_ns() is .Some(at_ns) {\n            if at_ns < wake_ns { wake_ns = at_ns }\n        }\n',
+     ''),
+    ('reactor: the handshakes are not made', 'src/reactor.blood',
+     '        if r.shakers[at].step(mut r.poller, mut out) { worked = true }\n',
+     ''),
     ('reactor: a finished endpoint is not retired', 'src/reactor.blood',
-     '            r.endpoints[at].retire(mut r.poller)\n            continue\n',
-     '            continue\n'),
+     '            if r.endpoints[at].is_finished() {\n                r.endpoints[at].retire(mut r.poller)\n            } else if',
+     '            if r.endpoints[at].is_finished() {\n            } else if'),
+    ('reactor: a run is finished while handshakes have no outcome', 'src/reactor.blood',
+     '        if r.shakers[index].has_begun() && !r.shakers[index].is_finished() { return false }\n',
+     ''),
     # Not planted: "replies are decoded before the other sockets are read". The reactor reads
     # every ready socket before it decodes anything, so that no reply waits to be read, and so
     # to be timed, while another endpoint's replies are decoded. Decoding takes no time on the
     # simulated clock, so the two orders give the same samples there, and no test can tell
     # them apart. What the order is worth shows in scripts/measure-reactor.py, not here.
+    # Not planted either: "what a handshake's socket reported is decoded as replies" (`digest`
+    # for every purpose). `digest` does nothing for an endpoint that has not read in the turn.
     ('reactor: what was read is not decoded in the same turn', 'src/reactor.blood',
-     '        if at < count { r.endpoints[at].digest(mut r.poller, mut out) }\n',
-     '        if at + 1 < count { r.endpoints[at].digest(mut r.poller, mut out) }\n'),
+     'if at < count && nfspulse.endpoint.purpose_of(token) == .Rpc { r.endpoints[at].digest(mut r.poller, mut out) }',
+     'if at + 1 < count && nfspulse.endpoint.purpose_of(token) == .Rpc { r.endpoints[at].digest(mut r.poller, mut out) }'),
     ('reactor: an event for no endpoint is not checked', 'src/reactor.blood',
-     '        let fresh = at < count && r.endpoints[at].ready(',
-     '        let fresh = at <= count && r.endpoints[at].ready('),
+     '        if at >= count {\n            r.stats.stale_events += 1\n',
+     '        if at > count {\n            r.stats.stale_events += 1\n'),
     ('reactor: only the first event of a wait is handled', 'src/reactor.blood',
-     '    for position in 0..reported {\n        let token = r.ready[position].token\n',
-     '    for position in 0..1 {\n        let token = r.ready[position].token\n'),
-    ("reactor: the poller's failure is ignored", 'src/reactor.blood',
-     '            r.go_blind(cause, mut out)\n            return\n',
-     '            let _ = cause\n            return\n'),
-    ('reactor: without a poller it does not sleep', 'src/reactor.blood',
-     '        std.sys.Clock.sleep(std.time.Duration { ns: remaining_ns.to_i64() })\n        return\n',
-     '        return\n'),
+     '    for position in 0..reported {\n        let token = r.ready[position].token\n        if token == CALLERS_TOKEN {',
+     '    for position in 0..1 {\n        let token = r.ready[position].token\n        if token == CALLERS_TOKEN {'),
+    ('reactor: only what the first event of a wait read is decoded', 'src/reactor.blood',
+     '    for position in 0..reported {\n        let token = r.ready[position].token\n        let at = nfspulse.endpoint.index_of(token)\n        if at < count &&',
+     '    for position in 0..1 {\n        let token = r.ready[position].token\n        let at = nfspulse.endpoint.index_of(token)\n        if at < count &&'),
     ('reactor: connecting before the run does not wait for slow servers', 'src/reactor.blood',
-     '        if !r.is_connecting() { break }\n        r.turn(mut out)\n',
+     '        if !r.is_connecting() { break }\n        r.turn(mut out)?\n',
      '        if !r.is_connecting() { break }\n        break\n'),
     ('reactor: the wait ends a millisecond late', 'src/reactor.blood',
      'let remaining_ns = wake_ns.saturating_sub(std.sys.Clock.now())',
      'let remaining_ns = wake_ns.saturating_sub(std.sys.Clock.now()) + 1_000_000'),
 
+    # --- reactor.blood: what the loop counts about itself ---
+    ('reactor: the events of the first half of a turn are not counted', 'src/reactor.blood',
+     '    r.worked = worked\n    r.count_reported(out.len())\n', '    r.worked = worked\n'),
+    ('reactor: the events of the second half of a turn are not counted', 'src/reactor.blood',
+     '    r.count_reported(out.len())\n    // Reports that were for nobody', '    // Reports that were for nobody'),
+    ('reactor: the events of a turn are counted from the start of the run', 'src/reactor.blood',
+     '    r.reported_from = out.len()\n', ''),
+    ('reactor: waits that ended with reports are not counted', 'src/reactor.blood',
+     '    r.stats.waits_with_events += 1\n', ''),
+    ('reactor: the most reports of a wait is the last number', 'src/reactor.blood',
+     'if reported > r.stats.most_events { r.stats.most_events = reported }', 'r.stats.most_events = reported'),
+    ('reactor: the most events of a turn is not kept', 'src/reactor.blood',
+     'if reported > r.stats.most_reported { r.stats.most_reported = reported }', 'r.stats.most_reported = reported'),
+    ('reactor: the 99th percentile of the times behind is the 99.9th', 'src/reactor.blood',
+     'p99_ns: r.lateness.value_at(990),', 'p99_ns: r.lateness.value_at(999),'),
+    ('reactor: the median of the times behind is the 99th percentile', 'src/reactor.blood',
+     'p50_ns: r.lateness.value_at(500),', 'p50_ns: r.lateness.value_at(990),'),
+
+    ('reactor: a descriptor of the caller that cannot be watched is passed over in silence', 'src/reactor.blood',
+     '    std.sys.Poll.register_fd(mut r.poller, fd, CALLERS_TOKEN, std.sys.Interest.of(.Readable))?\n',
+     '    let _ = try std.sys.Poll.register_fd(mut r.poller, fd, CALLERS_TOKEN, std.sys.Interest.of(.Readable))\n'),
+
+    # --- reactor.blood: whose socket an event is for ---
+    ("reactor: a report for a handshake's socket goes to the RPC connection, and the other way round", 'src/reactor.blood',
+     '            .Rpc => match r.endpoints[at].ready(', '            .Handshake => match r.endpoints[at].ready('),
+    ('reactor: events for no endpoint are not counted', 'src/reactor.blood',
+     '        if at >= count {\n            r.stats.stale_events += 1\n            continue\n',
+     '        if at >= count {\n            continue\n'),
+    ('reactor: events for a closed RPC connection are not counted', 'src/reactor.blood',
+     '                .Stale => r.stats.stale_events += 1,\n                .Nothing => {},',
+     '                .Stale => {},\n                .Nothing => {},'),
+    ("reactor: events for a closed handshake's socket are not counted", 'src/reactor.blood',
+     '                .Stale => r.stats.stale_events += 1,\n                .Ended => heard = true,',
+     '                .Stale => {},\n                .Ended => heard = true,'),
+    ("reactor: the caller's descriptor is taken for an endpoint's socket", 'src/reactor.blood',
+     '        if token == CALLERS_TOKEN {\n', '        if false {\n'),
+    ("reactor: the caller is not told that its descriptor is ready", 'src/reactor.blood',
+     '            r.nudged = true\n', ''),
+    ("reactor: the caller is told again and again that its descriptor was ready", 'src/reactor.blood',
+     '    r.nudged = false\n    nudged\n', '    nudged\n'),
+
+    # --- reactor.blood: a loop that fails ---
+    ('reactor: a wait that fails is taken for one that reported nothing', 'src/reactor.blood',
+     'catch { cause => fail Failure.CannotWait { cause } }', 'catch { _ => 0 }'),
+    ('reactor: a wait that fails is told as a missing poller', 'src/reactor.blood',
+     'catch { cause => fail Failure.CannotWait { cause } }', 'catch { cause => fail Failure.NoPoller { cause } }'),
+    ('reactor: a missing poller is told as a wait that failed', 'src/reactor.blood',
+     'catch { cause => fail Failure.NoPoller { cause } }', 'catch { cause => fail Failure.CannotWait { cause } }'),
+    ('reactor: work ahead and no moment to wait for is not noticed', 'src/reactor.blood',
+     '        if r.has_something_ahead() { fail Failure.NothingToWaitFor }\n', ''),
+    ('reactor: an attempt to connect that is under way is nothing ahead', 'src/reactor.blood',
+     '        if r.endpoints[index].state() == .Connecting { return true }\n        if r.endpoints[index].has_begun()',
+     '        if r.endpoints[index].has_begun()'),
+    ('reactor: slots and calls in flight are nothing ahead', 'src/reactor.blood',
+     '        if r.endpoints[index].has_begun() && !r.endpoints[index].is_finished() { return true }\n', ''),
+    ('reactor: handshakes are nothing ahead', 'src/reactor.blood',
+     '        if r.shakers[index].has_begun() && !r.shakers[index].is_finished() { return true }\n', ''),
+    ('reactor: the loop is stopped one idle turn later', 'src/reactor.blood',
+     'if r.idle_turns >= MOST_IDLE_TURNS {', 'if r.idle_turns > MOST_IDLE_TURNS {'),
+    ('reactor: a turn that did something does not clear the idle turns', 'src/reactor.blood',
+     '        r.idle_turns = 0\n        return\n', '        return\n'),
+    ('reactor: the most idle turns in a row is not kept', 'src/reactor.blood',
+     '    if r.idle_turns > r.stats.most_idle_turns { r.stats.most_idle_turns = r.idle_turns }\n', ''),
+    ('reactor: a wait that a signal cut short is an idle turn', 'src/reactor.blood',
+     'r.count_turn(worked || (remaining_ns > 0 && (interrupted || in_time)))?',
+     'r.count_turn(worked || (remaining_ns > 0 && in_time))?'),
+    ('reactor: a wait that lasted until its moment is an idle turn', 'src/reactor.blood',
+     'r.count_turn(worked || (remaining_ns > 0 && (interrupted || in_time)))?',
+     'r.count_turn(worked || (remaining_ns > 0 && interrupted))?'),
+    ('reactor: a wait with no time to wait is no idle turn', 'src/reactor.blood',
+     'r.count_turn(worked || (remaining_ns > 0 && (interrupted || in_time)))?',
+     'r.count_turn(worked || interrupted || in_time)?'),
+    ('reactor: a wait that ends at its moment exactly came back early', 'src/reactor.blood',
+     'let in_time = std.sys.Clock.now() >= wake_ns', 'let in_time = std.sys.Clock.now() > wake_ns'),
+    ('reactor: waits that a signal cut short are not counted', 'src/reactor.blood',
+     'if interrupted { r.stats.waits_interrupted += 1 } else if', 'if interrupted { r.stats.waits_interrupted += 0 } else if'),
+    ('reactor: waits that came back early are not counted', 'src/reactor.blood',
+     'else if !in_time { r.stats.waits_early += 1 }', 'else if !in_time { r.stats.waits_early += 0 }'),
+    ('reactor: what was heard is no progress', 'src/reactor.blood',
+     'r.count_turn(worked || heard || (remaining_ns > 0 && woke_ns >= wake_ns))?',
+     'r.count_turn(worked || (remaining_ns > 0 && woke_ns >= wake_ns))?'),
+    ('reactor: a wait that lasted until its moment and then heard from nobody is an idle turn', 'src/reactor.blood',
+     'r.count_turn(worked || heard || (remaining_ns > 0 && woke_ns >= wake_ns))?',
+     'r.count_turn(worked || heard)?'),
+    ('reactor: reports for nobody after no wait at all are progress', 'src/reactor.blood',
+     'r.count_turn(worked || heard || (remaining_ns > 0 && woke_ns >= wake_ns))?',
+     'r.count_turn(worked || heard || woke_ns >= wake_ns)?'),
+    ('reactor: the sentence for a missing poller leaves out the reason', 'src/reactor.blood',
+     'the system gave no poller (epoll): ${cause.kind.message()}"', 'the system gave no poller (epoll)"'),
+    ('reactor: the sentence for a wait that failed leaves out the reason', 'src/reactor.blood',
+     "the servers' answers: ${cause.kind.message()}. Nothing is known", "the servers' answers. Nothing is known"),
+    ('reactor: the sentence for no moment to wait for does not ask for a report', 'src/reactor.blood',
+     'and no moment to wait for. This is a defect in nfspulse; please report it with the command line that was used",',
+     'and no moment to wait for",'),
+    ('reactor: the sentence for a loop that spins leaves out the number of turns', 'src/reactor.blood',
+     'the probing loop made $turns turns in a row', 'the probing loop made many turns in a row'),
+
+    # --- handshake.blood ---
+    ('handshake: a last part of a second gets no handshake', 'src/handshake.blood',
+     'run_ns / INTERVAL_NS + (if run_ns % INTERVAL_NS == 0 { 0 } else { 1 })', 'run_ns / INTERVAL_NS'),
+    ('handshake: a run of whole seconds gets a handshake at its very end', 'src/handshake.blood',
+     'run_ns / INTERVAL_NS + (if run_ns % INTERVAL_NS == 0 { 0 } else { 1 })', 'run_ns / INTERVAL_NS + 1'),
+    ('handshake: the number of handshakes counts more than 2^32 - 1 probes', 'src/handshake.blood',
+     'let probes = std.num.min(count, 0xffff_ffff)', 'let probes = count'),
+    ('handshake: a handshake every two seconds', 'src/handshake.blood',
+     'pub const INTERVAL_NS: u64 = 1_000_000_000', 'pub const INTERVAL_NS: u64 = 2_000_000_000'),
+    ('handshake: a handshake may take the whole timeout', 'src/handshake.blood',
+     '    std.num.min(timeout_ns, MAX_TIMEOUT_NS)\n', '    timeout_ns\n'),
+    ('handshake: a handshake may take 900 ms whatever the timeout', 'src/handshake.blood',
+     '    std.num.min(timeout_ns, MAX_TIMEOUT_NS)\n', '    MAX_TIMEOUT_NS\n'),
+    ('handshake: a handshake may take a whole second', 'src/handshake.blood',
+     'pub const MAX_TIMEOUT_NS: u64 = 900_000_000', 'pub const MAX_TIMEOUT_NS: u64 = 1_000_000_000'),
+    ('handshake: the time allowed counts from the slot, not from the start of the attempt', 'src/handshake.blood',
+     'give_up_ns: started_ns + time_allowed(s.timeout_ns)', 'give_up_ns: slot.due_ns + time_allowed(s.timeout_ns)'),
+    ('handshake: an attempt is given up a nanosecond late', 'src/handshake.blood',
+     '        if std.sys.Clock.now() < give_up_ns { return false }\n', '        if std.sys.Clock.now() <= give_up_ns { return false }\n'),
+    ('handshake: an attempt under way is given up at the next turn', 'src/handshake.blood',
+     '        if std.sys.Clock.now() < give_up_ns { return false }\n', ''),
+    ('handshake: an answer at the very end of the time allowed is lost', 'src/handshake.blood',
+     '.Ok(_) => if woke_ns > give_up_ns { Outcome.Lost }', '.Ok(_) => if woke_ns >= give_up_ns { Outcome.Lost }'),
+    ('handshake: an answer after the time allowed counts', 'src/handshake.blood',
+     '.Ok(_) => if woke_ns > give_up_ns { Outcome.Lost } else { Outcome.Answered { latency_ns: woke_ns.saturating_sub(started_ns) } },',
+     '.Ok(_) => Outcome.Answered { latency_ns: woke_ns.saturating_sub(started_ns) },'),
+    ('handshake: a handshake ends when it is looked at, not when the wait returned', 'src/handshake.blood',
+     'Outcome.Answered { latency_ns: woke_ns.saturating_sub(started_ns) }',
+     'Outcome.Answered { latency_ns: std.sys.Clock.now().saturating_sub(started_ns) }'),
+    ('handshake: the latency counts from the slot', 'src/handshake.blood',
+     'Attempt.Pending { fd: move fd, slot, started_ns, give_up_ns',
+     'Attempt.Pending { fd: move fd, slot, started_ns: slot.due_ns, give_up_ns'),
+    ('handshake: the latency of a handshake that is answered at once counts from the slot', 'src/handshake.blood',
+     '.Answered { latency_ns: ended_ns - started_ns }', '.Answered { latency_ns: ended_ns - slot.due_ns }'),
+    ('handshake: a refusal is a loss', 'src/handshake.blood',
+     'if code == std.os.ECONNREFUSED { .Refused } else { .Lost }', 'if code == std.os.ECONNREFUSED { .Lost } else { .Lost }'),
+    ('handshake: a failure with any code is a refusal', 'src/handshake.blood',
+     'if code == std.os.ECONNREFUSED { .Refused } else { .Lost }', 'if code == std.os.ECONNREFUSED { .Refused } else { .Refused }'),
+    ('handshake: a failure of any kind is a refusal', 'src/handshake.blood',
+     '        _ => .Lost,\n', '        _ => .Refused,\n'),
+    ('handshake: the number of the socket stays when it is closed', 'src/handshake.blood',
+     '            s.generation = nfspulse.endpoint.next_generation(s.generation)\n', ''),
+    ("handshake: a report for an earlier handshake's socket ends this one", 'src/handshake.blood',
+     '    if generation != s.generation { return .Stale }\n', ''),
+    ('handshake: an attempt that has ended has no outcome', 'src/handshake.blood',
+     '            out.push(event(s.index, slot, sent_late, outcome))\n', ''),
+    ('handshake: the socket is watched for bytes, not for the end of the attempt', 'src/handshake.blood',
+     'token, std.sys.Interest.of(.Writable))', 'token, std.sys.Interest.of(.Readable))'),
+    ('handshake: no limit on the slots of a turn', 'src/handshake.blood',
+     'if taken == SLOTS_PER_TURN {', 'if taken == SLOTS_PER_TURN * 1_000_000 {'),
+    ('handshake: one slot more to a turn', 'src/handshake.blood',
+     'pub const SLOTS_PER_TURN: u64 = 64', 'pub const SLOTS_PER_TURN: u64 = 65'),
+    ('handshake: turns that leave slots are not counted', 'src/handshake.blood',
+     '                    s.counters.slots_cut += 1\n', ''),
+    ('handshake: a handshake far behind its slot is not a late send', 'src/handshake.blood',
+     '            out.push(event(s.index, slot, true, .Lost))\n            continue\n',
+     '            out.push(event(s.index, slot, false, .Lost))\n            continue\n'),
+    ('handshake: a handshake is made however far behind its slot', 'src/handshake.blood',
+     '        if nfspulse.prober.is_too_late_to_send(slot.due_ns, now_ns, s.timeout_ns) {',
+     '        if false {'),
+    ("handshake: a handshake whose slot has grown too old by its turn is made", 'src/handshake.blood',
+     '    if nfspulse.prober.is_too_late_to_send(slot.due_ns, started_ns, s.timeout_ns) {',
+     '    if false {'),
+    ('handshake: a handshake is too far behind after the time allowed, not after the timeout', 'src/handshake.blood',
+     'nfspulse.prober.is_too_late_to_send(slot.due_ns, now_ns, s.timeout_ns)',
+     'nfspulse.prober.is_too_late_to_send(slot.due_ns, now_ns, time_allowed(s.timeout_ns))'),
+    ('handshake: a handshake that starts late is not a late send', 'src/handshake.blood',
+     'let sent_late = nfspulse.prober.is_late_send(slot.due_ns, started_ns)', 'let sent_late = false'),
+    ('handshake: the slots after an attempt do not wait for it', 'src/handshake.blood',
+     'if s.start(slot, mut poller, mut out) { break }', 'let _ = s.start(slot, mut poller, mut out)'),
+    ('handshake: attempts that were started are not counted', 'src/handshake.blood',
+     '    s.counters.started += 1\n', ''),
+    ('handshake: the longest time behind is the last one', 'src/handshake.blood',
+     'if behind_ns > s.counters.behind_most_ns { s.counters.behind_most_ns = behind_ns }',
+     's.counters.behind_most_ns = behind_ns'),
+    ('handshake: the sum of the times behind is the last one', 'src/handshake.blood',
+     's.counters.behind_total_ns = nfspulse.endpoint.add_lateness(s.counters.behind_total_ns, behind_ns)',
+     's.counters.behind_total_ns = behind_ns'),
+    ('handshake: a socket that cannot be watched is not counted', 'src/handshake.blood',
+     '                        std.sys.Net.close_quiet(move fd)\n                        s.counters.without_socket += 1\n',
+     '                        std.sys.Net.close_quiet(move fd)\n'),
+    ('handshake: the wait ignores the end of the time allowed', 'src/handshake.blood',
+     '        .Pending { give_up_ns, .. } => .Some(give_up_ns),\n', '        .Pending { .. } => .None,\n'),
+    ('handshake: the wait ignores the next handshake', 'src/handshake.blood',
+     '                .Some(slot) => .Some(slot.due_ns),\n', '                .Some(_) => .None,\n'),
+    ('handshake: finished while an attempt is under way', 'src/handshake.blood',
+     's.begun && s.schedule.is_finished() && !s.is_pending()', 's.begun && s.schedule.is_finished()'),
+
     # --- capacity.blood ---
     ("capacity: the limit is one timeout's calls", 'src/capacity.blood',
-     '3 * timetables * (timeout_ns / interval_ns + 1) + nfspulse.endpoint.SENDS_PER_TURN',
+     '2 * timetables * (timeout_ns / interval_ns + 1) + nfspulse.endpoint.SENDS_PER_TURN',
      'timetables * (timeout_ns / interval_ns + 1) + nfspulse.endpoint.SENDS_PER_TURN'),
+    ("capacity: the limit is that of phase A1, three timeouts' calls", 'src/capacity.blood',
+     '2 * timetables * (timeout_ns / interval_ns + 1) + nfspulse.endpoint.SENDS_PER_TURN',
+     '3 * timetables * (timeout_ns / interval_ns + 1) + nfspulse.endpoint.SENDS_PER_TURN'),
     ('capacity: the limit forgets the writes of a turn', 'src/capacity.blood',
-     '3 * timetables * (timeout_ns / interval_ns + 1) + nfspulse.endpoint.SENDS_PER_TURN',
-     '3 * timetables * (timeout_ns / interval_ns + 1)'),
+     '2 * timetables * (timeout_ns / interval_ns + 1) + nfspulse.endpoint.SENDS_PER_TURN',
+     '2 * timetables * (timeout_ns / interval_ns + 1)'),
     ('capacity: the limit forgets the second timetable', 'src/capacity.blood',
-     '3 * timetables * (timeout_ns / interval_ns + 1) + nfspulse.endpoint.SENDS_PER_TURN',
-     '3 * (timeout_ns / interval_ns + 1) + nfspulse.endpoint.SENDS_PER_TURN'),
+     '2 * timetables * (timeout_ns / interval_ns + 1) + nfspulse.endpoint.SENDS_PER_TURN',
+     '2 * (timeout_ns / interval_ns + 1) + nfspulse.endpoint.SENDS_PER_TURN'),
+    ('capacity: the limit forgets the call at the end of the timeout', 'src/capacity.blood',
+     '2 * timetables * (timeout_ns / interval_ns + 1) + nfspulse.endpoint.SENDS_PER_TURN',
+     '2 * timetables * (timeout_ns / interval_ns) + nfspulse.endpoint.SENDS_PER_TURN'),
+    ('capacity: the calls in step forget the call at the end of the timeout', 'src/capacity.blood',
+     '{\n    timetables * (timeout_ns / interval_ns + 1)\n}',
+     '{\n    timetables * (timeout_ns / interval_ns)\n}'),
     ('capacity: the need is of one endpoint', 'src/capacity.blood',
-     'bytes: endpoints * bytes_each }',
+     'bytes: endpoints.saturating_mul(bytes_each) }',
      'bytes: bytes_each }'),
-    ('capacity: the need counts calls, not seats', 'src/capacity.blood',
-     'let bytes_each = seats * nfspulse.flights.seat_bytes()',
+    ('capacity: the need of many endpoints overflows', 'src/capacity.blood',
+     'bytes: endpoints.saturating_mul(bytes_each) }',
+     'bytes: endpoints * bytes_each }'),
+    ('capacity: the need counts seats, not chunks and their table', 'src/capacity.blood',
+     'let bytes_each = nfspulse.flights.bytes_for(calls)',
      'let bytes_each = calls * nfspulse.flights.seat_bytes()'),
+    ('capacity: the need is that of a client that is never held up', 'src/capacity.blood',
+     'let calls = most_calls(interval_ns, timeout_ns, timetables)',
+     'let calls = calls_in_step(interval_ns, timeout_ns, timetables)'),
     ('capacity: the budget is passed at its own figure', 'src/capacity.blood',
      'n.bytes <= LEDGER_BUDGET_BYTES',
      'n.bytes < LEDGER_BUDGET_BYTES'),
@@ -429,44 +968,218 @@ DEFECTS = [
      'LEDGER_BUDGET_BYTES / n.bytes_each',
      'LEDGER_BUDGET_BYTES / n.bytes_each + 1'),
 
-    # --- summary.blood ---
-    ('summary: a late send counted only when the probe was answered', 'src/summary.blood',
-     '    if sample.sent_late { c.late_sends += 1 }\n    match sample.outcome {\n        .Answered { latency_ns } => c.latencies.push(latency_ns),',
-     '    match sample.outcome {\n        .Answered { latency_ns } => {\n            if sample.sent_late { c.late_sends += 1 }\n            c.latencies.push(latency_ns)\n        },'),
-    ('summary: an error reply counted as lost', 'src/summary.blood',
-     '        .ErrorReply { .. } => c.error_replies += 1,',
-     '        .ErrorReply { .. } => c.lost += 1,'),
-    ('summary: latencies not sorted', 'src/summary.blood',
-     '    latencies.sort()\n',
-     ''),
-    ('summary: probes counted only when answered', 'src/summary.blood',
-     '    c.probes += 1\n    if sample.sent_late',
-     '    if sample.outcome is .Answered { .. } { c.probes += 1 }\n    if sample.sent_late'),
-    ("summary: percentile rank rounds down", "src/summary.blood",
-     "let rank = (count * per_mille + 999) / 1000", "let rank = (count * per_mille) / 1000"),
-    ("summary: percentile rank one too high", "src/summary.blood",
-     "    .Some(t.latencies[if rank == 0 { 0 } else { rank - 1 }])", "    .Some(t.latencies[if rank >= count { count - 1 } else { rank }])"),
-    ("summary: microseconds rounded down", "src/summary.blood",
-     "let microseconds = (ns + 500) / 1000", "let microseconds = ns / 1000"),
-    ("summary: thousandths without leading zeros", "src/summary.blood",
-     'let zeros = if thousandths < 10 { "00" } else if thousandths < 100 { "0" } else { "" }', 'let zeros = ""'),
+    # --- histogram.blood ---
+    ('histogram: a value is told apart by one bit fewer', 'src/histogram.blood',
+     '(octave + 1) * PIECE + (value >> octave) - PIECE', '(octave + 1) * PIECE + (value >> (octave + 1)) - PIECE'),
+    ('histogram: the lowest value of a bucket leaves out the top bit', 'src/histogram.blood',
+     '(index % PIECE + PIECE) << octave', '(index % PIECE) << octave'),
+    ('histogram: the highest value of a bucket is the lowest of the next', 'src/histogram.blood',
+     'lowest_equal(value) + (1 << octave_of(value)) - 1', 'lowest_equal(value) + (1 << octave_of(value))'),
+    ('histogram: one piece too few', 'src/histogram.blood',
+     '    buckets + 1\n}', '    buckets\n}'),
+    ('histogram: the first value beyond the buckets is not taken for the highest', 'src/histogram.blood',
+     'if own < h.pieces.len() * PIECE { own }', 'if own <= h.pieces.len() * PIECE { own }'),
+    ('histogram: a value beyond the buckets is counted as zero', 'src/histogram.blood',
+     'else { index_of(h.highest) }', 'else { 0 }'),
+    ('histogram: a piece is made anew for every value', 'src/histogram.blood',
+     '    if h.pieces[piece].len() == 0 {\n', '    if true {\n'),
+    ('histogram: the values of a piece are not counted', 'src/histogram.blood',
+     '    h.in_piece[piece] += 1\n', ''),
+    ('histogram: the values are not counted', 'src/histogram.blood',
+     '    h.total += 1\n', ''),
+    ('histogram: the pieces that are allocated are not counted', 'src/histogram.blood',
+     '        h.allocated += 1\n', ''),
+    ('histogram: the most bytes leave out the tables', 'src/histogram.blood',
+     'pieces * (PIECE * 8 + std.mem.size_of<Vec<u64>>() + 8)', 'pieces * (PIECE * 8)'),
+    ('histogram: the rank of a percentile rounds down', 'src/histogram.blood',
+     'std.f64.ceil(quantile * h.total.to_f64())', 'std.f64.floor(quantile * h.total.to_f64())'),
+    ('histogram: the quantile is worked out in one division', 'src/histogram.blood',
+     'let quantile = per_mille.to_f64() / 10.0 / 100.0', 'let quantile = per_mille.to_f64() / 1000.0'),
+    ('histogram: the lowest percentile asks for no value at all', 'src/histogram.blood',
+     'std.num.max(std.f64.ceil(quantile * h.total.to_f64()).to_u64(), 1)',
+     'std.num.max(std.f64.ceil(quantile * h.total.to_f64()).to_u64(), 0)'),
+    ('histogram: a piece whose values just reach the rank is passed over', 'src/histogram.blood',
+     'if before + h.in_piece[piece] < wanted {', 'if before + h.in_piece[piece] <= wanted {'),
+    ('histogram: a percentile is one value further up', 'src/histogram.blood',
+     '            if before >= wanted {', '            if before > wanted {'),
+    ('histogram: a percentile is the lower edge of its bucket', 'src/histogram.blood',
+     'return if per_mille == 0 { lowest_equal(value) } else { highest_equal(value) }',
+     'return lowest_equal(value)'),
+    ('histogram: the lowest percentile is the upper edge of its bucket', 'src/histogram.blood',
+     'return if per_mille == 0 { lowest_equal(value) } else { highest_equal(value) }',
+     'return highest_equal(value)'),
 
-    # --- headless.blood ---
-    ('headless: a run without --count not refused', 'src/headless.blood',
-     'let .Some(count) = options.count else { fail NotYet.TerminalUi }',
-     'let count = options.count ?? 1'),
-    ('headless: the limit on probes is for one endpoint', 'src/headless.blood',
-     'if request.count > MAX_PROBES / endpoints {',
-     'if request.count > MAX_PROBES {'),
-    ('headless: the limit on probes is off by one', 'src/headless.blood',
-     'if request.count > MAX_PROBES / endpoints {',
-     'if request.count >= MAX_PROBES / endpoints {'),
-    ('headless: the limit on memory is not applied', 'src/headless.blood',
-     '    if !need.fits() { fail',
-     '    if !need.fits() && endpoints == 0 { fail'),
-    ('headless: the limit on memory takes the timeout for the interval', 'src/headless.blood',
-     'nfspulse.capacity.Need.of(endpoints, request.interval_ms * 1_000_000, request.timeout_ms * 1_000_000, 1)',
-     'nfspulse.capacity.Need.of(endpoints, request.timeout_ms * 1_000_000, request.interval_ms * 1_000_000, 1)'),
+    # --- summary.blood ---
+    # The raw latencies of phase A1 are a histogram now: "latencies not sorted", the two defects
+    # of the percentile's rank and the two of the hand-made formatting are replaced by the
+    # defects of histogram.blood above and of `milliseconds` below.
+    ('summary: a late send counted only when the probe was answered', 'src/summary.blood',
+     RPC_COUNTED,
+     "    t.probes += 1\n"
+     "    match sample.outcome {\n"
+     "        .Answered { latency_ns } => {\n"
+     "            if sample.sent_late { t.late_sends += 1 }\n"
+     "            t.record_latency(latency_ns)\n"
+     "        },\n"
+     "        .Lost => t.lost += 1,\n"
+     "        .ErrorReply { .. } => t.error_replies += 1,\n"),
+    ('summary: probes counted only when answered', 'src/summary.blood',
+     RPC_COUNTED,
+     RPC_COUNTED.replace("    t.probes += 1\n", "    if sample.outcome is .Answered { .. } { t.probes += 1 }\n")),
+    ('summary: an error reply counted as lost', 'src/summary.blood',
+     '        .ErrorReply { .. } => t.error_replies += 1,',
+     '        .ErrorReply { .. } => t.lost += 1,'),
+    ('summary: a lost probe counted as an error reply', 'src/summary.blood',
+     '        .Lost => t.lost += 1,\n        .ErrorReply { .. }',
+     '        .Lost => t.error_replies += 1,\n        .ErrorReply { .. }'),
+    ('summary: a late handshake is not counted as late', 'src/summary.blood',
+     HANDSHAKE_COUNTED,
+     HANDSHAKE_COUNTED.replace("    if sample.sent_late { t.late_sends += 1 }\n", "")),
+    ('summary: a refused handshake counted as lost', 'src/summary.blood',
+     '        .Refused => t.error_replies += 1,',
+     '        .Refused => t.lost += 1,'),
+    ('summary: a lost handshake counted as refused', 'src/summary.blood',
+     '        .Lost => t.lost += 1,\n        .Refused',
+     '        .Lost => t.error_replies += 1,\n        .Refused'),
+    ('summary: the fastest probe is the first one', 'src/summary.blood',
+     '.Some(fastest) => .Some(std.num.min(fastest, latency_ns)),', '.Some(fastest) => .Some(fastest),'),
+    ('summary: the slowest probe is the last one', 'src/summary.blood',
+     '.Some(slowest) => .Some(std.num.max(slowest, latency_ns)),', '.Some(_) => .Some(latency_ns),'),
+    ('summary: a percentile may lie above the slowest probe', 'src/summary.blood',
+     '.Some(std.num.min(t.latencies.value_at(per_mille), slowest))',
+     '.Some(t.latencies.value_at(per_mille))'),
+    ('summary: the median is the 90th percentile', 'src/summary.blood',
+     '    t.percentile(500)\n', '    t.percentile(900)\n'),
+    ("summary: the network layer may lie above NULL's median", 'src/summary.blood',
+     '.Some(null) => .Some(std.num.min(handshake, null)),', '.Some(_) => .Some(handshake),'),
+    ('summary: without NULL there is no network layer', 'src/summary.blood',
+     '            .None => .Some(handshake),\n', '            .None => .None,\n'),
+    ("summary: the rpc layer is NULL's whole median", 'src/summary.blood',
+     '.Some(top) => .Some(top.saturating_sub(bottom)),', '.Some(top) => .Some(top),'),
+    ('summary: the rpc layer without NULL is zero', 'src/summary.blood',
+     '            .Some(top) => .Some(top.saturating_sub(bottom)),\n            .None => .None,\n',
+     '            .Some(top) => .Some(top.saturating_sub(bottom)),\n            .None => .Some(0),\n'),
+    ("summary: without a handshake the rpc layer is NULL's median", 'src/summary.blood',
+     '    let rpc: Option<u64> = match network {\n        .None => .None,\n',
+     '    let rpc: Option<u64> = match network {\n        .None => null_ns,\n'),
+    ('summary: a latency has two decimals', 'src/summary.blood',
+     'std.text.fmt_f64_fixed_ties_even(seconds * 1000.0, 3)', 'std.text.fmt_f64_fixed_ties_even(seconds * 1000.0, 2)'),
+    ('summary: the whole seconds of a latency are left out', 'src/summary.blood',
+     '(ns / 1_000_000_000).to_f64() + (ns % 1_000_000_000).to_f64() / 1_000_000_000.0',
+     '(ns % 1_000_000_000).to_f64() / 1_000_000_000.0'),
+    ('summary: a latency that does not exist is printed as zero', 'src/summary.blood',
+     'let .Some(ns) = latency_ns else { return NOT_AVAILABLE }', 'let ns = latency_ns ?? 0'),
+    ('summary: the counts have a column one cell wider', 'src/summary.blood',
+     'priv const COUNT_WIDTH: u64 = 8', 'priv const COUNT_WIDTH: u64 = 9'),
+    ('summary: the latencies have a column one cell narrower', 'src/summary.blood',
+     'priv const LATENCY_WIDTH: u64 = 10', 'priv const LATENCY_WIDTH: u64 = 9'),
+    ('summary: the 99.9th percentile is shown from a thousand answers', 'src/summary.blood',
+     'pub const MIN_ANSWERS_FOR_P999: u64 = 10000', 'pub const MIN_ANSWERS_FOR_P999: u64 = 1000'),
+    ('summary: the 99.9th percentile is not shown for exactly ten thousand answers', 'src/summary.blood',
+     'if t.answered() < MIN_ANSWERS_FOR_P999 { .None }', 'if t.answered() <= MIN_ANSWERS_FOR_P999 { .None }'),
+    ('summary: the columns of lost probes and error replies are swapped', 'src/summary.blood',
+     '[t.probes, t.lost, t.error_replies, t.late_sends]', '[t.probes, t.error_replies, t.lost, t.late_sends]'),
+    ('summary: the p99 column shows the 99.9th percentile', 'src/summary.blood',
+     't.percentile(900), t.percentile(990), p999', 't.percentile(900), t.percentile(999), p999'),
+    ('summary: the p90 and p99 columns are swapped', 'src/summary.blood',
+     't.percentile(900), t.percentile(990), p999', 't.percentile(990), t.percentile(900), p999'),
+    ("summary: the row of the handshakes shows the NULL probes' figures", 'src/summary.blood',
+     'row("handshake", part.handshake)', 'row("handshake", part.null)'),
+    ('summary: the layers take the handshake for NULL and NULL for the handshake', 'src/summary.blood',
+     'layers_of(part.handshake.median(), part.null.median())', 'layers_of(part.null.median(), part.handshake.median())'),
+    ('summary: the two layers are printed under each other\'s name', 'src/summary.blood',
+     'network ${milliseconds(layers.network)}   rpc ${milliseconds(layers.rpc)}',
+     'network ${milliseconds(layers.rpc)}   rpc ${milliseconds(layers.network)}'),
+    ('summary: the tables have no name', 'src/summary.blood',
+     '        text.push_line(part.label)\n', ''),
+
+    # --- outbox.blood ---
+    ('outbox: a queue of 255 texts', 'src/outbox.blood',
+     'pub const QUEUE_LENGTH: u64 = 256', 'pub const QUEUE_LENGTH: u64 = 255'),
+    ('outbox: the end of a run waits fifty seconds for a reader', 'src/outbox.blood',
+     'pub const GRACE_NS: u64 = 5_000_000_000', 'pub const GRACE_NS: u64 = 50_000_000_000'),
+    ('outbox: results that find no room are dropped in silence', 'src/outbox.blood',
+     '    o.offer(text)\n}', '    let _ = o.offer(text)\n    true\n}'),
+    ('outbox: a note that is left out is not counted', 'src/outbox.blood',
+     '    if !o.offer("$line\\n") {\n        o.owed += 1\n        o.left_out += 1\n',
+     '    if !o.offer("$line\\n") {\n        o.owed += 1\n'),
+    ('outbox: the reader is not told of a note that was left out', 'src/outbox.blood',
+     '    if !o.offer("$line\\n") {\n        o.owed += 1\n        o.left_out += 1\n',
+     '    if !o.offer("$line\\n") {\n        o.left_out += 1\n'),
+    ('outbox: the line about a gap says how many notes the whole run left out', 'src/outbox.blood',
+     '        if !o.offer("nfspulse: ${left_out_sentence(o.owed)}\\n") {',
+     '        if !o.offer("nfspulse: ${left_out_sentence(o.left_out)}\\n") {'),
+    ('outbox: the line about a gap is shown again with every note', 'src/outbox.blood',
+     '        o.owed = 0\n    }\n    if !o.offer(', '    }\n    if !o.offer('),
+    ('outbox: a gap whose line finds no room is forgotten', 'src/outbox.blood',
+     '            o.owed += 1\n            o.left_out += 1\n            return\n',
+     '            o.owed += 1\n            o.left_out += 1\n'),
+    ('outbox: the line about a gap that finds no room is not counted as left out', 'src/outbox.blood',
+     '            o.owed += 1\n            o.left_out += 1\n            return\n',
+     '            return\n'),
+    ('outbox: one note that was left out is told in the plural', 'src/outbox.blood',
+     'let notes = if count == 1 { "1 note was" } else { "$count notes were" }',
+     'let notes = "$count notes were"'),
+    ('outbox: the end of a stream does not tell of the notes still left out', 'src/outbox.blood',
+     '        let _ = o.put("nfspulse: ${left_out_sentence(o.owed)}\\n")\n', ''),
+    ('outbox: a note takes the place that is kept for the last line', 'src/outbox.blood',
+     'if length >= o.room { return false }', 'if length > o.room { return false }'),
+    ('outbox: the queue of a stream with a writer has no place for the last line', 'src/outbox.blood',
+     'std.sync.Channel.new<str>(QUEUE_LENGTH + 1)', 'std.sync.Channel.new<str>(QUEUE_LENGTH)'),
+    ('outbox: the queue of a held stream has no place for the last line', 'src/outbox.blood',
+     'std.sync.Channel.new<str>(length + 1)', 'std.sync.Channel.new<str>(length)'),
+    ('outbox: the queue of a stream with a writer is never closed', 'src/outbox.blood',
+     '        .Queued { lines, .. } => lines.close(),\n', '        .Queued { .. } => {},\n'),
+    ('outbox: the writer forgets that a write failed', 'src/outbox.blood',
+     '            .Err(cause) => written.failure = .Some(cause),\n', '            .Err(_) => {},\n'),
+    ('outbox: a failure to write in the calling thread is reported as delivered', 'src/outbox.blood',
+     '                .Some(cause) => End.Failed { cause, after: 0 },\n', '                .Some(_) => End.Delivered,\n'),
+    ('outbox: the report of a stream with a writer leaves out the notes that were left out', 'src/outbox.blood',
+     '            Report { end, notes_left_out: left_out }\n        },\n    }\n}',
+     '            Report { end, notes_left_out: 0 }\n        },\n    }\n}'),
+    ('outbox: the report of a held stream leaves out the notes that were left out', 'src/outbox.blood',
+     'Report { end: .Delivered, notes_left_out: left_out }', 'Report { end: .Delivered, notes_left_out: 0 }'),
+    ('outbox: the stream that cannot be started is named as the other one', 'src/outbox.blood',
+     '        .Out => "standard output",\n', '        .Out => "standard error",\n'),
+    ('outbox: a writer that is left behind ends the program with success', 'src/outbox.blood',
+     'pub fn Outbox.abandon(move o: Outbox, status: u8) needs { std.sys.Process } {\n    std.sys.Process.exit(status)\n',
+     'pub fn Outbox.abandon(move o: Outbox, status: u8) needs { std.sys.Process } {\n    std.sys.Process.exit(0)\n'),
+    ('outbox: two writers that are left behind end the program with success', 'src/outbox.blood',
+     '    std.sys.Process.exit(status)\n    let _ = other.finish()\n',
+     '    std.sys.Process.exit(0)\n    let _ = other.finish()\n'),
+
+    # --- sockopt.blood ---
+    ("sockopt: a timeout under a millisecond asks for the system's default", 'src/sockopt.blood',
+     'if ms == 0 { 1 } else if', 'if ms == 0 { 0 } else if'),
+    ('sockopt: microseconds are taken for milliseconds', 'src/sockopt.blood',
+     'let ms = timeout_ns / 1_000_000', 'let ms = timeout_ns / 1_000'),
+    ('sockopt: a timeout is only cut down to what 32 bits hold', 'src/sockopt.blood',
+     'else if ms > 0x7fff_ffff { 0x7fff_ffff }', 'else if ms > 0xffff_ffff { 0xffff_ffff }'),
+    ('sockopt: the option is number 17', 'src/sockopt.blood',
+     'pub const TCP_USER_TIMEOUT: i32 = 18', 'pub const TCP_USER_TIMEOUT: i32 = 17'),
+    ('sockopt: the option is set at the level of the socket', 'src/sockopt.blood',
+     'std.os.set_option(fd, std.os.IPPROTO_TCP, TCP_USER_TIMEOUT, value)', 'std.os.set_option(fd, std.os.SOL_SOCKET, TCP_USER_TIMEOUT, value)'),
+    ('sockopt: a value above what an int holds is not cut down', 'src/sockopt.blood',
+     'let value = std.num.min(timeout_ms, 0x7fff_ffff).to_i32()', 'let value = timeout_ms.to_i32()'),
+
+    # --- headless.blood: what is asked for ---
+    ('headless: a run without --count on a terminal is not refused', 'src/headless.blood',
+     '    if options.count.is_none() && to_terminal { fail NotYet.TerminalUi }\n', ''),
+    ('headless: a run without --count is refused wherever its output goes', 'src/headless.blood',
+     'if options.count.is_none() && to_terminal { fail NotYet.TerminalUi }',
+     'if options.count.is_none() { fail NotYet.TerminalUi }'),
+    ('headless: a run with --count is refused on a terminal', 'src/headless.blood',
+     'if options.count.is_none() && to_terminal { fail NotYet.TerminalUi }',
+     'if to_terminal { fail NotYet.TerminalUi }'),
+    ("headless: --json not refused", "src/headless.blood",
+     "    if options.json { fail NotYet.Json }\n", ""),
+    ("headless: --reserved-port not refused", "src/headless.blood",
+     "    if options.reserved_port { fail NotYet.ReservedPort }\n", ""),
+    ("headless: --export not refused", "src/headless.blood",
+     "    if options.export.is_some() { fail NotYet.Export }\n", ""),
+    ('headless: a refusal names the phase before this one', 'src/headless.blood',
+     '"this experimental Blood build is at phase A2 on its way to a beta: $what"',
+     '"this experimental Blood build is at phase A1 on its way to a beta: $what"'),
     ('headless: the label of a name lacks its address', 'src/headless.blood',
      'let label = if typed { target.clone() } else { "$target (${ip.text()})" }',
      'let label = target.clone()'),
@@ -491,15 +1204,59 @@ DEFECTS = [
     ('headless: every endpoint has the same XIDs', 'src/headless.blood',
      'seed.wrapping_add(position.to_u32().wrapping_mul(0x0100_0000))',
      'seed.wrapping_add(position.to_u32().wrapping_mul(0))'),
+
+    # --- headless.blood: what a run may need ---
+    # A run no longer keeps its samples, so it has no limit on the number of probes, and the
+    # two defects of that limit are gone. Its limits are the ledgers' memory and open files.
+    ('headless: the limit on memory is not applied', 'src/headless.blood',
+     '    if !need.fits() { fail',
+     '    if !need.fits() && endpoints == 0 { fail'),
+    ('headless: the limit on memory takes the timeout for the interval', 'src/headless.blood',
+     'Need.of(endpoints, request.interval_ms.saturating_mul(1_000_000), request.timeout_ms.saturating_mul(1_000_000), 1)',
+     'Need.of(endpoints, request.timeout_ms.saturating_mul(1_000_000), request.interval_ms.saturating_mul(1_000_000), 1)'),
+    ('headless: the memory that a refused run could take is rounded down', 'src/headless.blood',
+     '${(need.bytes + mib - 1) / mib} MiB', '${need.bytes / mib} MiB'),
+    ('headless: one open file for each endpoint', 'src/headless.blood',
+     'endpoints.saturating_mul(2).saturating_add(OTHER_DESCRIPTORS)', 'endpoints.saturating_mul(1).saturating_add(OTHER_DESCRIPTORS)'),
+    ('headless: the open files of a run leave out those beside the endpoints', 'src/headless.blood',
+     'endpoints.saturating_mul(2).saturating_add(OTHER_DESCRIPTORS)', 'endpoints.saturating_mul(2)'),
+    ('headless: seventeen open files beside the endpoints', 'src/headless.blood',
+     'pub const OTHER_DESCRIPTORS: u64 = 16', 'pub const OTHER_DESCRIPTORS: u64 = 17'),
+    ('headless: a run that needs exactly the open files it may have is refused', 'src/headless.blood',
+     'if descriptors > limit { fail', 'if descriptors >= limit { fail'),
+    ('headless: the limit on open files is not applied', 'src/headless.blood',
+     'if descriptors > limit { fail', 'if descriptors > limit && endpoints == 0 { fail'),
+    ('headless: the advice on open files forgets that an endpoint needs two', 'src/headless.blood',
+     'let most = limit.saturating_sub(OTHER_DESCRIPTORS) / 2', 'let most = limit.saturating_sub(OTHER_DESCRIPTORS)'),
+    ('headless: the hard limit on open files is taken for the soft one', 'src/headless.blood',
+     'std.text.parse_u64(words[0])?', 'std.text.parse_u64(words[1])?'),
+    ('headless: no limit on open files is taken for a limit of none', 'src/headless.blood',
+     'let soft: Option<u64> = try { .Some(std.text.parse_u64(words[0])?) } catch { _ => .None }',
+     'let soft: Option<u64> = try { .Some(std.text.parse_u64(words[0])?) } catch { _ => .Some(0) }'),
+
+    # --- headless.blood: the run ---
     ('headless: the run starts at once', 'src/headless.blood',
      'let start_ns = std.sys.Clock.now() + START_DELAY_NS',
      'let start_ns = std.sys.Clock.now()'),
     ('headless: the interval in microseconds', 'src/headless.blood',
      '    let interval_ns = request.interval_ms * 1_000_000\n',
      '    let interval_ns = request.interval_ms * 1_000\n'),
+    ("headless: the timeout in microseconds", "src/headless.blood",
+     "let timeout_ns = request.timeout_ms * 1_000_000", "let timeout_ns = request.timeout_ms * 1_000"),
     ('headless: the endpoints are not staggered', 'src/headless.blood',
      'first_offset_ns: nfspulse.schedule.stagger(position, endpoints.len(), interval_ns),',
      'first_offset_ns: nfspulse.schedule.stagger(0, endpoints.len(), interval_ns),'),
+    ('headless: a handshake is due with the NULL probe of its endpoint', 'src/headless.blood',
+     'nfspulse.schedule.stagger_handshake(position, endpoints.len(), interval_ns)',
+     'nfspulse.schedule.stagger(position, endpoints.len(), interval_ns)'),
+    ("headless: the handshakes are made at the probes' interval", 'src/headless.blood',
+     '            interval_ns: nfspulse.handshake.INTERVAL_NS,\n', '            interval_ns,\n'),
+    ('headless: as many handshakes as probes', 'src/headless.blood',
+     '.Some(count) => .Some(nfspulse.handshake.count_for(interval_ns, count)),', '.Some(count) => .Some(count),'),
+    ('headless: a run without --count sends one probe', 'src/headless.blood',
+     '            limit: request.count,\n', '            limit: .Some(request.count ?? 1),\n'),
+    ('headless: a run without --count makes one handshake', 'src/headless.blood',
+     '                .None => .None,\n            },\n        }, start_ns)', '                .None => .Some(1),\n            },\n        }, start_ns)'),
     ('headless: a sentence is printed every time', 'src/headless.blood',
      '            if repeated { continue }\n',
      ''),
@@ -507,8 +1264,14 @@ DEFECTS = [
      '            kept[event.endpoint].last_note = .Some(text.clone())\n',
      '            kept[0].last_note = .Some(text.clone())\n'),
     ('headless: samples are counted under the first endpoint', 'src/headless.blood',
-     'if event.what is .Probe { sample } { kept[event.endpoint].counting.record(sample) }',
-     'if event.what is .Probe { sample } { kept[0].counting.record(sample) }'),
+     '.Probe { sample, .. } => kept[event.endpoint].null.record(sample),',
+     '.Probe { sample, .. } => kept[0].null.record(sample),'),
+    ('headless: handshakes are counted under the first endpoint', 'src/headless.blood',
+     '.Handshake { sample } => kept[event.endpoint].handshake.record_handshake(sample),',
+     '.Handshake { sample } => kept[0].handshake.record_handshake(sample),'),
+    ('headless: handshakes are counted with the NULL probes', 'src/headless.blood',
+     '.Handshake { sample } => kept[event.endpoint].handshake.record_handshake(sample),',
+     '.Handshake { sample } => kept[event.endpoint].null.record_handshake(sample),'),
     ('headless: connections made before the run are announced', 'src/headless.blood',
      '.Connected => if running { .Some("connected") } else { .None },',
      '.Connected => .Some("connected"),'),
@@ -518,14 +1281,84 @@ DEFECTS = [
     ('headless: the events of a turn are kept', 'src/headless.blood',
      '    events.clear()\n}',
      '}'),
-    ("headless: --json not refused", "src/headless.blood",
-     "    if options.json { fail NotYet.Json }\n", ""),
-    ("headless: --reserved-port not refused", "src/headless.blood",
-     "    if options.reserved_port { fail NotYet.ReservedPort }\n", ""),
-    ("headless: --export not refused", "src/headless.blood",
-     "    if options.export.is_some() { fail NotYet.Export }\n", ""),
-    ("headless: the timeout in microseconds", "src/headless.blood",
-     "let timeout_ns = request.timeout_ms * 1_000_000", "let timeout_ns = request.timeout_ms * 1_000"),
+
+    # --- headless.blood: signals, a loop that fails, and the exit status ---
+    ('headless: SIGHUP is not watched for', 'src/headless.blood',
+     'std.sys.Signals.open([.Int, .Term, .Hup])?', 'std.sys.Signals.open([.Int, .Term])?'),
+    ('headless: a signal during the run is not looked for', 'src/headless.blood',
+     '.Ok(waiting) => if waiting is .Some(signal) { break Stop.Signal { signal } },', '.Ok(_) => {},'),
+    ('headless: a signal before the first probe is taken and forgotten', 'src/headless.blood',
+     '        if waiting is .Some(signal) { fail Failure.Interrupted { signal } }\n', ''),
+    ("headless: the reactor's wait does not end when a signal arrives", 'src/headless.blood',
+     '            reactor.watch(fd) catch { cause => fail Failure.CannotWatchSignals { cause } }\n            true\n',
+     '            let _ = fd\n            true\n'),
+    # Not planted: "the run goes on when the descriptor of the signals cannot be watched"
+    # (`let _ = try reactor.watch(fd)` in `carry_out`). No test can tell: the simulated signals
+    # give no descriptor, and a layer cannot make one that comes from the watcher. That the
+    # reactor reports a descriptor it cannot watch has its own defect, under reactor.blood.
+    ('headless: before the first probe, signals that cannot be read are taken for none', 'src/headless.blood',
+     'let waiting = signal_waiting(mut reactor, signals, polled) catch { cause => fail Failure.CannotWatchSignals { cause } }',
+     'let waiting: Option<std.sys.Signal> = try { signal_waiting(mut reactor, signals, polled)? } catch { _ => .None }'),
+    ('headless: the run goes on when the signals can no longer be read', 'src/headless.blood',
+     '            .Err(cause) => break Stop.Deaf { cause },\n', '            .Err(_) => {},\n'),
+    ('headless: a run that could no longer read its signals ends with success', 'src/headless.blood',
+     '; the run ends here")\n            STATUS_ENGINE_FAILED\n', '; the run ends here")\n            STATUS_OK\n'),
+    ('headless: a run that could no longer read its signals does not say so', 'src/headless.blood',
+     '            notes.note("nfspulse: cannot read the signals that would stop the run: ${cause.kind.message()}; the run ends here")\n',
+     '            let _ = cause\n'),
+    ('headless: a run that a signal stopped has failed', 'src/headless.blood',
+     '        .Signal { .. } => STATUS_OK,\n', '        .Signal { .. } => STATUS_FAILED,\n'),
+    ('headless: a run stopped before its first probe ends with the status of a failed run', 'src/headless.blood',
+     '        .Interrupted { signal } => status_of_signal(signal),\n', '        .Interrupted { .. } => STATUS_FAILED,\n'),
+    ('headless: a run stopped before its first probe says so', 'src/headless.blood',
+     'if !(failure is .Interrupted { .. }) { notes.note("nfspulse: ${failure.message()}") }',
+     'notes.note("nfspulse: ${failure.message()}")'),
+    ('headless: the status for a signal is one too low', 'src/headless.blood',
+     '(128 + signal.number()).to_u8()', '(127 + signal.number()).to_u8()'),
+    ('headless: a loop that failed before the run ends with the status of a failed run', 'src/headless.blood',
+     '        .Engine { .. } => STATUS_ENGINE_FAILED,\n', '        .Engine { .. } => STATUS_FAILED,\n'),
+    ('headless: a loop that failed during the run ends with success', 'src/headless.blood',
+     'not counted as lost")\n            STATUS_ENGINE_FAILED\n', 'not counted as lost")\n            STATUS_OK\n'),
+    ('headless: a run that can no longer be told to stop ends with success', 'src/headless.blood',
+     'the run ends here")\n            STATUS_ENGINE_FAILED\n', 'the run ends here")\n            STATUS_OK\n'),
+    ('headless: a loop that failed during the run prints no summary', 'src/headless.blood',
+     'not counted as lost")\n            STATUS_ENGINE_FAILED\n', 'not counted as lost")\n            return STATUS_ENGINE_FAILED\n'),
+    ('headless: the failure of the loop is not told', 'src/headless.blood',
+     '        .Engine { failure } => {\n            notes.note("nfspulse: ${failure.message()}")\n',
+     '        .Engine { failure } => {\n            let _ = failure\n'),
+    ('headless: the early end of a run is not explained', 'src/headless.blood',
+     '            notes.note("nfspulse: the run ended early. The summary covers the probes that had an outcome until then; the others were not measured and are not counted as lost")\n',
+     ''),
+    ('headless: what a turn reported before it failed is not counted', 'src/headless.blood',
+     '        take_in(mut kept, mut events, true, mut notes)\n        if turned is .Err(failure) { break Stop.Engine { failure } }\n',
+     '        if turned is .Err(failure) { break Stop.Engine { failure } }\n        take_in(mut kept, mut events, true, mut notes)\n'),
+    ('headless: a summary that finds no room is lost in silence', 'src/headless.blood',
+     '    if !out.results(text) {\n'
+     '        notes.note("nfspulse: cannot write the summary: its queue is full")\n'
+     '        return if status == STATUS_OK { STATUS_FAILED } else { status }\n'
+     '    }\n',
+     '    let _ = out.results(text)\n'),
+    ('headless: a summary that finds no room is a success', 'src/headless.blood',
+     'return if status == STATUS_OK { STATUS_FAILED } else { status }', 'return status'),
+    ('headless: a summary that could not be written is a success', 'src/headless.blood',
+     '        notes.note("nfspulse: cannot write the summary: ${cause.kind.message()}")\n        if final == STATUS_OK { final = STATUS_FAILED }\n',
+     '        notes.note("nfspulse: cannot write the summary: ${cause.kind.message()}")\n'),
+    ('headless: that the summary could not be written is not told', 'src/headless.blood',
+     '        notes.note("nfspulse: cannot write the summary: ${cause.kind.message()}")\n', ''),
+    # --- headless.blood: TRIAL, while a writer is stuck, and before the streams exist ---
+    ('headless: a second signal while the output is written is not looked for', 'src/headless.blood',
+     '        if arrived is .Some(signal) { return .Again { signal } }\n', ''),
+    ('headless: a summary that was not read in time is a success', 'src/headless.blood',
+     '            if final == STATUS_OK { final = STATUS_FAILED }\n        },\n        .Again { signal } => {\n            notes.abandon_with',
+     '        },\n        .Again { signal } => {\n            notes.abandon_with'),
+    ('headless: a second signal ends the run with the status it had', 'src/headless.blood',
+     '            notes.abandon_with(move out, status_of_signal(signal))\n            return status_of_signal(signal)\n',
+     '            notes.abandon_with(move out, final)\n            return final\n'),
+    ('headless: a writer that is stuck is waited for', 'src/headless.blood',
+     '    if !out.is_done() {\n', '    if false {\n'),
+    ('headless: a run that cannot be prepared ends with success', 'src/headless.blood',
+     '            std.sys.Stdio.eprintln("nfspulse: ${failure.message()}")\n            return failure.status()\n',
+     '            std.sys.Stdio.eprintln("nfspulse: ${failure.message()}")\n            return STATUS_OK\n'),
 
     # --- options.blood ---
     ("options: interval bound one too high", "src/options.blood",
@@ -538,30 +1371,56 @@ DEFECTS = [
      'value_name: "MS", default: "100"', 'value_name: "MS", default: "1000"'),
 ]
 
-# The one defect above that needs a helper the product does not have.
+# The defects above that take a second change, in the same file or in another.
 EXTRA = {
     "endpoint: what is left of a record goes to the next connection": (
         "src/endpoint.blood",
         "    e.assembler.reset()\n    e.read_ns = .None\n    e.counters.lost_links += 1\n",
         "    e.read_ns = .None\n    e.counters.lost_links += 1\n",
     ),
-    "prober: probes after a lost connection are lost at once": (
-        "src/schedule.blood",
-        "\n/// Whether every slot has been handed out.",
-        "\npub fn Schedule.skip_ahead(mut s: Schedule) { s.start_ns = 0 }\n\n/// Whether every slot has been handed out.",
+    "reactor: a report for a handshake's socket goes to the RPC connection, and the other way round": (
+        "src/reactor.blood",
+        "            .Handshake => match r.shakers[at].ready(",
+        "            .Rpc => match r.shakers[at].ready(",
+    ),
+    "handshake: a handshake is made however far behind its slot": (
+        "src/handshake.blood",
+        "    if nfspulse.prober.is_too_late_to_send(slot.due_ns, started_ns, s.timeout_ns) {",
+        "    if false {",
     ),
 }
+
+
+def planted(text, old, new):
+    """`text` with the one `old` replaced by `new`, or None if `old` is not there exactly once."""
+    if old == new or text.count(old) != 1:
+        return None
+    return text.replace(old, new)
 
 
 def plant(root, path, old, new):
     full = os.path.join(root, path)
     with open(full, encoding="utf-8") as handle:
-        text = handle.read()
-    if text.count(old) != 1:
+        text = planted(handle.read(), old, new)
+    if text is None:
         return False
     with open(full, "w", encoding="utf-8") as handle:
-        handle.write(text.replace(old, new))
+        handle.write(text)
     return True
+
+
+def plants(name, path, old, new):
+    """Whether the defect, and its second change if it has one, can be planted in the sources."""
+    texts = {}
+
+    def change(path, old, new):
+        if path not in texts:
+            with open(os.path.join(HERE, path), encoding="utf-8") as handle:
+                texts[path] = handle.read()
+        texts[path] = planted(texts[path], old, new)
+        return texts[path] is not None
+
+    return change(path, old, new) and (name not in EXTRA or change(*EXTRA[name]))
 
 
 def stop_with_descendants(pid):
@@ -594,61 +1453,124 @@ def stop_with_descendants(pid):
             pass
 
 
+# The runs of `blood test` that are under way, so that Ctrl-C can stop them all.
+RUNNING = set()
+RUNNING_LOCK = threading.Lock()
+
+
+def run_tests(blood, scratch, tests):
+    """Runs the tests of `tests` in `scratch`, all of them if it is empty.
+
+    Returns a verdict and the runner's last line. The verdict is None if every test passed.
+    """
+    files = [f"src/{test}_tests.blood" for test in tests]
+    environment = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+    run = subprocess.Popen([blood, "test", *files], cwd=scratch, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=environment)
+    with RUNNING_LOCK:
+        RUNNING.add(run.pid)
+    try:
+        output, _ = run.communicate(timeout=TIME_LIMIT_SECONDS)
+    except subprocess.TimeoutExpired:
+        stop_with_descendants(run.pid)
+        run.communicate()
+        return "HUNG", f"no end within {TIME_LIMIT_SECONDS} s"
+    finally:
+        with RUNNING_LOCK:
+            RUNNING.discard(run.pid)
+    counts = [line for line in output.splitlines() if "picked=" in line]
+    tail = counts[-1].strip() if counts else "no result line"
+    if run.returncode == 0:
+        return None, tail
+    if "case timed out after" in output:
+        stopped = sum(1 for line in output.splitlines() if "case timed out after" in line)
+        return "HUNG", f"the runner stopped {stopped} test(s) at its time limit; {tail}"
+    if " failed=0 " in tail:
+        # No test failed: the defect did not compile. It is caught, but by the compiler, and
+        # says nothing about the tests.
+        return "refused", tail
+    return "caught", tail
+
+
+def check(defect, blood, whole):
+    """Plants one defect in a copy of the package and runs the tests there. Returns a verdict
+    and a few words on where it came from."""
+    name, path, old, new = defect
+    with tempfile.TemporaryDirectory(prefix="nfspulse-mutant-") as scratch:
+        shutil.copy(os.path.join(HERE, "package.blood"), scratch)
+        shutil.copytree(os.path.join(HERE, "src"), os.path.join(scratch, "src"))
+        ok = plant(scratch, path, old, new)
+        if ok and name in EXTRA:
+            ok = plant(scratch, *EXTRA[name])
+        if not ok:
+            return "NOT PLANTED", "its text is not in the source exactly once"
+        own = [] if whole else TESTS_FOR.get(path, [])
+        for tests in own + [[]]:
+            verdict, tail = run_tests(blood, scratch, tests)
+            where = "the tests of " + ", ".join(tests) if tests else "all tests"
+            if verdict is not None:
+                return verdict, f"{where}: {tail}"
+        return "SURVIVED", f"all tests: {tail}"
+
+
 def main():
-    only = sys.argv[1:]
-    named = []
-    while only[:1] == ["--named"]:
-        named.append(only[1])
-        only = only[2:]
+    parser = argparse.ArgumentParser(description="Plants one defect at a time and expects the tests to notice.")
+    parser.add_argument("files", nargs="*", metavar="NAME", help="only the defects in files whose name contains NAME")
+    parser.add_argument("--named", action="append", default=[], metavar="TEXT", help="only the defects whose name contains TEXT")
+    parser.add_argument("--jobs", type=int, default=2, metavar="N", help="defects that are tried side by side (default 2)")
+    parser.add_argument("--whole", action="store_true", help="run the whole suite for every defect")
+    parser.add_argument("--plant-only", action="store_true", help="check that every defect can be planted, and run nothing")
+    arguments = parser.parse_args()
+
+    names = [name for name, _, _, _ in DEFECTS]
+    twice = sorted({name for name in names if names.count(name) > 1})
+    unknown = sorted(set(EXTRA) - set(names))
+    if twice or unknown:
+        for name in twice:
+            print(f"two defects are called: {name}")
+        for name in unknown:
+            print(f"a second change for a defect that is not in the list: {name}")
+        return 2
+
+    chosen = [
+        defect for defect in DEFECTS
+        if (not arguments.files or any(part in defect[1] for part in arguments.files))
+        and (not arguments.named or any(text in defect[0] for text in arguments.named))
+    ]
+
+    if arguments.plant_only:
+        missing = [defect[0] for defect in chosen if not plants(*defect)]
+        for name in missing:
+            print(f"NOT PLANTED  {name}")
+        print(f"\n{len(chosen) - len(missing)} of {len(chosen)} defects can be planted")
+        return 2 if missing else 0
+
     blood = shutil.which("blood") or os.path.expanduser("~/.blood/bin/blood")
-    caught = refused = survived = hung = unplanted = 0
-    for name, path, old, new in DEFECTS:
-        if only and not any(part in path for part in only):
-            continue
-        if named and not any(text in name for text in named):
-            continue
-        with tempfile.TemporaryDirectory(prefix="nfspulse-mutant-") as scratch:
-            shutil.copy(os.path.join(HERE, "package.blood"), scratch)
-            shutil.copytree(os.path.join(HERE, "src"), os.path.join(scratch, "src"))
-            ok = plant(scratch, path, old, new)
-            if ok and name in EXTRA:
-                ok = plant(scratch, *EXTRA[name])
-            if not ok:
-                print(f"NOT PLANTED  {name}")
-                unplanted += 1
-                continue
-            run = subprocess.Popen([blood, "test"], cwd=scratch, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            try:
-                output, _ = run.communicate(timeout=TIME_LIMIT_SECONDS)
-                counts = [line for line in output.splitlines() if "picked=" in line]
-                tail = counts[-1].strip() if counts else "no result line"
-                if run.returncode == 0:
-                    verdict = "SURVIVED"
-                elif "case timed out after" in output:
-                    stopped = sum(1 for line in output.splitlines() if "case timed out after" in line)
-                    tail = f"the runner stopped {stopped} test(s) at its time limit; {tail}"
-                    verdict = "HUNG"
-                elif " failed=0 " in tail:
-                    # No test failed: the defect did not compile. It is caught, but by the
-                    # compiler, and says nothing about the tests.
-                    verdict = "refused"
-                else:
-                    verdict = "caught"
-            except subprocess.TimeoutExpired:
-                stop_with_descendants(run.pid)
-                run.communicate()
-                tail = f"no end within {TIME_LIMIT_SECONDS} s"
-                verdict = "HUNG"
-            if verdict == "caught":
-                caught += 1
-            elif verdict == "refused":
-                refused += 1
-            elif verdict == "HUNG":
-                hung += 1
-            else:
-                survived += 1
-            print(f"{verdict:9}  {name}  [{tail}]", flush=True)
-    print(f"\n{caught} caught by a test, {refused} refused by the compiler, {survived} survived, {hung} hung, {unplanted} not planted")
+    started = time.monotonic()
+    tally = {}
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, arguments.jobs))
+    try:
+        futures = [pool.submit(check, defect, blood, arguments.whole) for defect in chosen]
+        # In the order of the list, whichever ends first, so that two runs can be compared.
+        for defect, future in zip(chosen, futures):
+            verdict, tail = future.result()
+            of_file = tally.setdefault(defect[1], {})
+            of_file[verdict] = of_file.get(verdict, 0) + 1
+            print(f"{verdict:9}  {defect[0]}  [{tail}]", flush=True)
+    except KeyboardInterrupt:
+        pool.shutdown(wait=False, cancel_futures=True)
+        with RUNNING_LOCK:
+            for pid in list(RUNNING):
+                stop_with_descendants(pid)
+        return 130
+    pool.shutdown()
+
+    verdicts = ["caught", "refused", "SURVIVED", "HUNG", "NOT PLANTED"]
+    print(f"\n{'file':<22}" + "".join(f"{verdict.lower():>13}" for verdict in verdicts))
+    for path in sorted(tally):
+        print(f"{os.path.basename(path):<22}" + "".join(f"{tally[path].get(verdict, 0):>13}" for verdict in verdicts))
+    caught, refused, survived, hung, unplanted = (sum(of_file.get(verdict, 0) for of_file in tally.values()) for verdict in verdicts)
+    minutes = (time.monotonic() - started) / 60
+    print(f"\n{caught} caught by a test, {refused} refused by the compiler, {survived} survived, {hung} hung, {unplanted} not planted ({len(chosen)} defects in {minutes:.0f} min)")
     if unplanted:
         return 2
     return 1 if survived or hung else 0

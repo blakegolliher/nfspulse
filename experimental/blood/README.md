@@ -11,10 +11,10 @@ it, and nothing here is built into it.
 
 ## Status
 
-**Phase A2 of the road to a beta is done and waits for the independent review: the complete
-probe engine.** Milestones 0 and 1 (the research and a first slice with one endpoint), phase
-A0 (the reviewer's questions about that slice) and phase A1 (several endpoints in one
-reactor) came before it. This is not a complete nfspulse, and nothing here is released.
+**Phase B1 of the road to a beta is done: the metadata path.** The complete probe engine (phase A2,
+with the corrections of its review, A2.1) came before it, and before that milestones 0 and 1,
+phase A0 and phase A1. It has been tried for some seconds at a time on one real NFS server, in a
+lab. This is not a complete nfspulse, and nothing here is released.
 
 What the program built here does today:
 
@@ -26,6 +26,9 @@ What the program built here does today:
   matched to its reply by XID, each lost at its deadline;
 - opens a TCP connection to each of them once a second and times the **handshake**, and from
   the two shows how much of the latency is the network's and how much the server's RPC layer;
+- with `--export`, fetches the file handle of the export's root from the port mapper and the
+  MOUNT service, mounts nothing, and sends **GETATTR** calls beside the NULL calls, which shows
+  the time in the server's metadata path; with `--reserved-port`, calls from a port below 1024;
 - runs all endpoints in **one reactor on one thread**, where the reference has two threads
   for each endpoint, and keeps them independent: a server that is silent, gone, slow to
   connect or sending rubbish costs its own probes and nobody else's;
@@ -46,16 +49,15 @@ What the program built here does today:
   a failure of the servers.
 
 **Its performance is not qualified.** That takes a host with four processors or more that does
-nothing else, and none was available. What was measured on the development machine, which has
+nothing else, and there is none. What was measured on the development machine, which has
 two processors and shares them with the fake servers, is in
 [docs/validation-a2.md](docs/validation-a2.md) and [docs/validation-a1.md](docs/validation-a1.md),
 with what it can and cannot say. The decision for one reactor stays provisional until then
 ([docs/decisions/0008](docs/decisions/0008-concurrency-model.md)). No claim about performance
 is made.
 
-What it refuses, in words that name the phase the feature comes with: `--export`,
-`--mount-port`, `--reserved-port`, `--json`, and a run without `--count` on a terminal (the
-terminal UI). [docs/milestones.md](docs/milestones.md) has the plan and what each
+What it refuses, in words that name the phase the feature comes with: `--json`, and a run
+without `--count` on a terminal (the terminal UI). [docs/milestones.md](docs/milestones.md) has the plan and what each
 step has shown; [docs/compatibility.md](docs/compatibility.md) has the full list, feature
 by feature.
 
@@ -94,6 +96,7 @@ scripts/compare-probe.py --strict    # the same with the sharper timing checks, 
 scripts/compare-probe.py --self-test # the comparison's timing checks, tried on made-up defects
 scripts/ring-bound-search.py         # the ledger's size limit, searched over every placement of stalls
 scripts/output-and-signals.py        # the program with readers that stop, are slow or gone, and real signals
+scripts/privileged-ports.py          # a port mapper at port 111 and source ports below 1024, in a network of its own
 scripts/mutation-check.py            # every planted defect is caught by a failing test (over an hour)
 scripts/validate.sh                  # the correctness suite: all of the above except the mutation check,
                                      # with logs in build/validation/. It must pass on any machine
@@ -137,7 +140,11 @@ build/           build output (ignored by git)
 | --- | --- |
 | `xdr.blood` | XDR primitives (RFC 4506) over the standard `Bytes` and `Reader` |
 | `rpc.blood` | ONC RPC v2 (RFC 5531): call encoding, reply decoding, record marking, XIDs |
-| `nfs3.blood` | the NFSv3 NULL procedure (RFC 1813) |
+| `nfs3.blood` | the NFSv3 procedures NULL and GETATTR (RFC 1813) |
+| `portmap.blood`, `mount.blood` | the port mapper's GETPORT (RFC 1833), and MNT and UMNT of MOUNT version 3 (RFC 1813) |
+| `identity.blood` | who asks: the effective uid and gid, and the host name |
+| `connection.blood` | opening an RPC connection, and the search for a source port below 1024 |
+| `root_handle.blood` | fetching an export's file handle, as a state machine that never waits |
 | `schedule.blood` | the timetable: when each probe is due, as absolute times |
 | `flights.blood` | the calls that are in flight, found by XID in constant time |
 | `prober.blood` | what a probe's outcome is and when a send is late; one connection probed alone, for the tests |
@@ -148,12 +155,14 @@ build/           build output (ignored by git)
 | `capacity.blood` | what a run can need in memory at the worst, and the budget it is checked against |
 | `options.blood` | the command line |
 | `histogram.blood` | latencies counted in bounded memory, with the reference's percentiles |
-| `summary.blood` | the counts, layers and text of the summary |
+| `layers.blood` | how much of a latency is the network's, the RPC layer's and the metadata path's |
+| `summary.blood` | the counts and the text of the summary |
 | `outbox.blood` | a bounded queue and a writer thread for each output stream |
 | `headless.blood` | a run without the terminal UI: resolve, check the limits, connect, turn the reactor, print; every way it ends |
 | `main.blood` | the entry point and the exit status |
 | `bench.blood` | a second entry point for measurements: the run, and what it counted and allocated |
 | `reference_vectors_tests.blood` | generated: what the reference's RPC code does with 439 inputs |
+| `export_vectors_tests.blood` | generated: the same for the port mapper, MOUNT and GETATTR |
 | `statistics_vectors_tests.blood` | generated: what the reference's histogram says of 17 sets of latencies |
 | `watch_tests.blood` | for the tests only: a watchdog that fails a test whose loop waits without the simulated clock moving, or whose reactor turns without doing anything |
 
@@ -177,6 +186,7 @@ build/           build output (ignored by git)
   measurements against the reference, and what is still to be measured.
 - [docs/validation-a2.md](docs/validation-a2.md): phase A2: the same, with the soak, the
   platforms, and every step that failed, was skipped or is pending.
+- [docs/validation-b1.md](docs/validation-b1.md): phase B1: the same for the metadata path.
 - [docs/capacity.md](docs/capacity.md): what a run needs in memory and open files, by
   endpoints, interval and timeout, calculated and measured.
 - [docs/decisions/](docs/decisions/): one record for each architectural decision.

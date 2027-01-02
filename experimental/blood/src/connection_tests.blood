@@ -1,0 +1,380 @@
+/// Tests of `nfspulse.connection`: how a connection is opened, and the search for a source port
+/// below 1024.
+///
+/// The network is simulated, with a layer around it that keeps account of every try to bind a
+/// port and decides which ports are taken. One test at the end uses the kernel's sockets on the
+/// loopback interface.
+namespace nfspulse.connection
+
+priv layer World = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+    nfspulse.watch.WatchedClock, nfspulse.watch.AnyUserTimeout,
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// Which ports of the machine are taken.
+@derive(Copy, Eq, Show)
+priv enum Taken {
+    NoPort
+    EveryPort
+    AllBut { port: u16 }
+    /// Every port from `from` up.
+    From { from: u16 }
+    /// The process may not use a port below 1024.
+    Forbidden { code: i32 }
+}
+
+/// What a test learns of the tries.
+priv struct Log {
+    /// The ports tried, in order.
+    tried: Vec<u16>
+    /// Sockets that were created and not closed yet.
+    open: u64
+    /// Whether the socket of the latest attempt makes its caller wait, as every new one does.
+    blocks: bool
+    /// Attempts to connect that would have kept the caller waiting.
+    waited: u64
+}
+
+/// A machine on which the ports `taken` are taken, as a layer around the simulated network.
+/// Every try is in `log`.
+priv layer Machine(taken: Taken, log: std.sync.Shared<std.sync.Mutex<Log>>): std.sys.Net needs { std.sys.Net } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.socket(family, kind)?
+        std.sync.Shared.with_mutex<Log, ()>(log, |mut l: Log| { l.open += 1 })
+        fd
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Log, ()>(log, |mut l: Log| { l.open = l.open.saturating_sub(1) })
+        std.sys.Net.close(move fd)?
+    }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        let port = match addr {
+            .V4 { port, .. } => port,
+            .V6 { port, .. } => port,
+        }
+        std.sync.Shared.with_mutex<Log, ()>(log, |mut l: Log| { l.tried.push(port) })
+        let free = match taken {
+            .NoPort => true,
+            .EveryPort => false,
+            .AllBut { port: free } => port == free,
+            .From { from } => port < from,
+            .Forbidden { code } => fail std.sys.io_of(code, ""),
+        }
+        if !free { fail std.sys.io_of(std.os.EADDRINUSE, "") }
+    }
+    ..
+}
+
+/// A network whose servers are far away: no attempt to connect is over at once. On a socket that
+/// was not told otherwise the caller would wait for the server, and every endpoint with it.
+priv layer FarAway(log: std.sync.Shared<std.sync.Mutex<Log>>): std.sys.Net needs { std.sys.Net } {
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Log, ()>(log, |mut l: Log| { l.blocks = !on })
+        std.sys.Net.set_nonblocking(fd, on)?
+    }
+    fn connect_fd(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Log, ()>(log, |mut l: Log| { if l.blocks { l.waited += 1 } })
+        fail std.sys.io_of(std.os.EINPROGRESS, "")
+    }
+    ..
+}
+
+priv fn log_of() -> std.sync.Shared<std.sync.Mutex<Log>> {
+    std.sync.Shared.new_mutex<Log>(Log { tried: [], open: 0, blocks: true, waited: 0 })
+}
+
+/// The ports tried since the last time.
+priv fn tried(log: std.sync.Shared<std.sync.Mutex<Log>>) -> Vec<u16> {
+    std.sync.Shared.with_mutex<Log, Vec<u16>>(log, |mut l: Log| -> Vec<u16> { std.mem.replace(mut l.tried, []) })
+}
+
+priv fn still_open(log: std.sync.Shared<std.sync.Mutex<Log>>) -> u64 {
+    std.sync.Shared.with_mutex<Log, u64>(log, |mut l: Log| -> u64 { l.open })
+}
+
+priv const SERVER: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 2049 }
+
+/// What a start came to, without the socket, which is closed.
+@derive(Eq, Show)
+priv enum Seen {
+    Connected { source_port: Option<u16> }
+    InProgress { source_port: Option<u16> }
+    NotYet
+    Failed { why: Failure }
+}
+
+priv fn seen(mut ports: Ports, source_port: SourcePort, avoid: Option<u16>) -> Seen needs { std.sys.Net, nfspulse.sockopt.UserTimeout } {
+    match try start(mut ports, SERVER, source_port, avoid, SECOND) {
+        .Ok(started) => match move started {
+            .Connected { fd, source_port } => {
+                std.sys.Net.close_quiet(move fd)
+                .Connected { source_port }
+            },
+            .InProgress { fd, source_port } => {
+                std.sys.Net.close_quiet(move fd)
+                .InProgress { source_port }
+            },
+            .NotYet => .NotYet,
+        },
+        .Err(why) => .Failed { why },
+    }
+}
+
+/// The source port of a start that got one.
+priv fn port_of(s: Seen) -> Option<u16> {
+    match s {
+        .Connected { source_port } => source_port,
+        .InProgress { source_port } => source_port,
+        _ => .None,
+    }
+}
+
+priv fn listening() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    // Nobody accepts here, so the queue must hold every connection of a test.
+    std.sys.Net.listen(SERVER, std.sys.ListenOptions { backlog: 2000 })?
+}
+
+test "without --reserved-port the kernel picks the port and none is tried" {
+    provide { World } {
+        let door = listening()?
+        defer std.sys.Net.close_quiet(move door)
+        let log = log_of()
+        defer std.sync.Shared.release_mutex(move log)
+        provide { Machine(.EveryPort, log) } {
+            let ports = Ports.new()
+            assert seen(mut ports, .Ephemeral, .None) == .Connected { source_port: .None }
+            assert ports == Ports.new()
+        }
+        assert tried(log) == []
+    }
+}
+
+test "reserved ports are tried from 1023 down, and a search goes on below the port tried last" {
+    provide { World } {
+        let door = listening()?
+        defer std.sys.Net.close_quiet(move door)
+        let log = log_of()
+        defer std.sync.Shared.release_mutex(move log)
+        provide { Machine(.NoPort, log) } {
+            let ports = Ports.new()
+            for expected in [1023u16, 1022, 1021] {
+                assert port_of(seen(mut ports, .Reserved, .None)) == .Some(expected)
+                assert tried(log) == [expected]
+            }
+        }
+        // The ports from 900 up are taken: the search finds the first free one below them.
+        provide { Machine(.From { from: 900 }, log) } {
+            let ports = Ports.new()
+            let turns = 0u64
+            let found: Option<u16> = .None
+            loop {
+                if turns == 10 { break }
+                turns += 1
+                ports.new_turn()
+                match seen(mut ports, .Reserved, .None) {
+                    .NotYet => {},
+                    other => {
+                        found = port_of(other)
+                        break
+                    },
+                }
+                continue
+            }
+            assert found == .Some(899)
+            // 124 ports are taken and the next is free, at 32 tries a turn.
+            assert tried(log).len() == 125
+            assert turns == 4
+        }
+        assert still_open(log) == 0
+    }
+}
+
+test "after port 512 comes 1023 again" {
+    provide { World } {
+        let door = listening()?
+        defer std.sys.Net.close_quiet(move door)
+        let log = log_of()
+        defer std.sync.Shared.release_mutex(move log)
+        provide { Machine(.NoPort, log) } {
+            let ports = Ports.new()
+            let all: Vec<u16> = []
+            for _ in 0..CHOICES + 1 {
+                ports.new_turn()
+                all.push(port_of(seen(mut ports, .Reserved, .None)) ?? 0)
+            }
+            assert all[CHOICES - 1] == 512
+            assert all[CHOICES] == 1023
+            for n in 0..CHOICES { assert all[n].to_u64() == 1023 - n }
+        }
+    }
+}
+
+test "the port of the connection before is passed over unless it is the only one" {
+    provide { World } {
+        let door = listening()?
+        defer std.sys.Net.close_quiet(move door)
+        let log = log_of()
+        defer std.sync.Shared.release_mutex(move log)
+        provide { Machine(.NoPort, log) } {
+            let ports = Ports.new()
+            assert port_of(seen(mut ports, .Reserved, .Some(1023))) == .Some(1022)
+            assert tried(log) == [1022]
+            assert port_of(seen(mut ports, .Reserved, .Some(1023))) == .Some(1021)
+        }
+        provide { Machine(.AllBut { port: 700 }, log) } {
+            let ports = Ports.new()
+            let found = Seen.NotYet
+            for _ in 0..40u64 {
+                ports.new_turn()
+                found = seen(mut ports, .Reserved, .Some(700))
+                if found != Seen.NotYet { break }
+            }
+            assert port_of(found) == .Some(700)
+        }
+        assert still_open(log) == 0
+    }
+}
+
+test "an attempt from a reserved port that takes its time is under way, keeps nobody waiting, and has its port" {
+    provide { World } {
+        let log = log_of()
+        defer std.sync.Shared.release_mutex(move log)
+        provide { FarAway(log) } {
+            provide { Machine(.NoPort, log) } {
+                let ports = Ports.new()
+                assert seen(mut ports, .Reserved, .None) == .InProgress { source_port: .Some(1023) }
+            }
+        }
+        let waited = std.sync.Shared.with_mutex<Log, u64>(log, |mut l: Log| -> u64 { l.waited })
+        assert waited == 0
+        assert still_open(log) == 0
+    }
+}
+
+test "one free port ends a row of taken ones, and the next search may try every port again" {
+    provide { World } {
+        let door = listening()?
+        defer std.sys.Net.close_quiet(move door)
+        let log = log_of()
+        defer std.sync.Shared.release_mutex(move log)
+        provide { Machine(.AllBut { port: 1020 }, log) } {
+            let ports = Ports.new()
+            // Three ports are taken before the free one. The second search comes back to it after
+            // the 511 others, and would have given up before it if it still counted those three.
+            for tries in [4u64, 512] {
+                let found = Seen.NotYet
+                for _ in 0..40u64 {
+                    ports.new_turn()
+                    found = seen(mut ports, .Reserved, .None)
+                    if found != Seen.NotYet { break }
+                }
+                assert port_of(found) == .Some(1020)
+                assert tried(log).len() == tries
+            }
+        }
+        assert still_open(log) == 0
+    }
+}
+
+test "a turn tries 32 ports over all endpoints, and the next turn goes on" {
+    provide { World } {
+        let log = log_of()
+        defer std.sync.Shared.release_mutex(move log)
+        provide { Machine(.EveryPort, log) } {
+            let ports = Ports.new()
+            assert seen(mut ports, .Reserved, .None) == .NotYet
+            assert tried(log).len() == TRIES_PER_TURN
+            // The tries of this turn are used up, for every endpoint.
+            assert seen(mut ports, .Reserved, .None) == .NotYet
+            assert tried(log) == []
+            ports.new_turn()
+            assert seen(mut ports, .Reserved, .None) == .NotYet
+            let next = tried(log)
+            assert next.len() == TRIES_PER_TURN
+            assert next[0].to_u64() == 1023 - TRIES_PER_TURN
+        }
+        assert still_open(log) == 0
+    }
+}
+
+test "when every port is taken the failure says so, after one try of each" {
+    provide { World } {
+        let log = log_of()
+        defer std.sync.Shared.release_mutex(move log)
+        provide { Machine(.EveryPort, log) } {
+            let ports = Ports.new()
+            let last = Seen.NotYet
+            let turns = 0u64
+            for _ in 0..100u64 {
+                turns += 1
+                ports.new_turn()
+                last = seen(mut ports, .Reserved, .None)
+                if last != Seen.NotYet { break }
+            }
+            assert last == .Failed { why: .NoneFree }
+            let all = tried(log)
+            assert all.len() == CHOICES
+            for n in 0..CHOICES { assert all[n].to_u64() == 1023 - n }
+            // It is known in the turn after the last 32 tries, or in the same one.
+            assert turns <= CHOICES / TRIES_PER_TURN + 1
+            // The next search tries them all again: ports are given back all the time.
+            ports.new_turn()
+            assert seen(mut ports, .Reserved, .None) == .NotYet
+            assert tried(log).len() == TRIES_PER_TURN
+        }
+        assert still_open(log) == 0
+    }
+}
+
+test "a process that may not use a reserved port is told so at the first try" {
+    provide { World } {
+        for code in [std.os.EACCES, std.os.EPERM] {
+            let log = log_of()
+            defer std.sync.Shared.release_mutex(move log)
+            provide { Machine(.Forbidden { code }, log) } {
+                let ports = Ports.new()
+                assert seen(mut ports, .Reserved, .None) == .Failed { why: .Denied }
+                assert tried(log) == [1023]
+            }
+            assert still_open(log) == 0
+        }
+        // Any other reason is the system's own, and is passed on.
+        let log = log_of()
+        defer std.sync.Shared.release_mutex(move log)
+        provide { Machine(.Forbidden { code: std.os.EINVAL }, log) } {
+            let ports = Ports.new()
+            assert seen(mut ports, .Reserved, .None) is .Failed { why: .Socket { .. } }
+        }
+        assert still_open(log) == 0
+    }
+}
+
+test "a socket that cannot be told to give up is not used, whatever its port" {
+    provide { World } {
+        let door = listening()?
+        defer std.sys.Net.close_quiet(move door)
+        let log = log_of()
+        defer std.sync.Shared.release_mutex(move log)
+        provide { nfspulse.watch.NoUserTimeout, Machine(.NoPort, log) } {
+            let ports = Ports.new()
+            assert seen(mut ports, .Reserved, .None) is .Failed { why: .Socket { .. } }
+            assert seen(mut ports, .Ephemeral, .None) is .Failed { why: .Socket { .. } }
+        }
+        assert still_open(log) == 0
+    }
+}
+
+test "the failures are said in the words of the reference" {
+    let refused = std.sys.io_of(std.os.ECONNREFUSED, "")
+    let address = address_text(SERVER)
+    assert address == "127.0.0.1:2049"
+    assert address_text(std.sys.SocketAddr.from_ip(.V6(std.sys.Ipv6Addr.parse("2001:db8::7")?), 2049)) == "[2001:db8::7]:2049"
+    assert Failure.Connect { cause: refused.clone() }.message(address) == "cannot connect to 127.0.0.1:2049: ${refused.kind.message()}"
+    assert Failure.Socket { cause: refused.clone() }.message(address) == "cannot set up a socket to reach 127.0.0.1:2049: ${refused.kind.message()}"
+    assert Failure.Denied.message(address) == "cannot set up a socket to reach 127.0.0.1:2049: a source port below 1024 needs root or the CAP_NET_BIND_SERVICE capability; run nfspulse with sudo, or drop --reserved-port"
+    assert Failure.NoneFree.message(address) == "cannot set up a socket to reach 127.0.0.1:2049: every source port from 512 to 1023 is in use; probe fewer endpoints at once, or drop --reserved-port"
+    assert !Failure.Connect { cause: refused.clone() }.is_local()
+    for why in [Failure.Denied, Failure.NoneFree, Failure.Socket { cause: refused.clone() }] { assert why.is_local() }
+}

@@ -1,0 +1,48 @@
+/// Tests of `nfspulse.identity`.
+namespace nfspulse.identity
+
+priv const STATUS: str = "Name:\tnfspulse\nUmask:\t0022\nUid:\t1000\t1001\t1002\t1003\nGid:\t2000\t2001\t2002\t2003\nGroups:\t10\n"
+
+priv fn sys(stamp: u32, name: str, uid: u32, gid: u32) -> nfspulse.rpc.Credential fails { nfspulse.rpc.MachineNameTooLong } {
+    nfspulse.rpc.Credential.Sys { auth: nfspulse.rpc.AuthSys.new(stamp, name, uid, gid)? }
+}
+
+test "the credential has the effective user and group and the host name without its line end" {
+    assert credential_from(77, STATUS, "client.example\n")? == sys(77, "client.example", 1001, 2001)?
+    // Root is 0, and the highest id is that of nobody on some systems.
+    assert credential_from(1, "Uid:\t5\t0\t0\t0\nGid:\t5\t4294967295\t0\t0\n", "c")? == sys(1, "c", 0, std.u32.MAX)?
+}
+
+test "a status without a usable line says which one is missing" {
+    let cases: [(str, str)] = [
+        ("", "Uid:"),
+        ("Uid:\t1000\nGid:\t1\t1\t1\t1\n", "Uid:"),
+        ("Uid:\t1\t1\t1\t1\n", "Gid:"),
+        ("Uid:\t1\tx\t1\t1\nGid:\t1\t1\t1\t1\n", "Uid:"),
+        ("Uid:\t1\t4294967296\t1\t1\nGid:\t1\t1\t1\t1\n", "Uid:"),
+        // A line that only contains the label is not the line.
+        (" Uid:\t1\t1\t1\t1\nGid:\t1\t1\t1\t1\n", "Uid:"),
+    ]
+    for (status, label) in cases {
+        assert (try credential_from(1, status, "c")) == .Err(Unknown.NoId { label: label.clone() })
+    }
+}
+
+test "a host name of more than 255 bytes is refused, and the line end does not count" {
+    let name = std.bytes.Bytes.new()
+    for _ in 0..255u64 { name.push_str("h") }
+    let longest = name.into_str() ?? ""
+    assert credential_from(1, STATUS, "$longest\n")? == sys(1, longest, 1001, 2001)?
+    assert (try credential_from(1, STATUS, "${longest}h\n")) == .Err(Unknown.HostName { why: nfspulse.rpc.MachineNameTooLong { length: 256 } })
+}
+
+test "the failures are said in the words of the reference" {
+    assert Unknown.Unreadable { path: "/proc/self/status", reason: "No such file or directory" }.message() == "cannot read /proc/self/status: No such file or directory; nfspulse learns its user and group from /proc, so /proc must be mounted"
+    assert Unknown.NoId { label: "Uid:" }.message() == "/proc/self/status has no 'Uid:' line with an effective id; nfspulse cannot tell which user it runs as"
+}
+
+test "on this machine the two files are there and give a credential" {
+    provide { std.sys.SystemFs } {
+        assert credential(1)? is .Sys { .. }
+    }
+}

@@ -35,7 +35,7 @@ test "a seat of the ledger takes 48 bytes, and a chunk 3 KiB" {
 }
 
 priv fn flight(number: u64) -> nfspulse.flights.Flight {
-    nfspulse.flights.Flight { slot: number, scheduled_ns: number, sent_ns: number, deadline_ns: number + 1_000, sent_late: false }
+    nfspulse.flights.Flight { kind: .Null, slot: number, scheduled_ns: number, sent_ns: number, deadline_ns: number + 1_000, sent_late: false }
 }
 
 test "a ledger that has held the most calls of a setting took no more than the model says, and gives it back when it is empty" {

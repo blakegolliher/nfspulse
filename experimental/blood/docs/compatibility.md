@@ -14,7 +14,7 @@ State of each feature:
 - **B1**, **B2**, **B3**, **C**: not implemented; comes with that phase of the plan
   ([milestones.md](milestones.md)).
 
-This is the state at the end of phase A2.
+This is the state at the end of phase B1.
 
 ## Command line
 
@@ -29,9 +29,10 @@ Parsing is complete: every option, bound, default and error text of the referenc
 | `--timeout <MS>`: 1 to 60000, default 2000 | Same | as above |
 | `--count <N>`: at least 1 | Same, without a limit of its own | `headless_tests` |
 | `--port <PORT>`: 0 to 65535, default 2049 | Same | `compare-cli.py` |
-| `--export <PATH>` | Refused (B1) | `headless_tests` |
-| `--mount-port <PORT>`: 1 to 65535, requires `--export` | Parsing Same except one wording; then Refused (B1) | below |
-| `--reserved-port` | Refused (B1) | `headless_tests` |
+| `--export <PATH>`: 1 to 1024 bytes | Same | `compare-cli.py`; `options_tests`; `compare-probe.py` |
+| `--mount-port <PORT>`: 1 to 65535, requires `--export` | Same except one wording | `compare-probe.py`; below |
+| `--reserved-port` | Same in effect: every RPC connection to MOUNT and NFS leaves from a port between 512 and 1023, never twice in a row from the same one. **Differs** in which: one search for all endpoints ([decisions/0021](decisions/0021-source-ports.md)) | `connection_tests`; `export_tests` |
+| An export that a server refuses, or a `--mount-port` on which no endpoint hands out the handle: no probe, a sentence, status 1 | Same | `headless_tests`; `compare-probe.py` |
 | `--json` | Refused (B3) | `headless_tests` |
 | A run without `--count`, standard output not a terminal: probes until SIGINT, SIGTERM or SIGHUP, then the summary | Same | `headless_tests`; `output-and-signals.py` |
 | A reader of standard output that stops reading, after a run that ended by itself | Same: the program waits without a limit and delivers the whole summary when the reader goes on. Its sockets are closed by then | `output-and-signals.py` |
@@ -76,13 +77,14 @@ errors are acceptable when the meaning, the validation and the exit status are t
 | XIDs go on across the connections of one endpoint | Same. The XID of a request that could not be written is used up, and a slot that is never written uses none, in both | `reactor_tests`; `reactor_a2_tests` |
 | Each endpoint has its own XIDs | Differs in the start only: the reference reads the clock for each endpoint, this build reads it once and sets the endpoints 2^24 apart. An XID has to be unique on its connection, and is | `headless_tests` |
 | NFSv3 NULL with AUTH_NONE | Same on the wire | `compare-probe.py` (program, procedure, credential as the server saw them) |
-| NFSv3 GETATTR, with AUTH_SYS | B1 | |
-| MOUNT v3 (MNT, UMNT), port mapper v2 (GETPORT) | B1 | |
-| Client identity for AUTH_SYS (effective uid and gid, host name) | B1 | |
-| Reserved source port | B1 | |
+| NFSv3 GETATTR, with AUTH_SYS | Same, byte for byte | `export_vectors_tests`; `compare-probe.py` |
+| MOUNT v3 (MNT, UMNT), port mapper v2 (GETPORT) | Same, byte for byte, and the same error sentences | `export_vectors_tests`; `root_handle_tests` |
+| When the handle is fetched | Before the first probe and, for an endpoint that was out of reach, as part of reconnecting: same. **Differs**: all endpoints fetch at the same time, where the reference takes one after another ([decisions/0020](decisions/0020-export-handle.md)) | `export_tests` |
+| Client identity for AUTH_SYS (effective uid and gid, host name) | Same | `identity_tests`; `compare-probe.py` |
+| A connection that has carried 2^31 calls | **Differs**: it is replaced, without a loss, before an XID repeats ([decisions/0022](decisions/0022-planned-reconnection.md)). The reference goes on | `export_tests` |
 | `TCP_NODELAY` on the RPC connection | Same | `std.sys.Net.connect_finish` sets it |
 | `TCP_USER_TIMEOUT` on the RPC connection | Same: set to the probe timeout | `sockopt_tests`; `reactor_a2_tests`; `user-timeout-behaviour.py` |
-| Nothing is mounted; no procedure that writes is sent | Same: this build sends NULL only | `compare-probe.py` checks every call the server received |
+| Nothing is mounted; no procedure that writes is sent | Same: NULL and GETATTR to NFS, GETPORT to the port mapper, MNT and UMNT to MOUNT | `compare-probe.py` checks every call the server received |
 
 ## Measurement
 
@@ -119,16 +121,15 @@ errors are acceptable when the meaning, the validation and the exit status are t
 | Handshakes placed in the middle of the endpoint's part of the interval | Same, to the nanosecond | `schedule_tests` |
 | Number of handshakes of a counted run | Same | `headless_tests`; `measure-reactor.py` |
 | Percentiles from a histogram with three significant digits up to the timeout | Same, to the nanosecond | `statistics_vectors_tests` (from the reference's own histogram) |
-| GETATTR probe | B1 | |
-| Layers network and rpc | Same: differences of medians, clamped at zero, `n/a` when a median is missing | `summary_tests` |
-| Layer metadata | B1 | |
+| GETATTR probe: a timetable of its own, half an interval behind NULL, on the same connection | Same | `export_tests`; `compare-probe.py` |
+| Layers network, rpc and metadata | Same: differences of medians, clamped at zero, `n/a` when a median is missing | `layers_tests`; `statistics_vectors_tests` |
 | Slowness against peers | C (display only) | |
 
 ## Output
 
 | Feature | State |
 | --- | --- |
-| Summary at the end of a run | Same but for the rows and the layer of GETATTR, see below |
+| Summary at the end of a run | Same, see below |
 | Summary on SIGINT, SIGTERM or SIGHUP, status 0, also when started with the signal ignored (`nohup`) | Same (`output-and-signals.py`) |
 | A signal before the first probe: no summary, the program ends by the signal | Same for a shell, which sees 128 and the signal's number. This build exits with that status where the reference dies of the signal |
 | JSON Lines (`--json`) | Refused (B3). The derive writes the reference's line byte for byte in an experiment |
@@ -141,8 +142,8 @@ errors are acceptable when the meaning, the validation and the exit status are t
 ### The summary
 
 Same: the first line, a table for each endpoint in the order of the endpoints with a blank
-line before it, the endpoint's label, the column heading, the `handshake` and `null` rows with
-their layout and rounding, `n/a` for a figure that does not exist, `n/a` for p99.9 below 10,000
+line before it, the endpoint's label, the column heading, the `handshake`, `null` and (with an
+export) `getattr` rows with their layout and rounding, `n/a` for a figure that does not exist, `n/a` for p99.9 below 10,000
 answers, the line of layers, the percentiles to the last digit, and the paragraph that explains
 latencies and late sends.
 
@@ -151,8 +152,6 @@ addresses where nothing listens gives summaries that `diff` finds identical.
 
 Different:
 
-- There is no `getattr` row and no metadata layer, as in a run of the reference without
-  `--export`.
 - Milliseconds are rounded from whole nanoseconds, a half upward. The reference formats a
   floating-point number with `{:.3}`. The two can differ in the last digit only for a latency
   that ends in exactly 500 ns, and then by 0.001 ms.
@@ -176,7 +175,6 @@ last one printed for its endpoint.
 
 ## Not in this build, and easy to miss
 
-- **No metadata path**: no MOUNT, no port mapper, no GETATTR, no reserved port. Phase B1.
 - **No JSON and no terminal UI.** Phases B3 and C.
 - **The binary is linked dynamically** against glibc 2.34 or newer. The reference's release is
   a static musl binary. See [feasibility.md](feasibility.md).

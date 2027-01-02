@@ -1,0 +1,760 @@
+/// Tests of what a run with an export adds to an endpoint: the file handle that has to be
+/// fetched before the connection counts as up, the GETATTR probes on their own timetable, and
+/// the replacement of a connection that has carried all the calls it may.
+///
+/// The reactor is the program's, and the hosts are those of `nfspulse.host`, which act between
+/// the two halves of each turn. Time is virtual and moves only while the reactor waits.
+namespace nfspulse.export_runs
+
+priv const MS: u64 = 1_000_000
+
+/// The moment the timetables of these tests start. The clock stands 50 ms before it when the
+/// endpoints are connected.
+priv const START: u64 = 1_050 * MS
+
+/// Turns that a run may make while the clock stands still, before it is taken to go round in
+/// circles. A turn that has work sends up to four requests, and these runs have no more than
+/// a few dozen slots due at one instant.
+priv const TURNS_AT_ONCE: u64 = 200
+
+priv layer World = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+    nfspulse.watch.WatchedClock, nfspulse.watch.AnyUserTimeout,
+}
+
+/// What a host does differently from `at_ns` on.
+@derive(Copy, Eq, Show)
+priv struct Change {
+    at_ns: u64
+    host: u64
+    ways: nfspulse.host.Ways
+}
+
+/// A run to carry out.
+priv struct Plan {
+    interval_ns: u64
+    timeout_ns: u64
+    count: u64
+    /// True if the endpoints are connected before the timetables start, as the program does it.
+    prepared: bool
+    with_export: bool
+    mount_port: nfspulse.root_handle.MountPort
+    source_port: nfspulse.connection.SourcePort
+    /// Calls after which a connection is replaced, and how many more it may carry.
+    renewal: Option<(u64, u64)>
+    changes: Vec<Change>
+    /// The time at which the client is stopped for a while, as by a busy machine, and how long.
+    stall: Option<(u64, u64)>
+    /// The same between the two halves of a turn: after the client has written what it had to, and
+    /// before it looks at what has arrived.
+    held: Option<(u64, u64)>
+}
+
+priv fn plan(interval_ms: u64, timeout_ms: u64, count: u64) -> Plan {
+    Plan {
+        interval_ns: interval_ms * MS,
+        timeout_ns: timeout_ms * MS,
+        count,
+        prepared: true,
+        with_export: true,
+        mount_port: .AskPortMapper { port: nfspulse.host.PORT_MAPPER },
+        source_port: .Ephemeral,
+        renewal: .None,
+        changes: [],
+        stall: .None,
+        held: .None,
+    }
+}
+
+/// What a run came to.
+priv struct Ran {
+    events: Vec<nfspulse.endpoint.Event>,
+    /// The calls each host received.
+    calls: Vec<Vec<nfspulse.host.Call>>,
+    accepted: Vec<u64>,
+    /// Connections each host still had when the reactor was closed.
+    left_open: Vec<u64>,
+    counters: Vec<nfspulse.endpoint.Counters>,
+    states: Vec<nfspulse.endpoint.State>,
+    /// True if every probe had its outcome when the run stopped.
+    finished: bool,
+    end_ns: u64,
+}
+
+priv fn export_for(plan: Plan) -> nfspulse.root_handle.Export fails { nfspulse.mount.BadPath } {
+    nfspulse.root_handle.Export {
+        path: nfspulse.mount.ExportPath.new("/export")?,
+        mount_port: plan.mount_port,
+        credential: .Sys { auth: nfspulse.rpc.AuthSys.new(7, "client.example", 1000, 100) ?? nobody() },
+        source_port: plan.source_port,
+    }
+}
+
+/// "client.example" is well within the limits of an AUTH_SYS credential.
+priv fn nobody() -> nfspulse.rpc.AuthSys requires false { nobody() }
+
+/// Runs one endpoint for each of `hosts`, until every probe has its outcome.
+priv fn play(hosts: [nfspulse.host.Ways], plan: Plan) -> Ran
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, nfspulse.sockopt.UserTimeout }
+    fails { std.sys.IoError, nfspulse.reactor.Failure, nfspulse.mount.BadPath }
+{
+    std.sim.Env.advance_ns(1_000 * MS)
+    let farm = Vec.new_linear<nfspulse.host.Host>()
+    defer Vec.drain_with(move farm) { move host => host.close() }
+    for n in 0..hosts.len() { farm.push_linear(nfspulse.host.Host.open(n, hosts[n])?) }
+    let export = export_for(plan)?
+    let reactor = nfspulse.reactor.Reactor.open()?
+    for n in 0..hosts.len() {
+        let endpoint = nfspulse.endpoint.Endpoint.new(n, .Some(nfspulse.host.address(n)), plan.timeout_ns, 1_000_000 * (n.to_u32() + 1))
+        endpoint.leave_from(plan.source_port)
+        if plan.with_export { endpoint.with_export(export.clone()) }
+        if plan.renewal is .Some(renewal) { endpoint.replace_after(renewal.0, renewal.1) }
+        reactor.add(move endpoint)
+    }
+    let events: Vec<nfspulse.endpoint.Event> = []
+    if plan.prepared {
+        reactor.dial_all(mut events)
+        let turns = 0u64
+        loop {
+            if !reactor.is_connecting() { break }
+            turns += 1
+            if turns > 1_000 { break }
+            reactor.work(mut events)
+            for n in 0..farm.len() { farm[n].serve() }
+            if (try reactor.attend(mut events)) is .Err(cause) {
+                reactor.close()
+                fail cause
+            }
+            continue
+        }
+    }
+    for n in 0..hosts.len() {
+        reactor.begin(n, nfspulse.schedule.Timetable { first_offset_ns: 0, interval_ns: plan.interval_ns, limit: .Some(plan.count) }, START)
+    }
+    let changed = 0u64
+    let stalled = false
+    let held = false
+    // Every probe has its outcome one timeout after the last slot. A run that is still going on long
+    // after that does not end, even though its time passes.
+    let over_ns = START + plan.interval_ns * plan.count + 2 * plan.timeout_ns + 1_000 * MS
+    let at_once = 0u64
+    loop {
+        if reactor.is_finished() { break }
+        let before_ns = std.sim.ClockCtrl.peek_ns()
+        if before_ns > over_ns { break }
+        if plan.stall is .Some(stall) {
+            if !stalled && before_ns >= stall.0 {
+                stalled = true
+                std.sim.Env.advance_ns(stall.1)
+            }
+        }
+        reactor.work(mut events)
+        loop {
+            if changed == plan.changes.len() { break }
+            let change = plan.changes[changed]
+            if std.sim.ClockCtrl.peek_ns() < change.at_ns { break }
+            farm[change.host].change(change.ways)
+            changed += 1
+            continue
+        }
+        for n in 0..farm.len() { farm[n].serve() }
+        if plan.held is .Some(hold) {
+            if !held && before_ns >= hold.0 {
+                held = true
+                std.sim.Env.advance_ns(hold.1)
+            }
+        }
+        if (try reactor.attend(mut events)) is .Err(cause) {
+            reactor.close()
+            fail cause
+        }
+        if std.sim.ClockCtrl.peek_ns() > before_ns { at_once = 0 } else { at_once += 1 }
+        if at_once > TURNS_AT_ONCE { break }
+        continue
+    }
+    let ran = Ran { events: [], calls: [], accepted: [], left_open: [], counters: [], states: [], finished: reactor.is_finished(), end_ns: std.sys.Clock.now() }
+    for n in 0..farm.len() {
+        ran.counters.push(reactor.counters(n))
+        ran.states.push(reactor.state(n))
+    }
+    reactor.close()
+    for n in 0..farm.len() {
+        farm[n].serve()
+        ran.calls.push(farm[n].calls.clone())
+        ran.accepted.push(farm[n].accepted)
+        ran.left_open.push(farm[n].connections())
+    }
+    ran.events = move events
+    ran
+}
+
+/// The samples of one kind of probe of endpoint `n`, by slot.
+priv fn samples_of(ran: Ran, n: u64, kind: nfspulse.prober.Kind, count: u64) -> Vec<nfspulse.prober.Sample> needs { std.test.Asserts } {
+    let by_slot: Vec<Option<nfspulse.prober.Sample>> = Vec.filled(count, .None)
+    for event in ran.events {
+        if event.endpoint != n { continue }
+        let .Probe { kind: of, sample, .. } = event.what else { continue }
+        if of != kind { continue }
+        assert by_slot[sample.slot].is_none()
+        by_slot[sample.slot] = .Some(sample)
+    }
+    let samples: Vec<nfspulse.prober.Sample> = []
+    for one in by_slot {
+        assert one.is_some()
+        if one is .Some(sample) { samples.push(sample) }
+    }
+    samples
+}
+
+/// What happened to the connection of endpoint `n`, in order.
+priv fn link_events_of(ran: Ran, n: u64) -> Vec<nfspulse.endpoint.What> {
+    let found: Vec<nfspulse.endpoint.What> = []
+    for event in ran.events {
+        if event.endpoint != n { continue }
+        match event.what {
+            .Probe { .. } => {},
+            .Handshake { .. } => {},
+            _ => found.push(event.what.clone()),
+        }
+    }
+    found
+}
+
+priv fn calls_of(ran: Ran, n: u64, procedure: nfspulse.rpc.Procedure) -> Vec<nfspulse.host.Call> {
+    let found: Vec<nfspulse.host.Call> = []
+    for call in ran.calls[n] { if call.procedure == procedure { found.push(call) } }
+    found
+}
+
+/// `count` samples that were all answered after `latency_ns`.
+priv fn all_answered(count: u64, first_ns: u64, interval_ns: u64, latency_ns: u64) -> Vec<nfspulse.prober.Sample> {
+    let samples: Vec<nfspulse.prober.Sample> = []
+    for slot in 0..count { samples.push(nfspulse.prober.Sample { slot, scheduled_ns: first_ns + slot * interval_ns, sent_late: false, outcome: .Answered { latency_ns } }) }
+    samples
+}
+
+priv fn all_lost(count: u64, first_ns: u64, interval_ns: u64) -> Vec<nfspulse.prober.Sample> {
+    let samples: Vec<nfspulse.prober.Sample> = []
+    for slot in 0..count { samples.push(nfspulse.prober.Sample { slot, scheduled_ns: first_ns + slot * interval_ns, sent_late: false, outcome: .Lost }) }
+    samples
+}
+
+// ---------------------------------------------------------------------------------------------
+// Two timetables on one connection
+// ---------------------------------------------------------------------------------------------
+
+test "GETATTR probes go out half an interval after the NULL probes, on the same connection, with the handle and the identity" {
+    provide { World } {
+        let ways = nfspulse.host.healthy(3 * MS)
+        ways.getattr = nfspulse.host.Service { way: .Proper, delay_ns: 7 * MS }
+        let ran = play([ways], plan(100, 2_000, 5))?
+        assert ran.finished
+        assert samples_of(ran, 0, .Null, 5) == all_answered(5, 0, 100 * MS, 3 * MS)
+        assert samples_of(ran, 0, .Getattr, 5) == all_answered(5, 50 * MS, 100 * MS, 7 * MS)
+        assert link_events_of(ran, 0) == [nfspulse.endpoint.What.Connected]
+
+        let nulls = calls_of(ran, 0, nfspulse.nfs3.NULL)
+        let getattrs = calls_of(ran, 0, nfspulse.nfs3.GETATTR)
+        assert nulls.len() == 5 && getattrs.len() == 5
+        let seen: Vec<u32> = []
+        for slot in 0..5u64 {
+            assert nulls[slot].at_ns == START + slot * 100 * MS
+            assert getattrs[slot].at_ns == START + slot * 100 * MS + 50 * MS
+            // NULL says nothing about who asks. GETATTR says it, and carries the handle: its
+            // length, its ten bytes and two of padding.
+            assert nulls[slot].flavor == 0 && nulls[slot].arguments == 0
+            assert getattrs[slot].flavor == 1 && getattrs[slot].arguments == 16
+            assert nulls[slot].connection == getattrs[slot].connection
+            for call in [nulls[slot], getattrs[slot]] {
+                assert !seen.contains(call.xid)
+                seen.push(call.xid)
+            }
+        }
+        // The port mapper, MOUNT and NFS: three connections, and nothing is left of them.
+        assert ran.accepted[0] == 3
+        assert ran.left_open[0] == 0
+        // The last GETATTR leaves at 450 ms and is answered 7 ms later.
+        assert ran.end_ns == START + 457 * MS
+    }
+}
+
+test "without an export there are NULL probes only, and nobody is asked for a handle" {
+    provide { World } {
+        let run = plan(100, 2_000, 5)
+        run.with_export = false
+        let ran = play([nfspulse.host.healthy(3 * MS)], run)?
+        assert ran.finished
+        assert samples_of(ran, 0, .Null, 5) == all_answered(5, 0, 100 * MS, 3 * MS)
+        assert ran.calls[0].len() == 5
+        assert ran.accepted[0] == 1
+        assert ran.events.len() == 6
+    }
+}
+
+test "probes that come due together leave in the order of their scheduled times" {
+    // The client is stopped for 95 ms at 20 ms. When it goes on, the NULL probes of 20 ms to
+    // 110 ms are due, and the GETATTR probes of 25 ms to 115 ms between them.
+    provide { World } {
+        let run = plan(10, 2_000, 15)
+        run.stall = .Some((START + 20 * MS, 95 * MS))
+        let ran = play([nfspulse.host.healthy(MS)], run)?
+        assert ran.finished
+        let null_slots = 0u64
+        let getattr_slots = 0u64
+        let due_ns = 0u64
+        for call in ran.calls[0] {
+            if call.procedure.program != nfspulse.nfs3.NULL.program { continue }
+            let scheduled_ns = if call.procedure == nfspulse.nfs3.NULL { null_slots * 10 * MS } else { getattr_slots * 10 * MS + 5 * MS }
+            if call.procedure == nfspulse.nfs3.NULL { null_slots += 1 } else { getattr_slots += 1 }
+            assert scheduled_ns >= due_ns
+            due_ns = scheduled_ns
+        }
+        assert null_slots == 15 && getattr_slots == 15
+        // Those that were held up are late and answered, and no others are late.
+        for kind in [nfspulse.prober.Kind.Null, nfspulse.prober.Kind.Getattr] {
+            for sample in samples_of(ran, 0, kind, 15) {
+                assert sample.outcome == .Answered { latency_ns: MS }
+                assert sample.sent_late == (sample.scheduled_ns >= 20 * MS && sample.scheduled_ns < 114 * MS)
+            }
+        }
+    }
+}
+
+test "GETATTR that is refused, fails, or says nothing of use is an error reply with its reason, and the NULL probes are as ever" {
+    let cases: Vec<(nfspulse.host.Way, str)> = [
+        // NFS3ERR_STALE, and a status that the protocol does not have.
+        (.Word { value: 70 }, "GETATTR failed: the file handle is stale (NFS3ERR_STALE)"),
+        (.Word { value: 4_711 }, "GETATTR failed: the server returned NFS status 4711"),
+        (.Unavailable, "GETATTR refused: the server does not offer this RPC program on this port (PROG_UNAVAIL)"),
+        (.Unwelcome { stat: 5 }, "GETATTR refused: the server refused the credential (AUTH_TOOWEAK, auth_stat 5)"),
+        // No results at all, and NFS3_OK without the attributes.
+        (.Empty, "malformed NFS reply: "),
+        (.Word { value: 0 }, "malformed NFS reply: "),
+    ]
+    for case in cases {
+        provide { World } {
+            let ways = nfspulse.host.healthy(3 * MS)
+            ways.getattr = nfspulse.host.Service { way: case.0, delay_ns: MS }
+            let ran = play([ways], plan(100, 2_000, 4))?
+            assert ran.finished
+            assert samples_of(ran, 0, .Null, 4) == all_answered(4, 0, 100 * MS, 3 * MS)
+            for sample in samples_of(ran, 0, .Getattr, 4) {
+                let .ErrorReply { why } = sample.outcome else {
+                    assert false
+                    continue
+                }
+                assert why.message().starts_with(case.1)
+            }
+            // An answer that says no is an answer: the connection stays.
+            assert link_events_of(ran, 0) == [nfspulse.endpoint.What.Connected]
+        }
+    }
+}
+
+test "GETATTR that hangs on the server loses GETATTR probes only, each at its deadline" {
+    provide { World } {
+        let ways = nfspulse.host.healthy(3 * MS)
+        ways.getattr = nfspulse.host.Service { way: .Silent, delay_ns: 0 }
+        let ran = play([ways], plan(10, 50, 20))?
+        assert ran.finished
+        assert samples_of(ran, 0, .Null, 20) == all_answered(20, 0, 10 * MS, 3 * MS)
+        assert samples_of(ran, 0, .Getattr, 20) == all_lost(20, 5 * MS, 10 * MS)
+        assert link_events_of(ran, 0) == [nfspulse.endpoint.What.Connected]
+        // The last GETATTR is due at 195 ms and given up 50 ms later.
+        assert ran.end_ns == START + 245 * MS
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// No connection without the handle
+// ---------------------------------------------------------------------------------------------
+
+test "nothing is sent before the handle is known: the slots until then are lost and not late" {
+    // The endpoint is not connected in advance, and dials in its first turn, 50 ms before the
+    // timetables start. GETPORT and UMNT take 1 ms and MNT 65 ms, so its connection is up 17 ms
+    // after the start.
+    provide { World } {
+        let ways = nfspulse.host.healthy(MS)
+        ways.mnt = nfspulse.host.Service { way: .Proper, delay_ns: 65 * MS }
+        let run = plan(20, 2_000, 10)
+        run.prepared = false
+        let ran = play([ways], run)?
+        assert ran.finished
+        let up_ns = ran_up_ns(ran) - START
+        assert up_ns == 17 * MS
+        let nulls = samples_of(ran, 0, .Null, 10)
+        let getattrs = samples_of(ran, 0, .Getattr, 10)
+        for samples in [nulls.clone(), getattrs.clone()] {
+            for sample in samples {
+                assert !sample.sent_late
+                if sample.scheduled_ns < up_ns { assert sample.outcome == .Lost } else { assert sample.outcome == .Answered { latency_ns: MS } }
+            }
+        }
+        assert nulls[0].outcome == .Lost
+        assert link_events_of(ran, 0) == [nfspulse.endpoint.What.Connected]
+        // The first NFS call came after the last of the fetch.
+        let first_nfs: Option<u64> = .None
+        for call in ran.calls[0] {
+            if call.procedure.program == nfspulse.nfs3.NULL.program {
+                if first_nfs.is_none() { first_nfs = .Some(call.at_ns) }
+            } else {
+                assert first_nfs.is_none()
+            }
+        }
+    }
+}
+
+/// When the fetch of the handle at host 0 had ended: a millisecond after the host was asked to
+/// forget the client.
+priv fn ran_up_ns(ran: Ran) -> u64 {
+    let at_ns = 0u64
+    for call in calls_of(ran, 0, nfspulse.mount.UMNT) { at_ns = call.at_ns + MS }
+    at_ns
+}
+
+test "an endpoint without a handle is down, however well its NFS port answers, and its neighbour notices nothing" {
+    let bad: Vec<(nfspulse.host.Way, bool)> = [
+        // The way MNT is answered, and whether waiting could help.
+        (.Silent, true),
+        (.Closes, true),
+        (.Resets, true),
+        (.Word { value: 13 }, false),
+        (.Unavailable, false),
+        (.NoReply, false),
+        (.TooLong, false),
+        (.Empty, false),
+    ]
+    let alone = provide { World } { play([nfspulse.host.healthy(3 * MS)], plan(10, 40, 40))? }
+    for case in bad {
+        provide { World } {
+            let ways = nfspulse.host.healthy(MS)
+            ways.mnt = nfspulse.host.Service { way: case.0, delay_ns: MS }
+            let run = plan(10, 40, 40)
+            let ran = play([nfspulse.host.healthy(3 * MS), ways], run)?
+            assert ran.finished
+            for kind in [nfspulse.prober.Kind.Null, nfspulse.prober.Kind.Getattr] {
+                assert samples_of(ran, 0, kind, 40) == samples_of(alone, 0, kind, 40)
+            }
+            assert samples_of(ran, 1, .Null, 40) == all_lost(40, 0, 10 * MS)
+            assert samples_of(ran, 1, .Getattr, 40) == all_lost(40, 5 * MS, 10 * MS)
+            // It was told that the handle is what is missing, and the attempts go on, each on
+            // a new connection to the NFS port.
+            let told = link_events_of(ran, 1)
+            assert told.len() >= 2
+            for what in told {
+                let .CannotConnect { why, .. } = what else {
+                    assert false
+                    continue
+                }
+                assert why is .Handle { .. }
+                assert why.may_pass() == case.1
+            }
+            assert ran.counters[1].connections == 0
+            assert ran.left_open[1] == 0
+            // No probe was sent to it.
+            assert calls_of(ran, 1, nfspulse.nfs3.NULL).len() == 0
+            assert calls_of(ran, 1, nfspulse.nfs3.GETATTR).len() == 0
+        }
+    }
+}
+
+test "an endpoint whose MOUNT service comes back during the run comes up with the next attempt" {
+    provide { World } {
+        let shut = nfspulse.host.healthy(MS)
+        shut.mount_open = false
+        let run = plan(10, 200, 100)
+        run.changes = [Change { at_ns: START + 300 * MS, host: 0, ways: nfspulse.host.healthy(MS) }]
+        let ran = play([shut], run)?
+        assert ran.finished
+        // The attempts are made before the run, at its start, and 250 ms and 500 ms after the
+        // one before.
+        let told = link_events_of(ran, 0)
+        assert told[0] is .CannotConnect { .. }
+        assert told[told.len() - 1] == nfspulse.endpoint.What.Connected
+        let up_ns = ran_up_ns(ran) - START
+        for kind in [nfspulse.prober.Kind.Null, nfspulse.prober.Kind.Getattr] {
+            for sample in samples_of(ran, 0, kind, 100) {
+                assert !sample.sent_late
+                if sample.scheduled_ns < up_ns { assert sample.outcome == .Lost } else { assert sample.outcome == .Answered { latency_ns: MS } }
+            }
+        }
+        assert up_ns > 300 * MS && up_ns < 990 * MS
+    }
+}
+
+test "the handle is fetched once: a connection that is lost comes back without it" {
+    // The server closes the connection at the tenth NULL probe, and is healthy again 5 ms later.
+    provide { World } {
+        let closing = nfspulse.host.healthy(MS)
+        closing.null = nfspulse.host.Service { way: .Closes, delay_ns: MS }
+        let run = plan(10, 200, 100)
+        run.changes = [Change { at_ns: START + 90 * MS, host: 0, ways: closing }, Change { at_ns: START + 95 * MS, host: 0, ways: nfspulse.host.healthy(MS) }]
+        let ran = play([nfspulse.host.healthy(MS)], run)?
+        assert ran.finished
+        let told = link_events_of(ran, 0)
+        assert told.len() == 3
+        assert told[0] == nfspulse.endpoint.What.Connected
+        assert told[1] is .Disconnected { .. }
+        assert told[2] == nfspulse.endpoint.What.Connected
+        assert calls_of(ran, 0, nfspulse.mount.MNT).len() == 1
+        assert calls_of(ran, 0, nfspulse.portmap.GETPORT).len() == 1
+        let getattrs = samples_of(ran, 0, .Getattr, 100)
+        assert getattrs[99].outcome == .Answered { latency_ns: MS }
+        assert ran.counters[0].connections == 2
+        assert ran.left_open[0] == 0
+    }
+}
+
+test "a server that keeps the client on its mount list is told about once, after the connection" {
+    provide { World } {
+        let ways = nfspulse.host.healthy(MS)
+        ways.umnt = nfspulse.host.Service { way: .Closes, delay_ns: MS }
+        let ran = play([ways], plan(100, 2_000, 3))?
+        assert ran.finished
+        let told = link_events_of(ran, 0)
+        assert told.len() == 2
+        assert told[0] == nfspulse.endpoint.What.Connected
+        assert told[1] is .StillListed { .. }
+        assert samples_of(ran, 0, .Getattr, 3) == all_answered(3, 50 * MS, 100 * MS, MS)
+    }
+}
+
+test "a run that ends while the handle is being fetched leaves nothing behind" {
+    // MNT takes longer than the whole run.
+    provide { World } {
+        let ways = nfspulse.host.healthy(MS)
+        ways.mnt = nfspulse.host.Service { way: .Proper, delay_ns: 1_000 * MS }
+        let run = plan(10, 2_000, 5)
+        run.prepared = false
+        let ran = play([ways], run)?
+        assert ran.finished
+        assert samples_of(ran, 0, .Null, 5) == all_lost(5, 0, 10 * MS)
+        assert ran.states[0] == .Down
+        assert ran.left_open[0] == 0
+        assert ran.end_ns == START + 45 * MS
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}
+
+test "the connections to NFS and to MOUNT leave from a reserved port if that is asked for" {
+    provide { World } {
+        let ports = nfspulse.host.no_ports()
+        defer std.sync.Shared.release_mutex(move ports)
+        let run = plan(100, 2_000, 2)
+        run.source_port = .Reserved
+        let ran = provide { nfspulse.host.SourcePorts(.Every, ports) } { play([nfspulse.host.healthy(MS)], run)? }
+        assert ran.finished
+        // Every connection was made: to NFS, to the port mapper and to MOUNT. Ports alone say little,
+        // as attempts that fail take them too.
+        assert ran.accepted[0] == 3
+        assert ran.counters[0].failed_attempts == 0
+        for kind in [nfspulse.prober.Kind.Null, nfspulse.prober.Kind.Getattr] {
+            for sample in samples_of(ran, 0, kind, 2) { assert sample.outcome is .Answered { .. } }
+        }
+        // The NFS connection takes the first and MOUNT's the next. The port mapper answers
+        // anyone, so it is asked from an ordinary port, as in the reference.
+        assert nfspulse.host.ports_in(ports) == [1023u16, 1022]
+    }
+}
+
+test "a connection that is lost comes back from another port than before, after a search over many turns" {
+    provide { World } {
+        let ports = nfspulse.host.no_ports()
+        defer std.sync.Shared.release_mutex(move ports)
+        let run = plan(100, 2_000, 20)
+        run.with_export = false
+        run.source_port = .Reserved
+        // The second server hangs up at one call in the middle, and answers again after that.
+        let good = nfspulse.host.healthy(MS)
+        let bad = good
+        bad.null = nfspulse.host.Service { way: .Closes, delay_ns: MS }
+        run.changes = [Change { at_ns: START + 350 * MS, host: 1, ways: bad }, Change { at_ns: START + 480 * MS, host: 1, ways: good }]
+        let ran = provide { nfspulse.host.SourcePorts(.Two { one: 700, other: 600 }, ports) } { play([good, good], run)? }
+        assert ran.finished
+        assert ran.accepted == [1u64, 2]
+        // The ports that were not taken, in the order in which they were given out. The second
+        // endpoint had 700, as each turn begins with another endpoint. The search for its next port
+        // goes down from 599, over 512 and 1023, and comes to 700 first. A server may still know that
+        // port from the connection that was lost, so the search goes on to 600.
+        let tried = nfspulse.host.ports_in(ports)
+        let given: Vec<u16> = []
+        for port in tried { if port == 700 || port == 600 { given.push(port) } }
+        assert given == [700u16, 600, 600]
+        // From 1023 to 600, and once around without 700, at 32 tries to a turn.
+        assert tried.len() == 424 + 511
+        for n in 0..2u64 { assert samples_of(ran, n, .Null, 20)[19].outcome == .Answered { latency_ns: MS } }
+    }
+}
+
+test "an endpoint whose probes are all over stops fetching, while the run goes on for another" {
+    provide { World } {
+        // The handle would come at 400 ms. The five probes of its endpoint are over by then, and those
+        // of its neighbour are answered half a second after they were sent.
+        let slow = nfspulse.host.healthy(MS)
+        slow.mnt = nfspulse.host.Service { way: .Proper, delay_ns: 450 * MS }
+        let neighbour = nfspulse.host.healthy(MS)
+        neighbour.null = nfspulse.host.Service { way: .Proper, delay_ns: 500 * MS }
+        let run = plan(10, 2_000, 5)
+        run.prepared = false
+        let ran = play([slow, neighbour], run)?
+        assert ran.finished
+        assert ran.end_ns > START + 500 * MS
+        let asked: Vec<nfspulse.rpc.Procedure> = []
+        for call in ran.calls[0] { asked.push(call.procedure) }
+        assert asked == [nfspulse.portmap.GETPORT, nfspulse.mount.MNT]
+        assert link_events_of(ran, 0) == []
+    }
+}
+
+test "a client that is held up for longer than the timeout while the handle is fetched has lost those slots, and sent none late" {
+    provide { World } {
+        // The handle is there 40 ms or so after the start, while the client is held up from 10 to 260 ms,
+        // after it had begun to wait. It then reads the reply and goes on with UMNT, which takes
+        // another millisecond, and meanwhile finds slots that are further behind than the timeout.
+        // They had no connection to leave on: that is not the client's doing.
+        let ways = nfspulse.host.healthy(MS)
+        ways.mnt = nfspulse.host.Service { way: .Proper, delay_ns: 90 * MS }
+        let run = plan(10, 100, 40)
+        run.prepared = false
+        run.held = .Some((START + 10 * MS, 250 * MS))
+        let ran = play([ways], run)?
+        assert ran.finished
+        // The fetch went through at the first attempt.
+        assert ran.counters[0].failed_attempts == 0
+        assert link_events_of(ran, 0) == [nfspulse.endpoint.What.Connected]
+        let up_ns = ran_up_ns(ran) - START
+        assert up_ns > 260 * MS && up_ns < 265 * MS
+        for sample in samples_of(ran, 0, .Null, 40) {
+            assert !sample.sent_late
+            if sample.scheduled_ns <= up_ns { assert sample.outcome == .Lost } else { assert sample.outcome == .Answered { latency_ns: MS } }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Connections that are used up
+// ---------------------------------------------------------------------------------------------
+
+/// No transaction identifier came twice on one connection, and none carried more than `most`.
+priv fn check_connections(ran: Ran, n: u64, most: u64) -> u64 needs { std.test.Asserts } {
+    let carried: Map<u64, Vec<u32>> = Map.new()
+    for call in ran.calls[n] {
+        if call.procedure.program != nfspulse.nfs3.NULL.program { continue }
+        let xids = carried.lookup(call.connection) ?? []
+        assert !xids.contains(call.xid)
+        xids.push(call.xid)
+        assert xids.len() <= most
+        carried.insert(call.connection, xids)
+    }
+    carried.len()
+}
+
+test "a connection that has carried all the calls it may is replaced, and no probe is lost or late by it" {
+    for with_export in [false, true] {
+        provide { World } {
+            let run = plan(10, 200, 500)
+            run.with_export = with_export
+            run.renewal = .Some((100, 1_000))
+            let ran = play([nfspulse.host.healthy(MS)], run)?
+            assert ran.finished
+            assert samples_of(ran, 0, .Null, 500) == all_answered(500, 0, 10 * MS, MS)
+            if with_export { assert samples_of(ran, 0, .Getattr, 500) == all_answered(500, 5 * MS, 10 * MS, MS) }
+            let calls = if with_export { 1_000u64 } else { 500 }
+            assert check_connections(ran, 0, 100) == calls / 100
+            // Nobody is told, because nothing happened to the server.
+            assert link_events_of(ran, 0) == [nfspulse.endpoint.What.Connected]
+            assert ran.counters[0].replaced_links >= calls / 100 - 1
+            // The handle is not fetched again.
+            assert calls_of(ran, 0, nfspulse.mount.MNT).len() == (if with_export { 1u64 } else { 0 })
+            assert ran.left_open[0] == 0
+        }
+    }
+}
+
+test "the slots that come due while a connection is being replaced wait for the next one" {
+    // From the second connection on, one takes 25 ms to come about. At an interval of 10 ms the
+    // replacement holds up two or three slots, which leave late and are all answered.
+    provide { World } {
+        let run = plan(10, 200, 60)
+        run.with_export = false
+        run.renewal = .Some((20, 1_000))
+        let dials = std.sync.Shared.new_mutex<u64>(0)
+        defer std.sync.Shared.release_mutex(move dials)
+        let ran = provide { SlowAfter(dials, 1, 25 * MS) } { play([nfspulse.host.healthy(MS)], run)? }
+        assert ran.finished
+        let late = 0u64
+        for sample in samples_of(ran, 0, .Null, 60) {
+            assert sample.outcome == .Answered { latency_ns: MS }
+            if sample.sent_late { late += 1 }
+        }
+        // The first connection is replaced at 191 ms and the next is there at 216 ms, which the
+        // slots of 200 and 210 ms have waited for. The same again 200 ms later. The third
+        // connection carries the last twenty.
+        assert late == 4
+        assert link_events_of(ran, 0) == [nfspulse.endpoint.What.Connected]
+        assert check_connections(ran, 0, 20) == 3
+    }
+}
+
+/// A network on which every connection after the first `quick` ones takes `delay_ns` to come
+/// about.
+priv layer SlowAfter(dials: std.sync.Shared<std.sync.Mutex<u64>>, quick: u64, delay_ns: u64): std.sys.Net needs { std.sys.Net, std.sim.NetCtrl } {
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let before = std.sync.Shared.with_mutex<u64, u64>(dials, |mut n: u64| -> u64 {
+            n += 1
+            n - 1
+        })
+        if before < quick { return std.sys.Net.connect_start(addr)? }
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: delay_ns })
+        let started = try std.sys.Net.connect_start(addr)
+        std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+        match move started {
+            .Ok(start) => start,
+            .Err(cause) => fail cause,
+        }
+    }
+    ..
+}
+
+test "a server that is gone when its connection is replaced is told about like any other, and its slots are lost" {
+    provide { World } {
+        let shut = nfspulse.host.healthy(MS)
+        shut.nfs_open = false
+        let run = plan(10, 200, 100)
+        run.with_export = false
+        run.renewal = .Some((20, 1_000))
+        run.changes = [Change { at_ns: START + 150 * MS, host: 0, ways: shut }, Change { at_ns: START + 300 * MS, host: 0, ways: nfspulse.host.healthy(MS) }]
+        let ran = play([nfspulse.host.healthy(MS)], run)?
+        assert ran.finished
+        let told = link_events_of(ran, 0)
+        assert told.len() == 3
+        assert told[1] is .CannotConnect { why: .Connection { .. }, .. }
+        assert told[2] == nfspulse.endpoint.What.Connected
+        let samples = samples_of(ran, 0, .Null, 100)
+        for sample in samples {
+            assert !sample.sent_late
+            // The twentieth call, at 190 ms, is the connection's last. The next attempt is
+            // 250 ms after the one that failed.
+            let expected: nfspulse.prober.Outcome = if sample.slot < 20 || sample.slot >= 45 { .Answered { latency_ns: MS } } else { .Lost }
+            assert sample.outcome == expected
+        }
+    }
+}
+
+test "a connection that is never without a call in flight is given up in the end, and says why" {
+    // Every answer takes three intervals, so there is no moment without a call in flight.
+    provide { World } {
+        let run = plan(10, 200, 100)
+        run.with_export = false
+        run.renewal = .Some((20, 10))
+        let ran = play([nfspulse.host.healthy(35 * MS)], run)?
+        assert ran.finished
+        let told = link_events_of(ran, 0)
+        assert told[0] == nfspulse.endpoint.What.Connected
+        assert told[1] is .Disconnected { why: .UsedUp { calls: 30 }, .. }
+        assert check_connections(ran, 0, 30) >= 2
+        let lost = 0u64
+        for sample in samples_of(ran, 0, .Null, 100) { if sample.outcome == .Lost { lost += 1 } }
+        assert lost > 0
+    }
+}

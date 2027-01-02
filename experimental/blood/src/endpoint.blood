@@ -12,8 +12,8 @@
 ///
 /// | Step | The most it does in one turn |
 /// | --- | --- |
-/// | `tend` | starts one attempt to connect, or gives one up |
-/// | `send_due` | takes `SLOTS_PER_TURN` slots from the timetable and writes `SENDS_PER_TURN` requests |
+/// | `tend` | starts one attempt to connect, or gives one up, or does one thing for the file handle |
+/// | `send_due` | takes `SLOTS_PER_TURN` slots from the timetables and writes `SENDS_PER_TURN` requests |
 /// | `settle` | gives up `SETTLES_PER_TURN` calls, or gives back as many chunks of seats |
 /// | `ready` | reads once, `READ_MAX` bytes |
 /// | `digest` | handles the replies of that one read: 585, since a reply is 28 bytes or more |
@@ -33,8 +33,21 @@
 ///   first.
 /// * Every slot of the timetable ends as exactly one sample.
 ///
-/// What is new is the connection's life: it is opened without blocking, and reopened after a
-/// loss with the reference's delays, 250 ms doubling to 5 s.
+/// # The connection's life
+///
+/// It is opened without blocking, and reopened after a loss with the reference's delays, 250 ms
+/// doubling to 5 s.
+///
+/// A run with an export (`with_export`) adds two things. The endpoint has a second timetable,
+/// for GETATTR probes, half an interval after the first. And a connection counts as up only
+/// once the file handle that those probes ask about is known. It is fetched the first time a
+/// connection comes about (`nfspulse.root_handle`) and kept from then on. Until it is there no
+/// probe of either kind is sent, and if it cannot be had, the connection is given up and tried
+/// again later. The reference does the same. An endpoint has one socket in the poller at a
+/// time all the same: the connection waits outside of it while the handle is fetched.
+///
+/// A connection is also replaced when it has carried `CALLS_PER_CONNECTION` calls, so that no
+/// transaction identifier is ever used twice on one connection.
 namespace nfspulse.endpoint
 
 /// Wait before the first attempt to reconnect. An answered probe makes the wait this short
@@ -72,6 +85,48 @@ pub const SETTLES_PER_TURN: u64 = 256
 /// fit stays in the socket and is reported ready again at the next wait.
 pub const READ_MAX: u64 = 16384
 
+/// Calls that one connection carries before it is replaced: 2^31, half of the transaction
+/// identifiers there are. At one probe of each kind a millisecond that is after twelve days,
+/// and at the default interval after more than three years.
+///
+/// Identifiers count up by one and begin again after 2^32. A reply that a server held back for
+/// that many calls would be taken for the answer to a new call with the same number. No reply
+/// of an old connection arrives on a new one, so a connection that ends before then ends the
+/// danger.
+pub const CALLS_PER_CONNECTION: u64 = 0x8000_0000
+
+/// How many more calls a connection may carry while the endpoint waits for a moment without a
+/// call in flight, at which the connection can be replaced without losing a probe. With a
+/// server that answers within the interval, the next such moment is there at once. After this
+/// many calls without one, a million, the connection is given up with what is in flight on it.
+pub const CALLS_TO_FIND_A_GAP: u64 = 0x10_0000
+
+/// Why an attempt to bring the endpoint's connection up failed.
+@derive(Eq, Show)
+pub enum Unreachable {
+    /// The connection to the NFS port did not come about.
+    Connection { why: nfspulse.connection.Failure }
+    /// It did, and the file handle that the GETATTR probes need could not be had.
+    Handle { why: nfspulse.root_handle.Unavailable }
+}
+
+/// True if the cause may pass: the server was out of reach, or gave no answer. Otherwise the
+/// cause is on this machine, or a server answered and would give the same answer again.
+pub fn Unreachable.may_pass(u: Unreachable) -> bool {
+    match u {
+        .Connection { why } => !why.is_local(),
+        .Handle { why } => why.is_out_of_reach(),
+    }
+}
+
+/// The failure in the words of the reference. `address` is the endpoint's NFS port as text.
+pub fn Unreachable.message(u: Unreachable, address: str) -> str {
+    match u {
+        .Connection { why } => why.message(address),
+        .Handle { why } => why.message(),
+    }
+}
+
 /// Something that happened at an endpoint.
 @derive(Eq, Show)
 pub enum What {
@@ -79,11 +134,15 @@ pub enum What {
     /// or `None` if no request was written for its slot. It says which call on the wire was
     /// this slot's, which a sample does not: a slot that is not written uses no identifier, so
     /// the identifiers do not count up with the slots.
-    Probe { sample: nfspulse.prober.Sample, xid: Option<nfspulse.rpc.Xid> }
+    Probe { kind: nfspulse.prober.Kind, sample: nfspulse.prober.Sample, xid: Option<nfspulse.rpc.Xid> }
     /// A handshake has its outcome; see `nfspulse.handshake`.
     Handshake { sample: nfspulse.handshake.Sample }
-    /// A connection is up.
+    /// A connection is up, and so is the file handle, if the run has an export. A connection
+    /// that takes the place of one that was used up is not reported.
     Connected
+    /// The file handle was fetched, but the client may still be on the server's mount list.
+    /// Nothing depends on that.
+    StillListed { why: nfspulse.root_handle.StillListed }
     /// The connection was lost. Every call in flight on it is lost, and is reported so in the
     /// turns that follow, `SETTLES_PER_TURN` at a time, before anything else becomes of the
     /// endpoint's probes. `retry_in_ns` is the wait before the first attempt to reconnect, or
@@ -91,7 +150,7 @@ pub enum What {
     Disconnected { why: nfspulse.prober.LinkLoss, retry_in_ns: Option<u64> }
     /// An attempt to connect failed. `retry_in_ns` is the wait before the next one, or `None`
     /// if none is planned yet.
-    CannotConnect { why: std.sys.IoError, retry_in_ns: Option<u64> }
+    CannotConnect { why: Unreachable, retry_in_ns: Option<u64> }
 }
 
 /// What happened, and at which endpoint: its position in the reactor.
@@ -135,6 +194,8 @@ pub struct Counters {
     /// Times the socket was reported ready again while a read of the same turn was still to
     /// be handled. Nothing is read then.
     repeated_events: u64
+    /// Connections that were replaced because they had carried `CALLS_PER_CONNECTION` calls.
+    replaced_links: u64
 }
 
 /// The sum of latenesses `total_ns` with one more. It stops at the highest value there is: a
@@ -147,7 +208,9 @@ pub fn add_lateness(total_ns: u64, behind_ns: u64) -> u64 {
 /// What a socket of an endpoint is for.
 @derive(Copy, Eq, Show)
 pub enum Purpose {
-    /// The connection that carries the RPC probes.
+    /// The connection that carries the RPC probes, or the one on which the file handle is being
+    /// fetched: an endpoint has one or the other in the poller, and they share one count of
+    /// generations.
     Rpc
     /// The socket of one handshake probe (`nfspulse.handshake`).
     Handshake
@@ -211,16 +274,27 @@ priv enum Link {
     Down
     /// An attempt that the server has not answered yet. It is given up at `give_up_ns`.
     Connecting { fd: std.os.Fd, give_up_ns: u64 }
+    /// A connection that waits for the file handle to be fetched. The poller does not watch it.
+    Waiting { fd: std.os.Fd }
     /// A connection.
     Up { fd: std.os.Fd }
 }
 
-/// Which of the three a link is, without its socket.
+/// What a link is, without its socket.
 @derive(Copy, Eq, Show)
 pub enum State {
     Down
     Connecting
+    /// Connected, and the file handle is being fetched.
+    Waiting
     Up
+}
+
+/// A slot and the kind of probe it is for.
+@derive(Copy, Eq, Show)
+priv struct Next {
+    kind: nfspulse.prober.Kind
+    slot: nfspulse.schedule.Slot
 }
 
 /// What the link is waiting for, apart from bytes.
@@ -229,6 +303,18 @@ priv enum Timer {
     Nothing
     Dial { at_ns: u64 }
     GiveUp { at_ns: u64 }
+    Fetch { at_ns: u64 }
+}
+
+/// Where the file handle comes from that the GETATTR probes ask about.
+priv enum Root {
+    /// The run has no export, and the endpoint sends NULL probes only.
+    Unasked
+    /// The handle is not known yet. The fetcher gets it when a connection comes about.
+    Wanted { fetcher: nfspulse.root_handle.Fetcher }
+    /// The handle is known: the arguments of every GETATTR call, and the credential they are
+    /// sent under.
+    Known { arguments: Vec<u8>, credential: nfspulse.rpc.Credential }
 }
 
 pub struct Endpoint {
@@ -239,7 +325,15 @@ pub struct Endpoint {
     priv address: Option<std.sys.SocketAddr>
     /// A probe with no reply after this long is lost. An attempt to connect gets as long.
     priv timeout_ns: u64
+    /// The kind of local port the connection leaves from.
+    priv source_port: nfspulse.connection.SourcePort
+    /// The port that the last connection left from, if it was a reserved one.
+    priv latest_port: Option<u16>
+    /// When the NULL probes are due.
     priv schedule: nfspulse.schedule.Schedule
+    /// When the GETATTR probes are due. Without an export this has no slots.
+    priv second: nfspulse.schedule.Schedule
+    priv root: Root
     /// False until `begin` has given the endpoint its timetable.
     priv begun: bool
     priv link: Link
@@ -264,6 +358,17 @@ pub struct Endpoint {
     priv spared_until_ns: u64
     /// The wait before the next attempt to reconnect.
     priv retry_delay_ns: u64
+    /// Calls that the present connection has carried.
+    priv calls: u64
+    /// How many it may carry. `CALLS_PER_CONNECTION`, except in a test that cannot wait for two
+    /// billion calls.
+    priv most_calls: u64
+    /// How many more it may carry while the endpoint waits for a moment without a call in
+    /// flight. `CALLS_TO_FIND_A_GAP`, with the same exception.
+    priv patience: u64
+    /// True while a connection is being opened in the place of one that was used up. The slots
+    /// that come due meanwhile wait for it, and are not lost.
+    priv replacing: bool
     /// True once the endpoint has nothing more to do in this run.
     priv retired: bool
     priv counters: Counters
@@ -278,7 +383,11 @@ pub fn Endpoint.new(index: u64, address: Option<std.sys.SocketAddr>, timeout_ns:
         index,
         address,
         timeout_ns,
+        source_port: .Ephemeral,
+        latest_port: .None,
         schedule: nfspulse.schedule.Schedule.new(nothing, 0),
+        second: nfspulse.schedule.Schedule.new(nothing, 0),
+        root: .Unasked,
         begun: false,
         link: .Down,
         retry_ns: .None,
@@ -290,6 +399,10 @@ pub fn Endpoint.new(index: u64, address: Option<std.sys.SocketAddr>, timeout_ns:
         read_ns: .None,
         spared_until_ns: 0,
         retry_delay_ns: INITIAL_RETRY_DELAY_NS,
+        calls: 0,
+        most_calls: CALLS_PER_CONNECTION,
+        patience: CALLS_TO_FIND_A_GAP,
+        replacing: false,
         retired: false,
         counters: Counters {
             sent: 0,
@@ -306,18 +419,65 @@ pub fn Endpoint.new(index: u64, address: Option<std.sys.SocketAddr>, timeout_ns:
             settles_cut: 0,
             reads_cut: 0,
             repeated_events: 0,
+            replaced_links: 0,
         },
     }
 }
 
-/// Gives the endpoint its timetable, which starts at `start_ns` on the monotonic clock. From
-/// here on an endpoint that is down tries to connect, at once the first time.
+/// Has the endpoint send GETATTR probes for the root of `export` as well. Its file handle is
+/// fetched when the endpoint connects, before the connection counts as up.
+pub fn Endpoint.with_export(mut e: Endpoint, move export: nfspulse.root_handle.Export) needs { std.sys.Net }
+    requires !e.has_begun()
+    requires e.address().is_some()
+{
+    let .Some(address) = e.address else { return }
+    // The calls of the fetch have connections of their own, so their XIDs may be any.
+    let fetcher = nfspulse.root_handle.Fetcher.new(move export, address, e.timeout_ns, e.flights.next_xid().raw)
+    e.set_root(.Wanted { fetcher })
+}
+
+/// Has the endpoint's connections leave from a port of this kind.
+pub fn Endpoint.leave_from(mut e: Endpoint, source_port: nfspulse.connection.SourcePort) {
+    e.source_port = source_port
+}
+
+/// Has every connection replaced after `calls` calls and not after `CALLS_PER_CONNECTION`, and
+/// given up after `patience` more and not after `CALLS_TO_FIND_A_GAP`.
+pub fn Endpoint.replace_after(mut e: Endpoint, calls: u64, patience: u64)
+    requires calls > 0
+{
+    e.most_calls = calls
+    e.patience = patience
+}
+
+/// Puts `root` in the place of what there was, and ends a fetch that there was.
+priv fn Endpoint.set_root(mut e: Endpoint, move root: Root) needs { std.sys.Net } {
+    let old = std.mem.replace(mut e.root, move root)
+    match move old {
+        .Wanted { fetcher } => fetcher.close(),
+        .Unasked => {},
+        .Known { .. } => {},
+    }
+}
+
+/// Gives the endpoint its timetable, which starts at `start_ns` on the monotonic clock. With an
+/// export the GETATTR probes have the same one, half an interval later, so that the two calls do
+/// not arrive together and queue behind each other. From here on an endpoint that is down tries to connect, at once the first time.
 pub fn Endpoint.begin(mut e: Endpoint, timetable: nfspulse.schedule.Timetable, start_ns: u64)
     requires timetable.interval_ns > 0
 {
     e.schedule = nfspulse.schedule.Schedule.new(timetable, start_ns)
+    if e.asks_for_attributes() { e.second = nfspulse.schedule.Schedule.new(timetable.half_an_interval_later(), start_ns) }
     e.begun = true
     if e.state() == .Down && e.address.is_some() { e.retry_ns = .Some(0) }
+}
+
+/// True if the endpoint sends GETATTR probes too.
+priv fn Endpoint.asks_for_attributes(e: Endpoint) -> bool {
+    match e.root {
+        .Unasked => false,
+        _ => true,
+    }
 }
 
 /// Where the endpoint connects, if it can.
@@ -338,7 +498,21 @@ pub fn Endpoint.state(e: Endpoint) -> State {
     match e.link {
         .Down => .Down,
         .Connecting { .. } => .Connecting,
+        .Waiting { .. } => .Waiting,
         .Up { .. } => .Up,
+    }
+}
+
+/// True while an attempt to bring the connection up is under way, or is to be made at once.
+/// Before a run has begun this is how its caller knows that the attempts have ended.
+pub fn Endpoint.is_opening(e: Endpoint) -> bool {
+    match e.link {
+        .Connecting { .. } => true,
+        .Waiting { .. } => true,
+        .Up { .. } => false,
+        // An attempt that could not be started because the turn had tried all the source ports
+        // it may.
+        .Down => !e.begun && e.retry_ns.is_some(),
     }
 }
 
@@ -385,9 +559,9 @@ pub fn Endpoint.has_begun(e: Endpoint) -> bool {
     e.begun
 }
 
-/// True once every slot of the timetable has its sample.
+/// True once every slot of both timetables has its sample.
 pub fn Endpoint.is_finished(e: Endpoint) -> bool {
-    e.begun && e.schedule.is_finished() && e.flights.open() == 0
+    e.begun && e.schedule.is_finished() && e.second.is_finished() && e.flights.open() == 0
 }
 
 /// The earliest moment at which the endpoint has something to do without its socket becoming
@@ -398,7 +572,10 @@ pub fn Endpoint.wake_ns(e: Endpoint) -> Option<u64> {
     // The rest of a batch is due now.
     if e.batch_ns.is_some() { return .Some(0) }
     let wake_ns = std.u64.MAX
-    if e.schedule.next_slot() is .Some(slot) { wake_ns = slot.due_ns }
+    // While a connection is being replaced, the slots wait for it.
+    if !e.holds_slots() {
+        if e.next_slot() is .Some(next) { wake_ns = next.slot.due_ns }
+    }
     if e.flights.next_due() is .Some(due_ns) {
         if due_ns < wake_ns { wake_ns = due_ns }
     }
@@ -406,6 +583,7 @@ pub fn Endpoint.wake_ns(e: Endpoint) -> Option<u64> {
         .Nothing => {},
         .Dial { at_ns } => if at_ns < wake_ns { wake_ns = at_ns },
         .GiveUp { at_ns } => if at_ns < wake_ns { wake_ns = at_ns },
+        .Fetch { at_ns } => if at_ns < wake_ns { wake_ns = at_ns },
     }
     if wake_ns == std.u64.MAX { .None } else { .Some(wake_ns) }
 }
@@ -418,7 +596,48 @@ priv fn Endpoint.timer(e: Endpoint) -> Timer {
             .None => .Nothing,
         },
         .Connecting { give_up_ns, .. } => .GiveUp { at_ns: give_up_ns },
+        .Waiting { .. } => match e.root {
+            .Wanted { fetcher } => .Fetch { at_ns: fetcher.wake_ns() ?? 0 },
+            _ => .Nothing,
+        },
     }
+}
+
+/// The next slot of the two timetables and the kind of probe it is for. If both have one, the
+/// earlier comes first, so that probes which come due together still leave in the order of
+/// their scheduled times.
+priv fn Endpoint.next_slot(e: Endpoint) -> Option<Next> {
+    let first = e.schedule.next_slot()
+    let second = e.second.next_slot()
+    match first {
+        .None => match second {
+            .None => .None,
+            .Some(slot) => .Some(Next { kind: .Getattr, slot }),
+        },
+        .Some(null) => match second {
+            .None => .Some(Next { kind: .Null, slot: null }),
+            .Some(getattr) => if getattr.due_ns < null.due_ns { .Some(Next { kind: .Getattr, slot: getattr }) } else { .Some(Next { kind: .Null, slot: null }) },
+        },
+    }
+}
+
+/// Takes the next slot of the two timetables if it is due at `now_ns`.
+priv fn Endpoint.take_due(mut e: Endpoint, now_ns: u64) -> Option<Next> {
+    let .Some(next) = e.next_slot() else { return .None }
+    let taken: Option<nfspulse.schedule.Slot> = match next.kind {
+        .Null => e.schedule.take_due(now_ns),
+        .Getattr => e.second.take_due(now_ns),
+    }
+    match taken {
+        .Some(slot) => .Some(Next { kind: next.kind, slot }),
+        .None => .None,
+    }
+}
+
+/// True while the slots that come due wait for a connection that takes the place of one that
+/// was used up.
+priv fn Endpoint.holds_slots(e: Endpoint) -> bool {
+    e.replacing && e.state() != .Up
 }
 
 // -------------------------------------------------------------------------------------------
@@ -431,6 +650,7 @@ priv fn Endpoint.swap_link(mut e: Endpoint, mut poller: std.sys.Poller, move nex
     match move old {
         .Down => {},
         .Connecting { fd, .. } => e.shut(mut poller, move fd),
+        .Waiting { fd } => e.shut(mut poller, move fd),
         .Up { fd } => e.shut(mut poller, move fd),
     }
 }
@@ -458,7 +678,7 @@ priv fn Endpoint.plan_retry(mut e: Endpoint) -> Option<u64> needs { std.sys.Cloc
     .Some(delay_ns)
 }
 
-/// Takes over a connected socket as the endpoint's connection.
+/// Takes over a connected socket as the endpoint's connection. The poller does not know it yet.
 pub fn Endpoint.adopt(mut e: Endpoint, mut poller: std.sys.Poller, move fd: std.os.Fd, mut out: Vec<Event>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
@@ -490,65 +710,86 @@ priv fn Endpoint.come_up(mut e: Endpoint, mut poller: std.sys.Poller, move fd: s
     e.swap_link(mut poller, .Up { fd: move fd })
     e.assembler.reset()
     e.read_ns = .None
+    e.calls = 0
+    e.counters.connections += 1
+    if e.replacing {
+        // The endpoint chose this moment to change its connection, and its server never was out
+        // of reach. The slots that came due meanwhile are sent now, late if it took long.
+        e.replacing = false
+        return
+    }
     // The slots that came due while the connection was being opened had no connection. Sending
     // them on one that has just come up would turn them into a burst of late probes.
     e.spared_until_ns = std.sys.Clock.now()
-    e.counters.connections += 1
     out.push(Event { endpoint: e.index, what: .Connected })
 }
 
+/// The connection to the NFS port has come about. It is the link if nothing is missing, and
+/// waits if the file handle has to be fetched first. The poller does not know the socket.
+priv fn Endpoint.reached(mut e: Endpoint, mut poller: std.sys.Poller, mut ports: nfspulse.connection.Ports, move fd: std.os.Fd, mut out: Vec<Event>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
+{
+    if !e.lacks_handle() {
+        e.adopt(mut poller, move fd, mut out)
+        return
+    }
+    e.swap_link(mut poller, .Waiting { fd: move fd })
+    let _ = e.fetch(mut poller, mut ports, .Begin)
+}
+
+/// True if the file handle has to be fetched before the connection can come up.
+priv fn Endpoint.lacks_handle(e: Endpoint) -> bool {
+    match e.root {
+        .Wanted { .. } => true,
+        _ => false,
+    }
+}
+
 /// Starts an attempt to connect, unless the endpoint has a link or nowhere to connect to.
-pub fn Endpoint.dial(mut e: Endpoint, mut poller: std.sys.Poller, mut out: Vec<Event>)
+pub fn Endpoint.dial(mut e: Endpoint, mut poller: std.sys.Poller, mut ports: nfspulse.connection.Ports, mut out: Vec<Event>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
 {
     if e.state() != .Down { return }
     let .Some(address) = e.address else { return }
-    e.retry_ns = .None
-    let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try std.sys.Net.connect_start(address)
+    let started = match try nfspulse.connection.start(mut ports, address, e.source_port, e.latest_port, e.timeout_ns) {
+        .Ok(started) => started,
+        .Err(why) => {
+            e.attempt_failed(.Connection { why }, mut out)
+            return
+        },
+    }
     match move started {
-        .Err(cause) => e.attempt_failed(move cause, mut out),
-        .Ok(start) => match move start {
-            // The server's answer was there at once, as it is on the loopback interface.
-            .Connected { fd } => match try nfspulse.sockopt.UserTimeout.set(fd, nfspulse.sockopt.milliseconds_for(e.timeout_ns)) {
-                .Ok(_) => e.adopt(mut poller, move fd, mut out),
-                // A connection that cannot be told to give up is not used, as in the
-                // reference: it could look alive for minutes after its server has gone.
+        // This turn has tried all the source ports it may. The attempt is made in the next.
+        .NotYet => e.retry_ns = .Some(0),
+        // The server's answer was there at once, as it is on the loopback interface.
+        .Connected { fd, source_port } => {
+            e.retry_ns = .None
+            if source_port.is_some() { e.latest_port = source_port }
+            e.reached(mut poller, mut ports, move fd, mut out)
+        },
+        .InProgress { fd, source_port } => {
+            e.retry_ns = .None
+            if source_port.is_some() { e.latest_port = source_port }
+            // The end of the attempt, good or bad, makes the socket writable.
+            let token = token_of(e.index, .Rpc, e.generation)
+            let registered = try std.sys.Poll.register_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Writable))
+            match move registered {
+                .Ok(_) => {
+                    let give_up_ns = std.sys.Clock.now() + e.timeout_ns
+                    e.swap_link(mut poller, .Connecting { fd: move fd, give_up_ns })
+                },
                 .Err(cause) => {
                     e.shut(mut poller, move fd)
-                    e.attempt_failed(move cause, mut out)
+                    e.attempt_failed(.Connection { why: .Socket { cause } }, mut out)
                 },
-            },
-            .InProgress { fd } => {
-                let tuned: Result<(), std.sys.IoError> = try nfspulse.sockopt.UserTimeout.set(fd, nfspulse.sockopt.milliseconds_for(e.timeout_ns))
-                match move tuned {
-                    .Ok(_) => {},
-                    .Err(cause) => {
-                        e.shut(mut poller, move fd)
-                        e.attempt_failed(move cause, mut out)
-                        return
-                    },
-                }
-                // The end of the attempt, good or bad, makes the socket writable.
-                let token = token_of(e.index, .Rpc, e.generation)
-                let registered = try std.sys.Poll.register_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Writable))
-                match move registered {
-                    .Ok(_) => {
-                        let give_up_ns = std.sys.Clock.now() + e.timeout_ns
-                        e.swap_link(mut poller, .Connecting { fd: move fd, give_up_ns })
-                    },
-                    .Err(cause) => {
-                        e.shut(mut poller, move fd)
-                        e.attempt_failed(move cause, mut out)
-                    },
-                }
-            },
+            }
         },
     }
 }
 
 /// The socket of an attempt to connect is ready: the attempt has ended, one way or the other.
-priv fn Endpoint.finish_dial(mut e: Endpoint, mut poller: std.sys.Poller, mut out: Vec<Event>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+priv fn Endpoint.finish_dial(mut e: Endpoint, mut poller: std.sys.Poller, mut ports: nfspulse.connection.Ports, mut out: Vec<Event>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
 {
     let old = std.mem.replace(mut e.link, Link.Down)
     match move old {
@@ -556,6 +797,13 @@ priv fn Endpoint.finish_dial(mut e: Endpoint, mut poller: std.sys.Poller, mut ou
             let finished = try std.sys.Net.connect_finish(fd)
             match move finished {
                 .Ok(_) => {
+                    if e.lacks_handle() {
+                        // The socket waits outside of the poller, which has the fetch's sockets
+                        // to watch under the same token.
+                        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+                        e.reached(mut poller, mut ports, move fd, mut out)
+                        return
+                    }
                     // From here on the socket is watched for replies, under the same token.
                     let token = token_of(e.index, .Rpc, e.generation)
                     let watched = try std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Readable))
@@ -563,13 +811,13 @@ priv fn Endpoint.finish_dial(mut e: Endpoint, mut poller: std.sys.Poller, mut ou
                         .Ok(_) => e.come_up(mut poller, move fd, mut out),
                         .Err(cause) => {
                             e.shut(mut poller, move fd)
-                            e.attempt_failed(move cause, mut out)
+                            e.attempt_failed(.Connection { why: .Socket { cause } }, mut out)
                         },
                     }
                 },
                 .Err(cause) => {
                     e.shut(mut poller, move fd)
-                    e.attempt_failed(move cause, mut out)
+                    e.attempt_failed(.Connection { why: .Connect { cause } }, mut out)
                 },
             }
         },
@@ -578,8 +826,91 @@ priv fn Endpoint.finish_dial(mut e: Endpoint, mut poller: std.sys.Poller, mut ou
     }
 }
 
-/// An attempt to connect has failed and its socket is closed.
-priv fn Endpoint.attempt_failed(mut e: Endpoint, move why: std.sys.IoError, mut out: Vec<Event>) needs { std.sys.Clock } {
+/// What the fetcher is asked to do.
+@derive(Copy, Eq, Show)
+priv enum Ask {
+    /// To begin.
+    Begin
+    /// What it has to do without waiting.
+    Work
+    /// To look at its socket, which was reported ready.
+    Ready
+    /// To stop.
+    Stop
+}
+
+/// Has the fetcher do one thing, if the file handle is still wanted.
+priv fn Endpoint.fetch(mut e: Endpoint, mut poller: std.sys.Poller, mut ports: nfspulse.connection.Ports, ask: Ask) -> nfspulse.root_handle.Progress
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
+{
+    let token = token_of(e.index, .Rpc, e.generation)
+    // The fetcher is taken out for the moment, because what an enum holds cannot be changed in
+    // place.
+    let root = std.mem.replace(mut e.root, Root.Unasked)
+    match move root {
+        .Wanted { fetcher } => {
+            let fetcher = move fetcher
+            let progress: nfspulse.root_handle.Progress = match ask {
+                .Begin => {
+                    fetcher.begin()
+                    .Something
+                },
+                .Work => fetcher.work(mut poller, mut ports, token, mut e.generation),
+                .Ready => fetcher.ready(mut poller, token, mut e.generation),
+                .Stop => {
+                    fetcher.stop(mut poller, mut e.generation)
+                    .Something
+                },
+            }
+            e.set_root(.Wanted { fetcher: move fetcher })
+            progress
+        },
+        other => {
+            e.set_root(move other)
+            .Nothing
+        },
+    }
+}
+
+/// Takes in what a step of the fetch came to. True if something was done.
+priv fn Endpoint.fetched(mut e: Endpoint, mut poller: std.sys.Poller, move progress: nfspulse.root_handle.Progress, mut out: Vec<Event>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    match move progress {
+        .Nothing => false,
+        .Something => true,
+        .Failed { why } => {
+            // Without the handle the connection is of no use. The next attempt begins with a new
+            // one.
+            e.swap_link(mut poller, .Down)
+            e.attempt_failed(.Handle { why }, mut out)
+            true
+        },
+        .Done { fetched } => {
+            let nfspulse.root_handle.Fetched { handle, still_listed } = move fetched
+            let credential = match e.root {
+                .Wanted { fetcher } => fetcher.export().credential,
+                _ => nfspulse.rpc.Credential.None,
+            }
+            let arguments = std.bytes.Bytes.new()
+            nfspulse.nfs3.put_getattr_arguments(mut arguments, handle)
+            e.set_root(.Known { arguments: arguments.into_vec(), credential })
+            let waiting = std.mem.replace(mut e.link, Link.Down)
+            match move waiting {
+                .Waiting { fd } => e.adopt(mut poller, move fd, mut out),
+                other => e.swap_link(mut poller, move other),
+            }
+            if move still_listed is .Some(why) { out.push(Event { endpoint: e.index, what: .StillListed { why } }) }
+            true
+        },
+    }
+}
+
+/// An attempt to bring the connection up has failed and its socket is closed.
+priv fn Endpoint.attempt_failed(mut e: Endpoint, move why: Unreachable, mut out: Vec<Event>) needs { std.sys.Clock } {
+    // If this was to replace a connection that was used up, the server turned out to be out of
+    // reach, and the endpoint is down like any other.
+    e.replacing = false
     // The slots that came due during the attempt are lost for want of a connection.
     e.spared_until_ns = std.sys.Clock.now()
     e.counters.failed_attempts += 1
@@ -604,22 +935,48 @@ priv fn Endpoint.lose_link(mut e: Endpoint, mut poller: std.sys.Poller, move why
     out.push(Event { endpoint: e.index, what: .Disconnected { why: move why, retry_in_ns } })
 }
 
-/// Looks after the connection at the start of a turn: starts the attempt that is due, and
-/// gives up the attempt that has taken as long as a probe may. True if it did either.
-pub fn Endpoint.tend(mut e: Endpoint, mut poller: std.sys.Poller, mut out: Vec<Event>) -> bool
+/// Replaces a connection that has carried as many calls as it may. True if it did.
+///
+/// The moment for it is one without a call in flight, so that no probe is lost by it: the slots
+/// that come due until the new connection is there wait for it (`holds_slots`). If no such
+/// moment comes, the connection is given up all the same, and what is in flight on it is lost.
+priv fn Endpoint.replace_if_used_up(mut e: Endpoint, mut poller: std.sys.Poller, mut ports: nfspulse.connection.Ports, mut out: Vec<Event>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
+{
+    if e.calls < e.most_calls || e.state() != .Up || e.address.is_none() { return false }
+    if e.flights.open() == 0 {
+        e.swap_link(mut poller, .Down)
+        e.replacing = true
+        e.counters.replaced_links += 1
+        e.dial(mut poller, mut ports, mut out)
+        return true
+    }
+    if e.calls < e.most_calls.saturating_add(e.patience) { return false }
+    e.lose_link(mut poller, .UsedUp { calls: e.calls }, mut out)
+    true
+}
+
+/// Looks after the connection at the start of a turn: starts the attempt that is due, gives up
+/// the attempt that has taken as long as a probe may, goes on with the fetch of the file
+/// handle, and replaces a connection that is used up. True if it did any of it.
+pub fn Endpoint.tend(mut e: Endpoint, mut poller: std.sys.Poller, mut ports: nfspulse.connection.Ports, mut out: Vec<Event>) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
 {
     match e.timer() {
-        .Nothing => false,
+        .Nothing => e.replace_if_used_up(mut poller, mut ports, mut out),
         .Dial { at_ns } => {
             if std.sys.Clock.now() < at_ns { return false }
-            e.dial(mut poller, mut out)
+            e.dial(mut poller, mut ports, mut out)
             true
+        },
+        .Fetch { .. } => {
+            let progress = e.fetch(mut poller, mut ports, .Work)
+            e.fetched(mut poller, move progress, mut out)
         },
         .GiveUp { at_ns } => {
             if std.sys.Clock.now() < at_ns { return false }
             e.swap_link(mut poller, .Down)
-            e.attempt_failed(std.sys.io(.TimedOut, ""), mut out)
+            e.attempt_failed(.Connection { why: .Connect { cause: std.sys.io(.TimedOut, "") } }, mut out)
             true
         },
     }
@@ -627,8 +984,12 @@ pub fn Endpoint.tend(mut e: Endpoint, mut poller: std.sys.Poller, mut out: Vec<E
 
 /// Closes the connection of an endpoint whose every probe has its outcome. It does not try to
 /// connect again.
-pub fn Endpoint.retire(mut e: Endpoint, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+pub fn Endpoint.retire(mut e: Endpoint, mut poller: std.sys.Poller, mut ports: nfspulse.connection.Ports)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
+{
     e.swap_link(mut poller, .Down)
+    // Whatever was being fetched is of no use any more.
+    let _ = e.fetch(mut poller, mut ports, .Stop)
     e.retry_ns = .None
     e.address = .None
     e.retired = true
@@ -640,10 +1001,16 @@ pub fn Endpoint.is_retired(e: Endpoint) -> bool {
 
 /// Closes whatever socket the endpoint still has. The run is over.
 pub fn Endpoint.close(move e: Endpoint) needs { std.sys.Net } {
-    let Endpoint { link, .. } = move e
+    let Endpoint { link, root, .. } = move e
+    match move root {
+        .Wanted { fetcher } => fetcher.close(),
+        .Unasked => {},
+        .Known { .. } => {},
+    }
     match move link {
         .Down => {},
         .Connecting { fd, .. } => std.sys.Net.close_quiet(move fd),
+        .Waiting { fd } => std.sys.Net.close_quiet(move fd),
         .Up { fd } => std.sys.Net.close_quiet(move fd),
     }
 }
@@ -675,37 +1042,40 @@ pub fn Endpoint.send_due(mut e: Endpoint, mut poller: std.sys.Poller, mut latene
         .None => std.sys.Clock.now(),
     }
     e.batch_ns = .None
-    if e.state() == .Connecting { e.spared_until_ns = now_ns }
+    // A connection that is being replaced has its slots wait for the next one.
+    if e.holds_slots() { return false }
+    if e.state() == .Connecting || e.state() == .Waiting { e.spared_until_ns = now_ns }
     let sends = 0u64
     let taken = 0u64
     loop {
         if sends == SENDS_PER_TURN || taken == SLOTS_PER_TURN {
             // The rest of the batch keeps its clock reading and goes on in the next turn.
-            if e.schedule.next_slot() is .Some(next) {
-                if next.due_ns <= now_ns {
+            if e.next_slot() is .Some(next) {
+                if next.slot.due_ns <= now_ns {
                     e.batch_ns = .Some(now_ns)
                     if sends == SENDS_PER_TURN { e.counters.sends_cut += 1 } else { e.counters.slots_cut += 1 }
                 }
             }
             break
         }
-        let .Some(slot) = e.schedule.take_due(now_ns) else { break }
+        let .Some(next) = e.take_due(now_ns) else { break }
+        let slot = next.slot
         taken += 1
         if slot.due_ns <= e.spared_until_ns {
             // It came due while a connection was being opened. A request that was never written
             // was not written late either: a late send says that the client is struggling, and
             // this loss is not the client's doing.
-            e.report(slot, false, .Lost, .None, mut out)
+            e.report(next, false, .Lost, .None, mut out)
         } else if nfspulse.prober.is_too_late_to_send(slot.due_ns, now_ns, e.timeout_ns) {
             // That it did not leave on time is the client's doing, so it is a late send too,
             // with a connection or without one.
-            e.report(slot, true, .Lost, .None, mut out)
+            e.report(next, true, .Lost, .None, mut out)
         } else if e.state() == .Up {
             // A slot that turns out to have grown too old is not a write, and does not count
             // against the writes of the turn.
-            if e.send_probe(slot, mut poller, mut lateness, mut out) { sends += 1 }
+            if e.send_probe(next, mut poller, mut lateness, mut out) { sends += 1 }
         } else {
-            e.report(slot, false, .Lost, .None, mut out)
+            e.report(next, false, .Lost, .None, mut out)
         }
         continue
     }
@@ -714,12 +1084,22 @@ pub fn Endpoint.send_due(mut e: Endpoint, mut poller: std.sys.Poller, mut latene
 
 /// Sends the probe of one slot and keeps it as a call in flight. False if nothing was written
 /// because the slot has grown too old; the slot then has its outcome all the same.
-priv fn Endpoint.send_probe(mut e: Endpoint, slot: nfspulse.schedule.Slot, mut poller: std.sys.Poller, mut lateness: nfspulse.histogram.Histogram, mut out: Vec<Event>) -> bool
+priv fn Endpoint.send_probe(mut e: Endpoint, next: Next, mut poller: std.sys.Poller, mut lateness: nfspulse.histogram.Histogram, mut out: Vec<Event>) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     let .Up { fd } = e.link else { return false }
+    let slot = next.slot
     e.request.clear()
-    nfspulse.rpc.encode_call(mut e.request, e.flights.next_xid(), nfspulse.nfs3.NULL, .None, b"")
+    match next.kind {
+        // NULL carries no credential: it does nothing that a server would need to authorize, and
+        // the probe should measure the bare RPC layer.
+        .Null => nfspulse.rpc.encode_call(mut e.request, e.flights.next_xid(), nfspulse.nfs3.NULL, .None, b""),
+        .Getattr => {
+            // A link of an endpoint with an export is only up once the handle is known.
+            let .Known { arguments, credential } = e.root else { return false }
+            nfspulse.rpc.encode_call(mut e.request, e.flights.next_xid(), nfspulse.nfs3.GETATTR, credential, arguments)
+        },
+    }
     // The latency counts from here, just before the request is written.
     let sent_ns = std.sys.Clock.now()
     // The batch's reading found this slot in time, and may be many turns old by now. A request
@@ -728,13 +1108,13 @@ priv fn Endpoint.send_probe(mut e: Endpoint, slot: nfspulse.schedule.Slot, mut p
     // used, since nothing was written.
     if nfspulse.prober.is_too_late_to_send(slot.due_ns, sent_ns, e.timeout_ns) {
         e.counters.stale_slots += 1
-        e.report(slot, true, .Lost, .None, mut out)
+        e.report(next, true, .Lost, .None, mut out)
         return false
     }
     // One write, so that the request leaves in one segment.
     let written = try std.sys.Net.send_from(fd, e.request, 0)
     let sent_late = nfspulse.prober.is_late_send(slot.due_ns, sent_ns)
-    // A request is 44 bytes, so the write only falls short when the send buffer is full, which
+    // A request is under 500 bytes, so the write only falls short when the send buffer is full, which
     // means the server has stopped reading. Waiting for room would stall the timetable, and a
     // partly written request would garble the stream, so either case ends the connection. The
     // probe is lost with it.
@@ -745,12 +1125,14 @@ priv fn Endpoint.send_probe(mut e: Endpoint, slot: nfspulse.schedule.Slot, mut p
     match move failure {
         .Some(loss) => {
             // The server may have the request, or a part of it. Its XID is used up.
-            e.report(slot, sent_late, .Lost, .Some(e.flights.next_xid()), mut out)
+            e.report(next, sent_late, .Lost, .Some(e.flights.next_xid()), mut out)
             e.lose_link(mut poller, move loss, mut out)
             e.flights.skip_xid()
         },
         .None => {
+            e.calls += 1
             e.flights.launch(nfspulse.flights.Flight {
+                kind: next.kind,
                 slot: slot.number,
                 scheduled_ns: slot.offset_ns,
                 sent_ns,
@@ -787,7 +1169,7 @@ pub fn Endpoint.settle(mut e: Endpoint, mut out: Vec<Event>) -> bool needs { std
         match e.flights.settle(now_ns) {
             .Nothing => break,
             .Tidied => {},
-            .GivenUp { flight } => out.push(Event { endpoint: e.index, what: .Probe { sample: lost(flight), xid: .Some(xid) } }),
+            .GivenUp { flight } => out.push(Event { endpoint: e.index, what: .Probe { kind: flight.kind, sample: lost(flight), xid: .Some(xid) } }),
         }
         steps += 1
         continue
@@ -800,15 +1182,19 @@ pub fn Endpoint.settle(mut e: Endpoint, mut out: Vec<Event>) -> bool needs { std
 /// For a connection this reads once, at most `READ_MAX` bytes, and notes when the read ended.
 /// The records are handled by `digest`, which the reactor calls after it has read from every
 /// socket that was ready, so that no endpoint's read waits for another endpoint's decoding.
-pub fn Endpoint.ready(mut e: Endpoint, mut poller: std.sys.Poller, generation: u32, mut out: Vec<Event>) -> Heard
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+pub fn Endpoint.ready(mut e: Endpoint, mut poller: std.sys.Poller, mut ports: nfspulse.connection.Ports, generation: u32, mut out: Vec<Event>) -> Heard
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
 {
     if generation != e.generation { return .Stale }
     match e.state() {
         .Down => .Stale,
         .Connecting => {
-            e.finish_dial(mut poller, mut out)
+            e.finish_dial(mut poller, mut ports, mut out)
             .Something
+        },
+        .Waiting => {
+            let progress = e.fetch(mut poller, mut ports, .Ready)
+            if e.fetched(mut poller, move progress, mut out) { .Something } else { .Nothing }
         },
         .Up => e.receive(mut poller, mut out),
     }
@@ -877,7 +1263,7 @@ priv fn Endpoint.handle_records(mut e: Endpoint, received_ns: u64, mut out: Vec<
                 sent_late: flight.sent_late,
                 outcome: nfspulse.prober.outcome_of(flight, reply.verdict, received_ns),
             }
-            out.push(Event { endpoint: e.index, what: .Probe { sample, xid: .Some(reply.xid) } })
+            out.push(Event { endpoint: e.index, what: .Probe { kind: flight.kind, sample, xid: .Some(reply.xid) } })
         } else {
             e.counters.stray_replies += 1
         }
@@ -885,9 +1271,9 @@ priv fn Endpoint.handle_records(mut e: Endpoint, received_ns: u64, mut out: Vec<
     }
 }
 
-priv fn Endpoint.report(e: Endpoint, slot: nfspulse.schedule.Slot, sent_late: bool, outcome: nfspulse.prober.Outcome, xid: Option<nfspulse.rpc.Xid>, mut out: Vec<Event>) {
-    let sample = nfspulse.prober.Sample { slot: slot.number, scheduled_ns: slot.offset_ns, sent_late, outcome }
-    out.push(Event { endpoint: e.index, what: .Probe { sample, xid } })
+priv fn Endpoint.report(e: Endpoint, next: Next, sent_late: bool, outcome: nfspulse.prober.Outcome, xid: Option<nfspulse.rpc.Xid>, mut out: Vec<Event>) {
+    let sample = nfspulse.prober.Sample { slot: next.slot.number, scheduled_ns: next.slot.offset_ns, sent_late, outcome }
+    out.push(Event { endpoint: e.index, what: .Probe { kind: next.kind, sample, xid } })
 }
 
 /// The sample of a call that was sent and got no answer in time.

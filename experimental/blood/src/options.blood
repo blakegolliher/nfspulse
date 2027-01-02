@@ -68,6 +68,22 @@ pub struct MountPort {
     number: u16
 }
 
+/// The value of `--export`: the path of an export, 1 to 1024 bytes long.
+@derive(Eq, Show)
+pub struct Export {
+    path: nfspulse.mount.ExportPath
+}
+
+impl cli.Value for nfspulse.options.Export {
+    fn kind() -> cli.Kind { cli.Kind.One }
+    fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
+        let text = cli.internal.last(texts)
+        let path = nfspulse.mount.ExportPath.new(text) catch { why => fail cli.ValueError { text, detail: why.message() } }
+        nfspulse.options.Export { path }
+    }
+    fn choices() -> Vec<str> { [] }
+}
+
 impl cli.Value for nfspulse.options.Interval {
     fn kind() -> cli.Kind { cli.Kind.One }
     fn read(move texts: Vec<str>) -> Self fails { cli.ValueError } {
@@ -170,7 +186,7 @@ priv fn port(move text: str, minimum: u64) -> u16 fails { cli.ValueError } {
 @cli.Command(name: "nfspulse", about: "Probes NFS servers with harmless requests and reports the latency of each")
 priv struct Arguments {
     @cli.Command(value_name: "PATH", help: "Export whose root directory the GETATTR probe reads; adds the metadata layer")
-    export: Option<str>,
+    export: Option<Export>,
     @cli.Command(value_name: "MS", default: "100", help: "Time between probes of each RPC type, per endpoint, in milliseconds")
     interval: Interval,
     @cli.Command(value_name: "MS", default: "2000", help: "A probe with no reply after this many milliseconds counts as lost")
@@ -195,7 +211,7 @@ priv struct Arguments {
 @derive(Eq, Show)
 pub struct Options {
     /// Export whose root directory the GETATTR probe reads, if one was named.
-    export: Option<str>
+    export: Option<nfspulse.mount.ExportPath>
     /// Time between probes of each RPC type, per endpoint, in milliseconds: 1 to 1000.
     interval_ms: u64
     /// A probe with no reply after this many milliseconds counts as lost: 1 to 60000.
@@ -234,7 +250,10 @@ pub fn parse(arguments: Vec<str>) -> Options fails { cli.Usage } {
         fail refusal("the following required arguments were not provided:\n  <TARGET>...", "nfspulse <TARGET>...")
     }
     Options {
-        export: given.export,
+        export: match given.export {
+            .Some(export) => .Some(export.path),
+            .None => .None,
+        },
         interval_ms: given.interval.ms,
         timeout_ms: given.timeout.ms,
         count: match given.count {

@@ -10,7 +10,13 @@
 //! fakenfs [--null-delay-us N] [--slow-null-delay-us N] [--getattr-delay-us N]
 //!         [--close-after-calls N] [--fragment-replies]
 //!         [--stall-after-ms N --stall-for-ms N]
+//!         [--getattr-failure STATUS] [--mount-refusal STATUS]
 //! ```
+//!
+//! The one port serves the MOUNT program as well, so a client that is given
+//! `--export /export --mount-port P` with that port finds the file handle.
+//! The port mapper is there too, but no client asks for it anywhere but at
+//! port 111.
 //!
 //! Standard output, one JSON object per line:
 //!
@@ -122,6 +128,8 @@ fn behavior_from_arguments(started: Instant) -> Result<Behavior, String> {
                 behavior.slow_null_delay = Some(Duration::from_micros(number));
             }
             "--getattr-delay-us" => behavior.getattr_delay = Duration::from_micros(number),
+            "--getattr-failure" => behavior.getattr_failure = Some(status(&name, number)?),
+            "--mount-refusal" => behavior.mount_refusal = Some(status(&name, number)?),
             "--close-after-calls" => behavior.close_after_calls = Some(number),
             "--stall-after-ms" => stall_after = Some(Duration::from_millis(number)),
             "--stall-for-ms" => stall_for = Some(Duration::from_millis(number)),
@@ -137,4 +145,9 @@ fn behavior_from_arguments(started: Instant) -> Result<Behavior, String> {
         _ => return Err("--stall-after-ms and --stall-for-ms go together".to_string()),
     };
     Ok(behavior)
+}
+
+/// A status of MOUNT or NFS, which is a 32-bit number on the wire.
+fn status(name: &str, number: u64) -> Result<u32, String> {
+    u32::try_from(number).map_err(|_| format!("{name} {number} is no status"))
 }

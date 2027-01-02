@@ -319,6 +319,7 @@ priv fn probe_and_look(move client: std.os.Fd, plan: Plan, mut samples: Vec<Samp
             .Connected => {},
             .CannotConnect { .. } => {},
             .Handshake { .. } => {},
+            .StillListed { .. } => {},
         }
     }
     looked
@@ -820,9 +821,9 @@ test "a refusal is an error reply without a latency, and probing goes on" {
 
         assert loss == .None
         assert samples == [
-            Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome: .ErrorReply { why: .Rejected { why: .ProgramUnavailable } } },
-            Sample { slot: 1, scheduled_ns: 10 * MS, sent_late: false, outcome: .ErrorReply { why: .Rejected { why: .AuthenticationError { status: 5 } } } },
-            Sample { slot: 2, scheduled_ns: 20 * MS, sent_late: false, outcome: .ErrorReply { why: .Rejected { why: .ProgramMismatch { lowest: 4, highest: 4 } } } },
+            Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome: .ErrorReply { why: .Rejected { kind: .Null, why: .ProgramUnavailable } } },
+            Sample { slot: 1, scheduled_ns: 10 * MS, sent_late: false, outcome: .ErrorReply { why: .Rejected { kind: .Null, why: .AuthenticationError { status: 5 } } } },
+            Sample { slot: 2, scheduled_ns: 20 * MS, sent_late: false, outcome: .ErrorReply { why: .Rejected { kind: .Null, why: .ProgramMismatch { lowest: 4, highest: 4 } } } },
             answered(3, 30 * MS, 1 * MS),
         ]
     }
@@ -840,7 +841,7 @@ test "a NULL reply with results is an error reply" {
         let loss = probe(move client, plan(10, 2_000, 1), FIRST_XID, mut samples)?
 
         assert loss == .None
-        let why = Refusal.BadResults { why: nfspulse.nfs3.Malformed { cause: .TrailingBytes { count: 4 } } }
+        let why = Refusal.BadResults { why: nfspulse.nfs3.Malformed.Xdr { cause: .TrailingBytes { count: 4 } } }
         assert samples == [Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome: .ErrorReply { why } }]
         assert why.message() == "malformed NFS reply: the message has 4 unexpected bytes after its last field"
     }
@@ -866,7 +867,7 @@ test "a refusal that is read after the deadline is a loss, not an error reply" {
 }
 
 test "a refusal says which probe was refused and why" {
-    let why = Refusal.Rejected { why: .ProcedureUnavailable }
+    let why = Refusal.Rejected { kind: .Null, why: .ProcedureUnavailable }
     assert why.message() == "NULL refused: the server does not implement this procedure (PROC_UNAVAIL)"
 }
 

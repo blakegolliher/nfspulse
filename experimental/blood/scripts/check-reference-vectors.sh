@@ -2,6 +2,7 @@
 # Fails if a generated test file is not what the reference's code writes today:
 #
 #   src/reference_vectors_tests.blood    from the reference's RPC code   (harness/src/bin/refvectors.rs)
+#   src/export_vectors_tests.blood       from its port mapper, MOUNT and NFS code (harness/src/bin/exportvectors.rs)
 #   src/statistics_vectors_tests.blood   from its statistics and output  (harness/src/bin/statvectors.rs)
 #
 # The files are kept in the repository so that the Blood tests run without a Rust toolchain;
@@ -25,5 +26,6 @@ check() {
     fi
 }
 check refvectors src/reference_vectors_tests.blood
+check exportvectors src/export_vectors_tests.blood
 check statvectors src/statistics_vectors_tests.blood
 exit "$status"

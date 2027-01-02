@@ -40,8 +40,8 @@
 ///   calls were last settled, and its slot was no more than a timeout behind then, so the
 ///   slots of all of them lie within two timeouts. The `B` are what one turn writes before it
 ///   settles.
-/// * With a second timetable on the same connection, as the GETATTR probes of a later phase
-///   will be, it is at most `4 * q + 4 + B`.
+/// * With a second timetable on the same connection, which the GETATTR probes of a run with
+///   an export are, it is at most `4 * q + 4 + B`.
 ///
 /// Settling a limited number of calls in a turn does not add to this, as long as the limit is
 /// above `B`: a turn that leaves calls unsettled has taken more out than it has put in.
@@ -57,6 +57,8 @@ namespace nfspulse.flights
 /// One call that was sent: what the prober must know to report its outcome.
 @derive(Copy, Eq, Show)
 pub struct Flight {
+    /// Which of the two timetables the slot belongs to, and so what the call asked.
+    kind: nfspulse.prober.Kind
     /// Position of the probe's slot in its timetable.
     slot: u64
     /// When the probe was scheduled, as time since the start of the run.
@@ -77,7 +79,7 @@ priv struct Seat {
     open: bool
 }
 
-priv const NO_FLIGHT: Flight = Flight { slot: 0, scheduled_ns: 0, sent_ns: 0, deadline_ns: 0, sent_late: false }
+priv const NO_FLIGHT: Flight = Flight { kind: nfspulse.prober.Kind.Null, slot: 0, scheduled_ns: 0, sent_ns: 0, deadline_ns: 0, sent_late: false }
 
 /// Seats in one chunk, a power of two. The default interval and timeout put 21 calls in the
 /// ledger when the server answers nothing at all and the client keeps up, so one chunk holds

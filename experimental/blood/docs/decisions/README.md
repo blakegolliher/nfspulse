@@ -15,7 +15,7 @@ begun, and the project owner has not approved it.
 | [0004](0004-errors.md) | Failures as typed rows, converted where a layer ends | Accepted |
 | [0005](0005-effects-and-simulation.md) | The clock, the network and the poller as services; tests on the simulated host | Accepted |
 | [0006](0006-timing-and-waiting.md) | Where the clock is read, and how the loop waits | Accepted |
-| [0007](0007-flight-ledger.md) | Calls in flight in chunks of seats indexed by XID | Accepted; its bound was corrected in phase A0, the ring became chunks in phase A2, and its peak was corrected in phase A2.1. A planned new connection before the XIDs run out is proposed |
+| [0007](0007-flight-ledger.md) | Calls in flight in chunks of seats indexed by XID | Accepted; its bound was corrected in phase A0, the ring became chunks in phase A2, and its peak was corrected in phase A2.1. The planned new connection before the XIDs run out is record 0022 |
 | [0008](0008-concurrency-model.md) | One reactor for all endpoints | Selected in phase A1 and built; retained by the owner for phase A2; provisional until it is measured on a controlled host |
 | [0009](0009-tcp-user-timeout.md) | `TCP_USER_TIMEOUT` through the foreign-call service | Approach approved by the owner (0012); built in phase A2 |
 | [0010](0010-differential-testing.md) | The reference as the oracle: vectors, a fake server, compared programs | Accepted; its timing checks were revised in phase A0 |
@@ -28,6 +28,9 @@ begun, and the project owner has not approved it.
 | [0017](0017-handshake-probe.md) | Handshakes are made in the same reactor | Accepted (phase A2); one attempt a turn and a strict time limit since phase A2.1 |
 | [0018](0018-continuous-runs.md) | Runs without an end: signals, bounded statistics, how a run stops | Accepted (phase A2) |
 | [0019](0019-performance-verdict.md) | A performance run is qualified, failed or pending, and its exit status says which | Accepted (phase A2.1) |
+| [0020](0020-export-handle.md) | The file handle is fetched beside the probes, by a state machine of the endpoint | Accepted (phase B1) |
+| [0021](0021-source-ports.md) | One search for reserved source ports, shared by all endpoints | Accepted (phase B1) |
+| [0022](0022-planned-reconnection.md) | A connection is replaced before its transaction identifiers repeat | Accepted (phase B1) |
 
 "Accepted" means: chosen by the implementer and open to the independent review. The review
 accepted phase A0 for progression, with four follow-up requirements that phase A1 took up

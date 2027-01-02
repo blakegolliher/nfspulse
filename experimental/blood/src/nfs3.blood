@@ -1,8 +1,10 @@
 /// The NFS version 3 procedures that nfspulse calls, from RFC 1813.
 ///
-/// This milestone has NULL only (RFC 1813 section 3.3.0). NULL does no work at all on the
-/// server: its latency is the network plus the server's RPC layer. GETATTR, the file handle and
-/// the attributes come with milestone 3.
+/// Both are read-only and change nothing on the server. NULL does no work at all there: its
+/// latency is the network plus the server's RPC layer. GETATTR reads the attributes of one
+/// object, here the root directory of an export. On top of what NULL does, the server must check
+/// the credential and the export, find the object, and read its attributes. That extra work is
+/// what nfspulse calls the metadata path.
 namespace nfspulse.nfs3
 
 /// TCP port that NFS servers listen on (RFC 1813 section 2.1 and IANA).
@@ -17,17 +19,71 @@ priv const VERSION: u32 = 3
 /// Procedure number of `NFSPROC3_NULL` (RFC 1813 section 3.3.0).
 priv const PROCEDURE_NULL: u32 = 0
 
+/// Procedure number of `NFSPROC3_GETATTR` (RFC 1813 section 3.3.1).
+priv const PROCEDURE_GETATTR: u32 = 1
+
+/// Longest file handle in bytes (RFC 1813 section 2.4, `NFS3_FHSIZE`).
+pub const MAX_FILE_HANDLE_SIZE: u64 = 64
+
+/// `nfsstat3` (RFC 1813 section 2.6).
+priv const STATUS_OK: u32 = 0
+priv const STATUS_NOT_OWNER: u32 = 1
+priv const STATUS_IO_ERROR: u32 = 5
+priv const STATUS_ACCESS_DENIED: u32 = 13
+priv const STATUS_STALE_HANDLE: u32 = 70
+priv const STATUS_BAD_HANDLE: u32 = 10001
+priv const STATUS_SERVER_FAULT: u32 = 10006
+priv const STATUS_TRY_LATER: u32 = 10008
+
+/// The first and the last value of `ftype3` (RFC 1813 section 2.6): `NF3REG` and `NF3FIFO`.
+priv const FIRST_FILE_TYPE: u32 = 1
+priv const LAST_FILE_TYPE: u32 = 7
+
 /// `NFSPROC3_NULL` (RFC 1813 section 3.3.0): takes nothing, returns nothing.
 pub const NULL: nfspulse.rpc.Procedure = nfspulse.rpc.Procedure { program: PROGRAM, version: VERSION, number: PROCEDURE_NULL }
 
-/// The results of an NFS call were not encoded as RFC 1813 describes.
+/// `NFSPROC3_GETATTR` (RFC 1813 section 3.3.1): takes a file handle and returns the attributes
+/// of the object it names.
+pub const GETATTR: nfspulse.rpc.Procedure = nfspulse.rpc.Procedure { program: PROGRAM, version: VERSION, number: PROCEDURE_GETATTR }
+
+/// A file handle (RFC 1813 section 2.6, `nfs_fh3`): up to 64 bytes that name one object on the
+/// server. Only the server knows what they mean. A client gets a handle from the server and
+/// hands the same bytes back.
+@derive(Eq, Show)
+pub struct FileHandle {
+    priv bytes: Vec<u8>
+}
+
+/// Reads a file handle from a message. One that is longer than the protocol allows is refused
+/// before any of it is copied.
+pub fn FileHandle.read(mut r: std.bytes.Reader) -> FileHandle fails { nfspulse.xdr.Error } {
+    FileHandle { bytes: nfspulse.xdr.opaque(mut r, MAX_FILE_HANDLE_SIZE)?.to_vec() }
+}
+
+pub fn FileHandle.len(h: FileHandle) -> u64 {
+    h.bytes.len()
+}
+
+/// Appends the arguments of a GETATTR call for the object that `object` names.
+// RFC 1813 section 3.3.1: `GETATTR3args` is one `nfs_fh3`, a variable-length opaque.
+pub fn put_getattr_arguments(mut out: std.bytes.Bytes, object: FileHandle) {
+    nfspulse.xdr.put_opaque(mut out, object.bytes)
+}
+
+/// Why the results of an NFS call could not be used.
 @derive(Copy, Eq, Show)
-pub struct Malformed {
-    cause: nfspulse.xdr.Error
+pub enum Malformed {
+    /// The results were not encoded as RFC 1813 describes.
+    Xdr { cause: nfspulse.xdr.Error }
+    /// The attributes name a kind of object that NFS version 3 does not have.
+    UnknownFileType { value: u32 }
 }
 
 pub fn Malformed.message(e: Malformed) -> str {
-    "malformed NFS reply: ${e.cause.message()}"
+    match e {
+        .Xdr { cause } => "malformed NFS reply: ${cause.message()}",
+        .UnknownFileType { value } => "malformed NFS reply: $value is not a file type of NFS version 3",
+    }
 }
 
 /// Checks the results of a NULL call, which must be empty.
@@ -36,5 +92,66 @@ pub fn Malformed.message(e: Malformed) -> str {
 /// reply does not count as an answer.
 // RFC 1813 section 3.3.0: `void NFSPROC3_NULL(void) = 0;`
 pub fn check_null_result(results: [u8]) fails { Malformed } {
-    nfspulse.xdr.finish(std.bytes.Reader.new(results)) catch { cause => fail Malformed { cause } }
+    nfspulse.xdr.finish(std.bytes.Reader.new(results)) catch { cause => fail Malformed.Xdr { cause } }
+}
+
+/// The status of an NFS call that the server did not carry out (RFC 1813 section 2.6,
+/// `nfsstat3`, any value but `NFS3_OK`).
+@derive(Copy, Eq, Show)
+pub struct Status {
+    raw: u32
+}
+
+/// The status in the words of the reference.
+pub fn Status.message(s: Status) -> str {
+    match s.raw {
+        STATUS_NOT_OWNER => "not permitted (NFS3ERR_PERM); the server does not let this user read the attributes of the export's root",
+        STATUS_ACCESS_DENIED => "permission denied (NFS3ERR_ACCES); the server does not let this user read the attributes of the export's root",
+        STATUS_IO_ERROR => "the server reported an I/O error (NFS3ERR_IO); check the server's log",
+        STATUS_STALE_HANDLE => "the file handle is stale (NFS3ERR_STALE); the export has changed on the server, so restart nfspulse to look it up again",
+        STATUS_BAD_HANDLE => "the server does not accept the file handle (NFS3ERR_BADHANDLE); this endpoint may belong to a different server than the one that issued the handle",
+        STATUS_SERVER_FAULT => "the server failed internally (NFS3ERR_SERVERFAULT); check the server's log",
+        STATUS_TRY_LATER => "the server could not answer in time and asks to try again (NFS3ERR_JUKEBOX)",
+        other => "the server returned NFS status $other",
+    }
+}
+
+/// Checks the results of a GETATTR call. `None` means that the server sent a complete and
+/// well-formed set of attributes. Otherwise it did not carry out the call, which is a
+/// well-formed answer too, and this is its reason.
+///
+/// Nobody uses the values, so they are read and not kept. They are read all the same: a probe
+/// counts as answered only when everything that the answer should have is there.
+// RFC 1813 section 3.3.1: `GETATTR3res` is a union on `nfsstat3`. `NFS3_OK` carries one
+// `fattr3`, and every other status nothing. Section 2.6: `fattr3` is `type`, `mode`, `nlink`,
+// `uid`, `gid` (32 bits each), `size`, `used` (64), `rdev` (two of 32), `fsid`, `fileid` (64),
+// and `atime`, `mtime`, `ctime` (two of 32 each).
+pub fn check_getattr_result(results: [u8]) -> Option<Status> fails { Malformed } {
+    let r = std.bytes.Reader.new(results)
+    let raw = word(mut r)?
+    if raw != STATUS_OK {
+        end(r)?
+        return .Some(Status { raw })
+    }
+    let file_type = word(mut r)?
+    if file_type < FIRST_FILE_TYPE || file_type > LAST_FILE_TYPE { fail Malformed.UnknownFileType { value: file_type } }
+    for _ in 0..4u64 { let _ = word(mut r)? }
+    for _ in 0..2u64 { let _ = hyper(mut r)? }
+    for _ in 0..2u64 { let _ = word(mut r)? }
+    for _ in 0..2u64 { let _ = hyper(mut r)? }
+    for _ in 0..6u64 { let _ = word(mut r)? }
+    end(r)?
+    .None
+}
+
+priv fn word(mut r: std.bytes.Reader) -> u32 fails { Malformed } {
+    nfspulse.xdr.u32(mut r) catch { cause => fail Malformed.Xdr { cause } }
+}
+
+priv fn hyper(mut r: std.bytes.Reader) -> u64 fails { Malformed } {
+    nfspulse.xdr.u64(mut r) catch { cause => fail Malformed.Xdr { cause } }
+}
+
+priv fn end(r: std.bytes.Reader) fails { Malformed } {
+    nfspulse.xdr.finish(r) catch { cause => fail Malformed.Xdr { cause } }
 }

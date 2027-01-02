@@ -1,12 +1,21 @@
 /// A run without a terminal UI: probe every endpoint, and print a summary when the run ends.
 ///
-/// This is what phase A2 runs: NULL probes and TCP handshakes of every address the targets
-/// name, all from one reactor (`nfspulse.reactor`). With `--count N` the run ends when every
+/// This is what phase B1 runs: TCP handshakes, NULL probes and, with `--export`, GETATTR probes
+/// of every address the targets name, all from one reactor (`nfspulse.reactor`). With `--count N` the run ends when every
 /// endpoint has had `N` probes. Without it the run goes on until the program is told to stop,
 /// with Ctrl-C, SIGTERM or SIGHUP, and then prints the summary of what it measured, as the
 /// reference does when its output is not a terminal. Whatever else the command line can ask for is
 /// refused in words that name the phase it comes with, so nothing the reference does is left
 /// out silently.
+///
+/// # Before the run
+///
+/// Every endpoint is connected first, all at the same time, and with an export its file handle
+/// is fetched. An endpoint that cannot be reached, or whose services do not answer, starts as
+/// down and is tried again during the run: that can pass. What waiting will not cure ends the
+/// program before anything is probed, with a sentence that says what to do: a socket that
+/// cannot be had on this machine, a server that answers and does not hand out the handle, and a
+/// `--mount-port` that no endpoint handed it out on (`check_mount_port`).
 ///
 /// # What a run holds
 ///
@@ -62,8 +71,7 @@ pub const STATUS_FAILED: u8 = 1
 /// nothing about the servers.
 pub const STATUS_ENGINE_FAILED: u8 = 3
 
-/// Descriptors that the program holds beside the two of each endpoint (its RPC connection
-/// and the socket of a handshake): standard input, output and error, the poller and what it
+/// Descriptors that the program holds beside those of the endpoints (`descriptors_for`): standard input, output and error, the poller and what it
 /// keeps for itself, the descriptor that signals arrive on, and some to spare for the
 /// resolver and the system's libraries.
 pub const OTHER_DESCRIPTORS: u64 = 16
@@ -71,10 +79,6 @@ pub const OTHER_DESCRIPTORS: u64 = 16
 /// Something the reference does that this build does not do yet.
 @derive(Eq, Show)
 pub enum NotYet {
-    /// `--export`, with or without `--mount-port`.
-    Export
-    /// `--reserved-port`.
-    ReservedPort
     /// `--json`.
     Json
     /// A run without `--count` whose output is a terminal, which shows the terminal UI.
@@ -83,12 +87,10 @@ pub enum NotYet {
 
 pub fn NotYet.message(n: NotYet) -> str {
     let what = match n {
-        .Export => "--export needs the MOUNT protocol and the GETATTR probe, which come with phase B1",
-        .ReservedPort => "--reserved-port comes with phase B1",
         .Json => "--json comes with phase B3",
         .TerminalUi => "the terminal UI comes with phase C; give --count N to print a summary after N probes, or send the output to a file or a pipe to probe until Ctrl-C",
     }
-    "this experimental Blood build is at phase A2 on its way to a beta: $what"
+    "this experimental Blood build is at phase B1 on its way to a beta: $what"
 }
 
 /// Why a run ended without a summary.
@@ -104,7 +106,15 @@ pub enum Failure {
     /// `nfspulse.capacity`.
     TooMuchInFlight { interval_ms: u64, timeout_ms: u64, need: nfspulse.capacity.Need }
     /// The run would need more open files than the process may have.
-    TooFewDescriptors { endpoints: u64, need: u64, limit: u64 }
+    TooFewDescriptors { endpoints: u64, each: u64, need: u64, limit: u64 }
+    /// The run has an export, and the user that this program runs as could not be found out.
+    NoIdentity { why: nfspulse.identity.Unknown }
+    /// An endpoint could not be brought up, for a reason that waiting will not cure.
+    CannotStart { label: str, address: str, why: nfspulse.endpoint.Unreachable }
+    /// The NFS port of at least one endpoint answers, and no endpoint handed out the export's
+    /// file handle on the port given with `--mount-port`. That port is most likely wrong.
+    /// `label` is the first endpoint that did not, and `reason` what the attempt ran into.
+    WrongMountPort { port: u16, label: str, reason: str }
     /// The signals that end a run could not be watched for.
     CannotWatchSignals { cause: std.sys.IoError }
     /// The thread that writes one of the output streams could not be started.
@@ -142,16 +152,23 @@ pub fn Failure.message(f: Failure) -> str {
             }
             "a probe every $interval_ms ms with $timeout_ms ms to be answered can leave ${need.calls} calls unanswered at an endpoint, and keeping track of them for $endpoints could take ${(need.bytes + mib - 1) / mib} MiB, above the limit of ${nfspulse.capacity.LEDGER_BUDGET_BYTES / mib} MiB; $advice"
         },
-        .TooFewDescriptors { endpoints, need, limit } => {
-            let most = limit.saturating_sub(OTHER_DESCRIPTORS) / 2
+        .TooFewDescriptors { endpoints, each, need, limit } => {
+            let most = limit.saturating_sub(OTHER_DESCRIPTORS) / each
             let who = if endpoints == 1 { "one endpoint needs" } else { "$endpoints endpoints need" }
             let advice = match most {
                 0 => "",
                 1 => ", or give at most one endpoint",
                 _ => ", or give at most $most endpoints",
             }
-            "$who $need open files, two for each endpoint and $OTHER_DESCRIPTORS more, and this process may have $limit; raise the limit (ulimit -n $need)$advice"
+            "$who $need open files, ${if each == 2 { "two" } else { "three" }} for each endpoint and $OTHER_DESCRIPTORS more, and this process may have $limit; raise the limit (ulimit -n $need)$advice"
         },
+        .NoIdentity { why } => why.message(),
+        // A socket that cannot be had is no endpoint's doing, so the reference names none.
+        .CannotStart { label, address, why } => match why {
+            .Connection { .. } => why.message(address),
+            .Handle { .. } => "$label: ${why.message(address)}",
+        },
+        .WrongMountPort { port, label, reason } => "$label: $reason. No endpoint handed out the export's file handle on port $port, so --mount-port $port looks wrong and nothing was probed. 'rpcinfo -p SERVER' lists the port that mountd listens on; without --mount-port, nfspulse asks the server for it",
         .CannotWatchSignals { cause } => "cannot watch for Ctrl-C and the signals to stop: ${cause.kind.message()}",
         .CannotStartOutput { why } => why.message(),
         .Engine { failure } => failure.message(),
@@ -182,13 +199,33 @@ pub struct Request {
     timeout_ms: u64
     /// Probes for each endpoint, or `None` for a run that goes on until it is told to stop.
     count: Option<u64>
+    /// The export whose root the GETATTR probes read, or `None` to leave them out.
+    export: Option<nfspulse.mount.ExportPath>
+    /// The port of the MOUNT service, or `None` to ask each server's port mapper.
+    mount_port: Option<u16>
+    /// The kind of local port that NFS and MOUNT requests leave from.
+    source_port: nfspulse.connection.SourcePort
+}
+
+/// How many timetables share an endpoint's RPC connection: NULL's, and GETATTR's with an export.
+pub fn Request.timetables(r: Request) -> u64 {
+    if r.export.is_some() { 2 } else { 1 }
+}
+
+/// What the endpoints need to fetch the export's file handle and to ask about it, if the run has
+/// an export. `credential` is the identity of this process.
+pub fn Request.export_as(r: Request, credential: nfspulse.rpc.Credential) -> Option<nfspulse.root_handle.Export> {
+    let .Some(path) = r.export else { return .None }
+    let mount_port: nfspulse.root_handle.MountPort = match r.mount_port {
+        .Some(port) => .Fixed { port },
+        .None => .AskPortMapper { port: nfspulse.portmap.PORT },
+    }
+    .Some(nfspulse.root_handle.Export { path: path.clone(), mount_port, credential: credential.clone(), source_port: r.source_port })
 }
 
 /// Picks out what this build can carry out, or says what it cannot. `to_terminal` says whether
 /// standard output is a terminal: a run without `--count` shows the terminal UI there.
 pub fn request_of(options: nfspulse.options.Options, to_terminal: bool) -> Request fails { NotYet } {
-    if options.export.is_some() { fail NotYet.Export }
-    if options.reserved_port { fail NotYet.ReservedPort }
     if options.json { fail NotYet.Json }
     if options.count.is_none() && to_terminal { fail NotYet.TerminalUi }
     Request {
@@ -197,6 +234,9 @@ pub fn request_of(options: nfspulse.options.Options, to_terminal: bool) -> Reque
         interval_ms: options.interval_ms,
         timeout_ms: options.timeout_ms,
         count: options.count,
+        export: options.export.clone(),
+        mount_port: options.mount_port,
+        source_port: if options.reserved_port { .Reserved } else { .Ephemeral },
     }
 }
 
@@ -212,10 +252,7 @@ pub struct Endpoint {
 
 /// The address and port as text: `192.0.2.7:2049`, or `[2001:db8::7]:2049`.
 pub fn Endpoint.address_text(e: Endpoint) -> str {
-    match e.address {
-        .V4 { ip, port } => "${ip.text()}:$port",
-        .V6 { ip, port, .. } => "[${ip.text()}]:$port",
-    }
+    nfspulse.connection.address_text(e.address)
 }
 
 /// `target` without the brackets that URLs put around an IPv6 address. People often paste such
@@ -308,8 +345,9 @@ pub fn sentence(what: nfspulse.endpoint.What, address: str, running: bool) -> Op
         .Handshake { .. } => .None,
         // The connections that are opened before the run are no news.
         .Connected => if running { .Some("connected") } else { .None },
+        .StillListed { why } => .Some(why.message()),
         .CannotConnect { why, retry_in_ns } => {
-            let reason = "cannot connect to $address: ${why.kind.message()}"
+            let reason = why.message(address)
             match retry_in_ns {
                 .Some(ns) => .Some("$reason; trying again in ${ns / 1_000_000} ms"),
                 .None => .Some("$reason; the endpoint starts as down"),
@@ -330,9 +368,32 @@ priv struct Kept {
     handshake: nfspulse.summary.Tally
     /// The outcomes of its NULL probes so far.
     null: nfspulse.summary.Tally
+    /// The outcomes of its GETATTR probes so far, if the run has an export.
+    getattr: Option<nfspulse.summary.Tally>
     /// The last sentence shown about it, so that the same sentence is not repeated every few
     /// seconds while an endpoint stays down.
     last_note: Option<str>
+}
+
+/// Counts one RPC probe.
+priv fn Kept.record(mut k: Kept, kind: nfspulse.prober.Kind, sample: nfspulse.prober.Sample) {
+    match kind {
+        .Null => k.null.record(sample),
+        .Getattr => {
+            // What an `Option` holds cannot be changed in place, so the tally is taken out for the
+            // moment. That moves a few words, and none of its histogram.
+            let taken = std.mem.replace(mut k.getattr, .None)
+            match move taken {
+                .Some(tally) => {
+                    let tally = move tally
+                    tally.record(sample)
+                    k.getattr = .Some(move tally)
+                },
+                // Without an export there are no such probes.
+                .None => {},
+            }
+        },
+    }
 }
 
 /// Takes in what the reactor reported: counts every sample under its endpoint and shows a
@@ -341,7 +402,7 @@ priv struct Kept {
 priv fn take_in(mut kept: Vec<Kept>, mut events: Vec<nfspulse.endpoint.Event>, running: bool, mut notes: nfspulse.outbox.Outbox) needs { std.sys.Stdio } {
     for event in events {
         match event.what {
-            .Probe { sample, .. } => kept[event.endpoint].null.record(sample),
+            .Probe { kind, sample, .. } => kept[event.endpoint].record(kind, sample),
             .Handshake { sample } => kept[event.endpoint].handshake.record_handshake(sample),
             _ => {},
         }
@@ -361,10 +422,15 @@ priv fn take_in(mut kept: Vec<Kept>, mut events: Vec<nfspulse.endpoint.Event>, r
     events.clear()
 }
 
-/// Open files that a run of `endpoints` endpoints needs at the most: the RPC connection and
-/// the socket of a handshake for each, and `OTHER_DESCRIPTORS`.
-pub fn descriptors_for(endpoints: u64) -> u64 {
-    endpoints.saturating_mul(2).saturating_add(OTHER_DESCRIPTORS)
+/// Open files that one endpoint needs at the most: its RPC connection, the socket of a
+/// handshake and, with an export, the connection on which the file handle is being fetched.
+pub fn descriptors_each(timetables: u64) -> u64 {
+    if timetables == 2 { 3 } else { 2 }
+}
+
+/// Open files that a run of `endpoints` endpoints needs at the most.
+pub fn descriptors_for(endpoints: u64, timetables: u64) -> u64 {
+    endpoints.saturating_mul(descriptors_each(timetables)).saturating_add(OTHER_DESCRIPTORS)
 }
 
 /// The number of files this process may have open, from the text of `/proc/self/limits`.
@@ -399,11 +465,11 @@ priv fn open_files_limit() -> Option<u64> needs { std.sys.Fs } {
 pub fn check_limits(request: Request, endpoints: u64, open_files: Option<u64>) fails { Failure }
     requires endpoints > 0
 {
-    let need = nfspulse.capacity.Need.of(endpoints, request.interval_ms.saturating_mul(1_000_000), request.timeout_ms.saturating_mul(1_000_000), 1)
+    let need = nfspulse.capacity.Need.of(endpoints, request.interval_ms.saturating_mul(1_000_000), request.timeout_ms.saturating_mul(1_000_000), request.timetables())
     if !need.fits() { fail Failure.TooMuchInFlight { interval_ms: request.interval_ms, timeout_ms: request.timeout_ms, need } }
     if open_files is .Some(limit) {
-        let descriptors = descriptors_for(endpoints)
-        if descriptors > limit { fail Failure.TooFewDescriptors { endpoints, need: descriptors, limit } }
+        let need = descriptors_for(endpoints, request.timetables())
+        if need > limit { fail Failure.TooFewDescriptors { endpoints, each: descriptors_each(request.timetables()), need, limit } }
     }
 }
 
@@ -462,10 +528,72 @@ priv fn signal_waiting(mut reactor: nfspulse.reactor.Reactor, signals: std.sys.S
     std.sys.Signals.try_recv(signals)?
 }
 
+/// The failure of the first endpoint that could not be brought up for a reason that waiting will
+/// not cure, if there is one among `events`.
+priv fn hopeless(endpoints: [Endpoint], events: [nfspulse.endpoint.Event]) -> Option<Failure> {
+    let first: Option<u64> = .None
+    for at in 0..events.len() {
+        let .CannotConnect { why, .. } = events[at].what else { continue }
+        if why.may_pass() { continue }
+        let earlier = match first {
+            .Some(found) => events[at].endpoint < events[found].endpoint,
+            .None => true,
+        }
+        if earlier { first = .Some(at) }
+    }
+    let .Some(at) = first else { return .None }
+    let .CannotConnect { why, .. } = events[at].what else { return .None }
+    let endpoint = events[at].endpoint
+    .Some(Failure.CannotStart { label: endpoints[endpoint].label.clone(), address: endpoints[endpoint].address_text(), why: why.clone() })
+}
+
+/// Fails if the port given with `--mount-port` is one that no endpoint hands out the export's
+/// file handle on, although the NFS port of at least one of them answers.
+///
+/// A single endpoint cannot tell a wrong port from a MOUNT service that is down for the moment:
+/// in both cases nothing answers there. The endpoints together can. The option names one port
+/// for all of them, so one handle that was fetched through it proves it right, and an endpoint
+/// that does not answer on it then starts as down, like any other that is out of reach. Without
+/// that proof the port is most likely wrong, and the run would lose every RPC probe for as long
+/// as it lasts: an endpoint's connection does not come up without the handle. So the run ends
+/// here, with advice.
+///
+/// Endpoints whose NFS port is out of reach say nothing about the port either way. If there are
+/// no others, the run starts.
+priv fn check_mount_port(request: Request, endpoints: [Endpoint], events: [nfspulse.endpoint.Event]) fails { Failure } {
+    if request.export.is_none() { return }
+    // Without the option, each endpoint's port mapper names the port, and there is no one port
+    // that could be wrong for all of them.
+    let .Some(port) = request.mount_port else { return }
+    let first: Option<u64> = .None
+    for at in 0..events.len() {
+        match events[at].what {
+            // With an export an endpoint only comes up once its handle has been fetched, and it
+            // was fetched through this port.
+            .Connected => return,
+            .CannotConnect { why, .. } => if why is .Handle { .. } {
+                let earlier = match first {
+                    .Some(found) => events[at].endpoint < events[found].endpoint,
+                    .None => true,
+                }
+                if earlier { first = .Some(at) }
+            },
+            _ => {},
+        }
+    }
+    let .Some(at) = first else { return }
+    let .CannotConnect { why, .. } = events[at].what else { return }
+    let endpoint = events[at].endpoint
+    fail Failure.WrongMountPort { port, label: endpoints[endpoint].label.clone(), reason: why.message(endpoints[endpoint].address_text()) }
+}
+
 /// Carries out a run of `endpoints` until every probe of `request.count` has its outcome, or
 /// until one of `signals` arrives. Sentences about the connections go to `notes` as they
 /// happen, each under the endpoint's label.
-pub fn carry_out(request: Request, endpoints: [Endpoint], signals: std.sys.SignalWatcher, mut notes: nfspulse.outbox.Outbox) -> Outcome
+///
+/// `export` is what the request's export comes to with this process's identity
+/// (`Request.export_as`).
+pub fn carry_out(request: Request, export: Option<nfspulse.root_handle.Export>, endpoints: [Endpoint], signals: std.sys.SignalWatcher, mut notes: nfspulse.outbox.Outbox) -> Outcome
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals, nfspulse.sockopt.UserTimeout }
     fails { Failure }
     requires endpoints.len() > 0
@@ -480,12 +608,16 @@ pub fn carry_out(request: Request, endpoints: [Endpoint], signals: std.sys.Signa
     defer reactor.close()
     let kept: Vec<Kept> = []
     for position in 0..endpoints.len() {
-        reactor.add(nfspulse.endpoint.Endpoint.new(position, .Some(endpoints[position].address), timeout_ns, first_xid(seed, position)))
+        let endpoint = nfspulse.endpoint.Endpoint.new(position, .Some(endpoints[position].address), timeout_ns, first_xid(seed, position))
+        endpoint.leave_from(request.source_port)
+        if export is .Some(wanted) { endpoint.with_export(wanted.clone()) }
+        reactor.add(move endpoint)
         kept.push(Kept {
             label: endpoints[position].label.clone(),
             address: endpoints[position].address_text(),
             handshake: nfspulse.summary.Tally.new(timeout_ns),
             null: nfspulse.summary.Tally.new(timeout_ns),
+            getattr: if export.is_some() { .Some(nfspulse.summary.Tally.new(timeout_ns)) } else { .None },
             last_note: .None,
         })
     }
@@ -499,9 +631,9 @@ pub fn carry_out(request: Request, endpoints: [Endpoint], signals: std.sys.Signa
         .None => false,
     }
 
-    // Every endpoint is connected before the run starts, all at the same time, so that the
-    // first probes are not lost to the time a connection takes. One that cannot be reached
-    // starts as down and is tried again during the run.
+    // Every endpoint is connected before the run starts, all at the same time, and has its file
+    // handle fetched, so that the first probes are not lost to the time that takes. One that
+    // cannot be reached starts as down and is tried again during the run.
     let events: Vec<nfspulse.endpoint.Event> = []
     reactor.dial_all(mut events)
     loop {
@@ -509,8 +641,12 @@ pub fn carry_out(request: Request, endpoints: [Endpoint], signals: std.sys.Signa
         reactor.turn(mut events) catch { failure => fail Failure.Engine { failure } }
         let waiting = signal_waiting(mut reactor, signals, polled) catch { cause => fail Failure.CannotWatchSignals { cause } }
         if waiting is .Some(signal) { fail Failure.Interrupted { signal } }
+        // What cannot be cured by waiting is not waited for either.
+        if hopeless(endpoints, events) is .Some(failure) { fail failure }
         continue
     }
+    if hopeless(endpoints, events) is .Some(failure) { fail failure }
+    check_mount_port(request, endpoints, events)?
     take_in(mut kept, mut events, false, mut notes)
 
     let start_ns = std.sys.Clock.now() + START_DELAY_NS
@@ -552,22 +688,38 @@ pub fn carry_out(request: Request, endpoints: [Endpoint], signals: std.sys.Signa
         outcome.most_seats.push(reactor.most_ledger_seats(position))
     }
     for one in move kept {
-        let Kept { label, handshake, null, .. } = move one
+        let Kept { label, handshake, null, getattr, .. } = move one
         outcome.statistics_bytes += handshake.bytes() + null.bytes()
-        outcome.parts.push(nfspulse.summary.Part { label, handshake, null })
+        if getattr is .Some(tally) { outcome.statistics_bytes += tally.bytes() }
+        outcome.parts.push(nfspulse.summary.Part { label, handshake, null, getattr })
     }
     outcome
 }
 
-/// What the part of a run before its output streams exist comes to: what to probe.
-priv fn prepare(options: nfspulse.options.Options) -> (Request, Vec<Endpoint>)
-    needs { std.sys.Dns, std.sys.Stdio, std.sys.Fs }
+/// What to probe, and how.
+priv struct Prepared {
+    request: Request
+    export: Option<nfspulse.root_handle.Export>
+    endpoints: Vec<Endpoint>
+}
+
+/// What the part of a run before its output streams exist comes to.
+priv fn prepare(options: nfspulse.options.Options) -> Prepared
+    needs { std.sys.Dns, std.sys.Stdio, std.sys.Fs, std.sys.Process }
     fails { Failure }
 {
     let request = request_of(options, std.sys.Stdio.is_tty(1)) catch { what => fail Failure.Unsupported { what } }
     let endpoints = resolve(request.targets, request.port)?
     check_limits(request, endpoints.len(), open_files_limit())?
-    (request, endpoints)
+    // NULL probes carry no credential, so the identity of this process is only looked up for a
+    // run that names an export.
+    let export: Option<nfspulse.root_handle.Export> = if request.export.is_some() {
+        let credential = nfspulse.identity.credential(std.sys.Process.pid()) catch { why => fail Failure.NoIdentity { why } }
+        request.export_as(credential)
+    } else {
+        .None
+    }
+    Prepared { request, export, endpoints }
 }
 
 /// How the end of a run goes on: when the program ends whatever its readers do, and what it has
@@ -654,11 +806,11 @@ priv fn wait_for(stream: nfspulse.outbox.Outbox, signals: std.sys.SignalWatcher,
 /// The run between the start of the output streams and their end: probes, and offers the
 /// summary to `out` and what there is to say to `notes`. Returns the exit status, and how the
 /// end of the program goes on from there.
-priv fn probe_and_tell(request: Request, endpoints: [Endpoint], signals: std.sys.SignalWatcher, mut out: nfspulse.outbox.Outbox, mut notes: nfspulse.outbox.Outbox, epilogue: Outcome -> Option<str>) -> (u8, Shutdown)
+priv fn probe_and_tell(prepared: Prepared, signals: std.sys.SignalWatcher, mut out: nfspulse.outbox.Outbox, mut notes: nfspulse.outbox.Outbox, epilogue: Outcome -> Option<str>) -> (u8, Shutdown)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals, nfspulse.sockopt.UserTimeout }
 {
     let shutdown = UNHURRIED
-    let carried = try carry_out(request, endpoints, signals, mut notes)
+    let carried = try carry_out(prepared.request, prepared.export, prepared.endpoints, signals, mut notes)
     let outcome = match move carried {
         .Ok(outcome) => outcome,
         .Err(failure) => {
@@ -798,9 +950,8 @@ pub fn run(options: nfspulse.options.Options) -> u8
 pub fn run_and(options: nfspulse.options.Options, epilogue: Outcome -> Option<str>) -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Stdio, std.sys.Fs, std.sys.Threads, std.sys.Signals, nfspulse.sockopt.UserTimeout }
 {
-    let prepared = try prepare(options)
-    let (request, endpoints) = match move prepared {
-        .Ok(pair) => pair,
+    let prepared = match try prepare(options) {
+        .Ok(prepared) => prepared,
         .Err(failure) => {
             std.sys.Stdio.eprintln("nfspulse: ${failure.message()}")
             return failure.status()
@@ -829,7 +980,7 @@ pub fn run_and(options: nfspulse.options.Options, epilogue: Outcome -> Option<st
                 end_notes(move notes, signals, STATUS_FAILED, UNHURRIED)
             },
             .Ok(out) => {
-                let (status, shutdown) = probe_and_tell(request, endpoints, signals, mut out, mut notes, epilogue)
+                let (status, shutdown) = probe_and_tell(prepared, signals, mut out, mut notes, epilogue)
                 end_output(move out, move notes, signals, status, shutdown)
             },
         },

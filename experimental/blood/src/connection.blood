@@ -1,0 +1,278 @@
+/// Opening TCP connections for RPC traffic.
+///
+/// Every RPC connection of the program is opened here: those that carry the probes, and the
+/// short ones on which the port mapper and the MOUNT service are asked for an export's file
+/// handle (`nfspulse.root_handle`). So all of them have the options that the measurements
+/// depend on: they do not block, small requests leave at once (`TCP_NODELAY`), and the kernel
+/// gives them up when the server has acknowledged nothing for the length of the probe timeout
+/// (`nfspulse.sockopt`). The handshake probe (`nfspulse.handshake`) opens its own: it carries no
+/// data, and it times the opening.
+///
+/// # Source ports below 1024
+///
+/// Many NFS servers answer MOUNT and NFS requests only if they come from a port below 1024. On
+/// Unix only root can use such a port, so the server takes it as a sign that the request comes
+/// from the client's operating system and not from an ordinary user's program. With
+/// `--reserved-port` the connections leave from such a port. The kernel only picks a port by
+/// itself from the range above 1023, so the candidates are tried one by one.
+///
+/// A new connection to a server must not leave from the port of the one before it. When the
+/// kernel has given a connection up, the server was told nothing and may still hold its end.
+/// It would take the first packet from the same port for a stray packet of the old connection,
+/// and the two kernels need a second or more to sort that out. All probes of that time would be
+/// lost although the server and the path are fine.
+///
+/// The reference keeps the last port for each endpoint and searches downwards from it. With
+/// one reactor for all endpoints there is one search for all of them (`Ports`): it goes on
+/// below the port that was tried last, whoever tried it. So the first try nearly always finds a
+/// free port, where a search of its own for each of 256 endpoints would try some thirty
+/// thousand when they all reconnect together. The port that an endpoint used last is passed
+/// over all the same, unless there is no other.
+///
+/// A try is a call to the kernel. A turn of the reactor makes at most `TRIES_PER_TURN` of them
+/// over all endpoints, and a search that needs more goes on in the next turn.
+namespace nfspulse.connection
+
+/// The highest port that Unix reserves for privileged processes.
+pub const HIGHEST_RESERVED: u16 = 1023
+
+/// The lowest source port that `--reserved-port` tries. The ports below 512 are where the
+/// well-known services live, so clients that need a reserved port by custom take theirs from
+/// the upper half of the range.
+pub const LOWEST_RESERVED: u16 = 512
+
+/// How many source ports `--reserved-port` has to choose from.
+pub const CHOICES: u64 = 512
+
+/// Most ports tried in one turn of the reactor, over all endpoints.
+pub const TRIES_PER_TURN: u64 = 32
+
+/// Which local port a connection leaves from.
+@derive(Copy, Eq, Show)
+pub enum SourcePort {
+    /// Whichever the kernel picks, which is one above 1023.
+    Ephemeral
+    /// One below 1024. This needs root or `CAP_NET_BIND_SERVICE`.
+    Reserved
+}
+
+/// Why a connection did not come about.
+@derive(Eq, Show)
+pub enum Failure {
+    /// The socket could not be set up on this machine. The server was not contacted.
+    Socket { cause: std.sys.IoError }
+    /// The system does not let this process use a source port below 1024.
+    Denied
+    /// Every source port that `--reserved-port` chooses from is taken.
+    NoneFree
+    /// The server is out of reach, or nothing listens on the port.
+    Connect { cause: std.sys.IoError }
+}
+
+/// Whether the cause is on this machine, and not on the way to the server or at it.
+pub fn Failure.is_local(f: Failure) -> bool {
+    match f {
+        .Connect { .. } => false,
+        _ => true,
+    }
+}
+
+/// The failure in the words of the reference. `address` is where the connection was to go.
+pub fn Failure.message(f: Failure, address: str) -> str {
+    match f {
+        .Socket { cause } => "cannot set up a socket to reach $address: ${cause.kind.message()}",
+        .Denied => "cannot set up a socket to reach $address: a source port below 1024 needs root or the CAP_NET_BIND_SERVICE capability; run nfspulse with sudo, or drop --reserved-port",
+        .NoneFree => "cannot set up a socket to reach $address: every source port from $LOWEST_RESERVED to $HIGHEST_RESERVED is in use; probe fewer endpoints at once, or drop --reserved-port",
+        .Connect { cause } => "cannot connect to $address: ${cause.kind.message()}",
+    }
+}
+
+/// An address and port as text: `192.0.2.7:2049`, or `[2001:db8::7]:2049`.
+pub fn address_text(address: std.sys.SocketAddr) -> str {
+    match address {
+        .V4 { ip, port } => "${ip.text()}:$port",
+        .V6 { ip, port, .. } => "[${ip.text()}]:$port",
+    }
+}
+
+/// An attempt to connect that has been started.
+pub enum Started {
+    /// The server's answer was there at once, as it is on the loopback interface.
+    Connected { fd: std.os.Fd, source_port: Option<u16> }
+    /// The end of the attempt, good or bad, will make the socket writable.
+    /// `std.sys.Net.connect_finish` then says which.
+    InProgress { fd: std.os.Fd, source_port: Option<u16> }
+    /// Nothing was started: this turn has tried as many source ports as a turn may. The search
+    /// goes on where it stopped when the caller asks again.
+    NotYet
+}
+
+/// The search for a free source port below 1024, one for all the connections of a run.
+@derive(Copy, Eq, Show)
+pub struct Ports {
+    /// The port to try next.
+    priv next: u16
+    /// How many ports in a row, up to now, were taken.
+    priv taken: u64
+    /// How many more this turn may try.
+    priv tries_left: u64
+}
+
+pub fn Ports.new() -> Ports {
+    Ports { next: HIGHEST_RESERVED, taken: 0, tries_left: TRIES_PER_TURN }
+}
+
+/// A turn of the reactor begins: it may try `TRIES_PER_TURN` ports.
+pub fn Ports.new_turn(mut p: Ports) {
+    p.tries_left = TRIES_PER_TURN
+}
+
+/// The port to try after `port`: the next one down, or the highest again after the lowest.
+priv fn port_after(port: u16) -> u16 {
+    if port <= LOWEST_RESERVED || port > HIGHEST_RESERVED { HIGHEST_RESERVED } else { port - 1 }
+}
+
+/// What a search for a free port came to.
+@derive(Copy, Eq, Show)
+priv enum Found {
+    Port { port: u16 }
+    NotYet
+}
+
+/// Binds `fd` to a free port below 1024, on the wildcard address of the family that `server`
+/// belongs to. `avoid` is the port to take only if every other one is taken.
+priv fn Ports.bind(mut p: Ports, fd: std.os.Fd, server: std.sys.SocketAddr, avoid: Option<u16>) -> Found
+    needs { std.sys.Net }
+    fails { Failure }
+{
+    let any: std.sys.IpAddr = match server {
+        .V4 { .. } => .V4(std.sys.Ipv4Addr.UNSPECIFIED),
+        .V6 { .. } => .V6(std.sys.Ipv6Addr.UNSPECIFIED),
+    }
+    loop {
+        if p.taken >= CHOICES {
+            // The next search starts from nothing known: ports are given back all the time.
+            p.taken = 0
+            fail Failure.NoneFree
+        }
+        if p.tries_left == 0 { return .NotYet }
+        let port = p.next
+        // With every other port taken, the one to avoid is what is left.
+        let last_resort: Option<u16> = if p.taken + 1 == CHOICES { avoid } else { .None }
+        let port = last_resort ?? port
+        if last_resort.is_none() {
+            p.next = port_after(port)
+            if avoid == .Some(port) { continue }
+        }
+        p.tries_left -= 1
+        match try std.sys.Net.bind(fd, std.sys.SocketAddr.from_ip(any, port)) {
+            .Ok(_) => {
+                p.taken = 0
+                return .Port { port }
+            },
+            .Err(cause) => {
+                if cause.kind is .Denied || cause.kind is .NotPermitted { fail Failure.Denied }
+                if !is(cause, std.os.EADDRINUSE) { fail Failure.Socket { cause } }
+                // Another socket has this port. The next one may be free.
+                p.taken += 1
+            },
+        }
+        continue
+    }
+}
+
+/// Starts a connection to `address` that leaves from a port of kind `source_port`. `avoid` is
+/// the source port of the connection to the same address before this one, if that was a
+/// reserved one. The kernel gives the connection up when data it sent has waited `timeout_ns`
+/// for its acknowledgement.
+pub fn start(mut ports: Ports, address: std.sys.SocketAddr, source_port: SourcePort, avoid: Option<u16>, timeout_ns: u64) -> Started
+    needs { std.sys.Net, nfspulse.sockopt.UserTimeout }
+    fails { Failure }
+{
+    match source_port {
+        .Ephemeral => {
+            let begun = std.sys.Net.connect_start(address) catch { cause => fail Failure.Connect { cause } }
+            match move begun {
+                .Connected { fd } => Started.Connected { fd: tuned(move fd, timeout_ns)?, source_port: .None },
+                .InProgress { fd } => Started.InProgress { fd: tuned(move fd, timeout_ns)?, source_port: .None },
+            }
+        },
+        .Reserved => start_reserved(mut ports, address, avoid, timeout_ns)?,
+    }
+}
+
+/// `fd` with the option that makes the kernel give it up. A connection that cannot be told so
+/// is not used, as in the reference: it could look alive for minutes after its server has gone.
+priv fn tuned(move fd: std.os.Fd, timeout_ns: u64) -> std.os.Fd
+    needs { std.sys.Net, nfspulse.sockopt.UserTimeout }
+    fails { Failure }
+{
+    match try nfspulse.sockopt.UserTimeout.set(fd, nfspulse.sockopt.milliseconds_for(timeout_ns)) {
+        .Ok(_) => fd,
+        .Err(cause) => {
+            std.sys.Net.close_quiet(move fd)
+            fail Failure.Socket { cause }
+        },
+    }
+}
+
+priv fn start_reserved(mut ports: Ports, address: std.sys.SocketAddr, avoid: Option<u16>, timeout_ns: u64) -> Started
+    needs { std.sys.Net, nfspulse.sockopt.UserTimeout }
+    fails { Failure }
+{
+    if ports.tries_left == 0 { return .NotYet }
+    let family: std.sys.IpFamily = match address {
+        .V4 { .. } => .V4,
+        .V6 { .. } => .V6,
+    }
+    let fd = std.sys.Net.socket(family, .Stream) catch { cause => fail Failure.Socket { cause } }
+    let port = match try ports.bind(fd, address, avoid) {
+        .Ok(found) => match found {
+            .Port { port } => port,
+            .NotYet => {
+                std.sys.Net.close_quiet(move fd)
+                return .NotYet
+            },
+        },
+        .Err(failure) => {
+            std.sys.Net.close_quiet(move fd)
+            fail failure
+        },
+    }
+    match try std.sys.Net.set_nonblocking(fd, true) {
+        .Ok(_) => {},
+        .Err(cause) => {
+            std.sys.Net.close_quiet(move fd)
+            fail Failure.Socket { cause }
+        },
+    }
+    let fd = tuned(move fd, timeout_ns)?
+    match try std.sys.Net.connect_fd(fd, address) {
+        .Ok(_) => match try std.sys.Net.connect_finish(fd) {
+            // `connect_finish` also turns on TCP_NODELAY, as it does for an attempt that took
+            // its time.
+            .Ok(_) => Started.Connected { fd: move fd, source_port: .Some(port) },
+            .Err(cause) => {
+                std.sys.Net.close_quiet(move fd)
+                fail Failure.Connect { cause }
+            },
+        },
+        .Err(cause) => {
+            if is_under_way(cause) { return Started.InProgress { fd: move fd, source_port: .Some(port) } }
+            std.sys.Net.close_quiet(move fd)
+            fail Failure.Connect { cause }
+        },
+    }
+}
+
+/// Whether a failed `connect_fd` only says that the server has not answered yet.
+priv fn is_under_way(cause: std.sys.IoError) -> bool {
+    is(cause, std.os.EINPROGRESS)
+}
+
+/// Whether `cause` is the system's error number `code`. The library has a name of its own for
+/// the common ones and keeps the number of the others, so the two are compared as it names
+/// them.
+priv fn is(cause: std.sys.IoError, code: i32) -> bool {
+    cause.kind == std.sys.io_of(code, "").kind
+}

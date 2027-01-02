@@ -6,8 +6,10 @@ for each run with one behaviour: answering at once, after a delay, out of order,
 not for a while, or not at all. Each of the two programs then makes a counted run against it.
 Two things are compared:
 
-  * what the server saw: how many NULL calls, with which credential, and when each arrived;
-  * what the program reported: the `null` row of its summary.
+  * what the server saw: how many NULL calls and, in runs with an export, how many GETATTR, MNT
+    and UMNT calls, with which credential, and when each arrived;
+  * what the program reported: the `null` and `getattr` rows of its summary, and where a run is
+    refused, its words and its exit status.
 
 Counts must agree exactly. Times are compared within the tolerances below, which are written
 down with their reasons.
@@ -55,6 +57,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -67,6 +70,10 @@ ONLY_TIMING = 4
 INTERVAL_MS = 10
 NFS_PROGRAM = 100003
 NULL_PROCEDURE = 0
+GETATTR_PROCEDURE = 1
+MOUNT_PROGRAM = 100005
+MNT_PROCEDURE = 1
+UMNT_PROCEDURE = 3
 
 # --- Tolerances -----------------------------------------------------------------------------
 #
@@ -235,15 +242,25 @@ def timetable_verdicts(arrivals, count):
     return ordinary, strict
 
 
+def without_numbers(text):
+    """`text` without what the two programs may say differently: the number of a system error,
+    which the Blood build leaves out (docs/decisions/0012, decision 2)."""
+    return re.sub(r" \(os error \d+\)", "", text)
+
+
 def one_run(program, fakenfs, server_arguments, client_arguments):
-    """Runs `program` against a fresh server and returns what both sides have to say."""
+    """Runs `program` against a fresh server and returns what both sides have to say.
+
+    `PORT` among the client's arguments stands for the server's port.
+    """
     if server_arguments is None:
         server, port = None, 1  # a port where nothing listens
     else:
         server, port = start_server(fakenfs, server_arguments)
     try:
         run = subprocess.run(
-            [program, "--interval", str(INTERVAL_MS), "--port", str(port), *client_arguments, "127.0.0.1"],
+            [program, "--interval", str(INTERVAL_MS), "--port", str(port),
+             *(str(port) if argument == "PORT" else argument for argument in client_arguments), "127.0.0.1"],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
         calls = ask(server, "calls") if server else []
         connections = ask(server, "connections") if server else 0
@@ -255,23 +272,48 @@ def one_run(program, fakenfs, server_arguments, client_arguments):
     nulls = [c for c in calls if c["program"] == NFS_PROGRAM and c["procedure"] == NULL_PROCEDURE]
     arrivals = [c["at_us"] / 1000 for c in nulls]
     gaps = [b - a for a, b in zip(arrivals, arrivals[1:])]
-    row = None
+    getattrs = [c for c in calls if c["program"] == NFS_PROGRAM and c["procedure"] == GETATTR_PROCEDURE]
+    mounts = [c for c in calls if c["program"] == MOUNT_PROGRAM]
+    asked = {
+        "getattr_calls": len(getattrs),
+        "getattr_arrivals": [c["at_us"] / 1000 for c in getattrs],
+        "getattr_connections": len({c["connection"] for c in getattrs}),
+        "nfs_connections": len({c["connection"] for c in nulls + getattrs}),
+        "mount_connections": len({c["connection"] for c in mounts}),
+        "mount_calls": [c["procedure"] for c in mounts],
+        # Who asks: the flavor of the credential, and the user and the group it names.
+        "getattr_identities": sorted({(c["credential_flavor"], c["uid"], c["gid"]) for c in getattrs}),
+        "mount_identities": sorted({(c["credential_flavor"], c["uid"], c["gid"]) for c in mounts}),
+    }
+    rows = {}
+    layers = None
     for line in run.stdout.splitlines():
         fields = line.split()
-        if fields[:1] == ["null"] and len(fields) == 11:
-            row = fields
-    if row is None:
-        raise SystemExit(f"{program} printed no null row:\n{run.stdout}\n{run.stderr}")
+        if fields[:1] in (["null"], ["getattr"]) and len(fields) == 11:
+            rows[fields[0]] = fields
+        if fields[:1] == ["layers"]:
+            layers = fields[1::2]
+    said = {"status": run.returncode, "stdout": run.stdout, "stderr": run.stderr,
+            "words": without_numbers(run.stderr).replace(f":{port}", ":PORT").replace(f"port {port}", "port PORT"), "layers": layers}
+    if "null" not in rows:
+        if run.stdout or run.returncode == 0:
+            raise SystemExit(f"{program} printed no null row:\n{run.stdout}\n{run.stderr}")
+        # A run that was refused before it began.
+        return {**said, **asked, "null_calls": len(nulls), "refused": True}
 
     def ms(text):
         return None if text == "n/a" else float(text)
 
+    def figures(row):
+        return {"probes": int(row[1]), "lost": int(row[2]), "errors": int(row[3]), "late": int(row[4]),
+                "min": ms(row[5]), "p50": ms(row[6]), "p90": ms(row[7]), "p99": ms(row[8]), "max": ms(row[10])}
+
     return {
-        "status": run.returncode,
-        "stdout": run.stdout,
-        "stderr": run.stderr,
-        "probes": int(row[1]), "lost": int(row[2]), "errors": int(row[3]), "late": int(row[4]),
-        "min": ms(row[5]), "p50": ms(row[6]), "p90": ms(row[7]), "p99": ms(row[8]), "max": ms(row[10]),
+        **said,
+        **asked,
+        "refused": False,
+        "getattr": figures(rows["getattr"]) if "getattr" in rows else None,
+        **figures(rows["null"]),
         "calls": len(calls),
         "null_calls": len(nulls),
         "flavors": sorted({c["credential_flavor"] for c in nulls}),
@@ -371,9 +413,9 @@ def counts_agree(report, r, count, lost):
     report.same("connections that carried the NULL calls", r["reference"]["null_connections"], r["Blood"]["null_connections"])
 
 
-def schedule_holds(report, r, count):
+def schedule_holds(report, r, count, arrivals="arrivals"):
     for who in ("reference", "Blood"):
-        ordinary, strict = timetable_verdicts(r[who]["arrivals"], count)
+        ordinary, strict = timetable_verdicts(r[who][arrivals], count)
         # How many calls arrived is exact, and `counts_agree` has it. When they arrived is not.
         for passed, text in ordinary:
             report.timed(passed, f"{who} {text}", who)
@@ -483,6 +525,86 @@ def scenario_server_closes(report, r):
                  f"lost probes: reference {r['reference']['lost']}, Blood {r['Blood']['lost']}, at most {CLOSE_LOSS_TOLERANCE} apart")
 
 
+# What a run against the fake server's export needs. The server answers MOUNT on its NFS port.
+WITH_EXPORT = ["--export", "/export", "--mount-port", "PORT"]
+
+
+def getattr_counts_agree(report, r, count, lost, errors):
+    """The exact checks of the GETATTR probes and of how their file handle was fetched."""
+    for who in ("reference", "Blood"):
+        x = r[who]
+        row = x["getattr"]
+        got = None if row is None else (row["probes"], row["lost"], row["errors"])
+        report.check(got == (count, lost, errors), f"{who} reports getattr probes/lost/errors {got}, expected {(count, lost, errors)}")
+        report.check(x["layers"] == ["network", "rpc", "metadata"], f"{who} names the layers {x['layers']}")
+        report.check(x["getattr_calls"] == count, f"{who}: the server saw {x['getattr_calls']} GETATTR calls, expected {count}")
+        report.check(x["nfs_connections"] == x["null_connections"] == x["getattr_connections"],
+                     f"{who}: NULL and GETATTR calls share their connections ({x['null_connections']}, {x['getattr_connections']}, {x['nfs_connections']} together)")
+        report.check(x["mount_calls"] == [MNT_PROCEDURE, UMNT_PROCEDURE] and x["mount_connections"] == 1,
+                     f"{who}: the MOUNT service was asked {x['mount_calls']} on {x['mount_connections']} connection(s), expected MNT and then UMNT on one")
+        flavors = [identity[0] for identity in x["getattr_identities"] + x["mount_identities"]]
+        report.check(flavors == [1, 1], f"{who}: GETATTR and MOUNT calls carry an AUTH_SYS credential (flavors {flavors})")
+    report.same("who asks, in the GETATTR calls", r["reference"]["getattr_identities"], r["Blood"]["getattr_identities"])
+    report.same("who asks, in the MOUNT calls", r["reference"]["mount_identities"], r["Blood"]["mount_identities"])
+
+
+def scenario_export(report, r):
+    counts_agree(report, r, 100, 0)
+    getattr_counts_agree(report, r, 100, 0, 0)
+    schedule_holds(report, r, 100)
+    schedule_holds(report, r, 100, "getattr_arrivals")
+    for who in ("reference", "Blood"):
+        x = r[who]
+        pairs = [after - before for before, after in zip(x["arrivals"], x["getattr_arrivals"])]
+        report.near("middle time from a NULL call to the GETATTR call of the same slot", statistics.median(pairs) if pairs else None,
+                    INTERVAL_MS / 2, ARRIVAL_MEDIAN_TOLERANCE_MS, who)
+        row = x["getattr"]
+        if row is not None:
+            edge = 3.0 * (1 + HISTOGRAM_WIDTH) + OVERHEAD_TOLERANCE_MS
+            report.within("lowest latency of GETATTR", row["min"], 3.0, edge, who)
+            report.within("middle latency of GETATTR", row["p50"], 3.0, edge, who)
+            report.check(row["min"] is not None and row["min"] >= 3.0, f"{who} no GETATTR was answered sooner than the server's delay of 3 ms ({row['min']})")
+
+
+def scenario_getattr_fails(report, r):
+    counts_agree(report, r, 30, 0)
+    getattr_counts_agree(report, r, 30, 0, 30)
+    for who in ("reference", "Blood"):
+        row = r[who]["getattr"]
+        report.check(row is not None and row["max"] is None, f"{who} reports no latency for probes that the server refused")
+    report.same("what is said on standard error", r["reference"]["words"], r["Blood"]["words"])
+
+
+def scenario_getattr_lost(report, r):
+    counts_agree(report, r, 30, 0)
+    getattr_counts_agree(report, r, 30, 30, 0)
+    for who in ("reference", "Blood"):
+        report.check(r[who]["getattr"] is not None and r[who]["getattr"]["max"] is None, f"{who} reports no latency for lost probes")
+
+
+def scenario_refused(report, r):
+    for who in ("reference", "Blood"):
+        x = r[who]
+        report.check(x["refused"] and x["status"] == 1, f"{who} probes nothing and ends with status {x['status']}, expected 1")
+        report.check(x["null_calls"] == 0 and x["getattr_calls"] == 0, f"{who} sent {x['null_calls']} NULL and {x['getattr_calls']} GETATTR calls, expected none")
+    report.same("what is said on standard error", r["reference"]["words"], r["Blood"]["words"])
+
+
+def scenario_export_closes(report, r):
+    # Five calls to a connection, NULL and GETATTR in turn.
+    for who in ("reference", "Blood"):
+        x = r[who]
+        row = x["getattr"]
+        report.check(x["status"] == 0 and (x["probes"], x["errors"]) == (50, 0) and row is not None and (row["probes"], row["errors"]) == (50, 0),
+                     f"{who}: status {x['status']}, and every probe has its outcome")
+        report.check(x["mount_calls"] == [MNT_PROCEDURE, UMNT_PROCEDURE], f"{who} fetched the handle once, and kept it when the connection was lost ({x['mount_calls']})")
+        report.check(x["nfs_connections"] >= 2, f"{who} went on with another connection ({x['nfs_connections']} in all)")
+        if row is not None:
+            answered = x["probes"] - x["lost"] + row["probes"] - row["lost"]
+            report.check(x["null_calls"] + x["getattr_calls"] == answered,
+                         f"{who}: the server saw {x['null_calls'] + x['getattr_calls']} calls and {answered} probes were answered")
+
+
 # (name, what it shows, server arguments or None for no server, client arguments, checks)
 SCENARIOS = [
     ("answers at once", "the plain case",
@@ -505,6 +627,22 @@ SCENARIOS = [
      None, ["--count", "3"], scenario_closed_port),
     ("closes after 5 calls", "the connection is opened again after 250 ms, and the slots between are lost and not made up for",
      ["--close-after-calls", "5"], ["--count", "50"], scenario_server_closes),
+    ("has an export and answers GETATTR after 3 ms", "the handle is fetched once, and the GETATTR probes have their own timetable, half an interval later",
+     ["--getattr-delay-us", "3000"], ["--count", "100", *WITH_EXPORT], scenario_export),
+    ("says that the file handle is stale", "a status other than NFS3_OK is an error reply, and its reason is told once",
+     ["--getattr-failure", "70"], ["--count", "30", *WITH_EXPORT], scenario_getattr_fails),
+    ("answers GETATTR after the timeout", "only the GETATTR probes are lost",
+     ["--getattr-delay-us", "300000"], ["--count", "30", "--timeout", "100", *WITH_EXPORT], scenario_getattr_lost),
+    ("closes after 5 calls, with an export", "the handle outlives the connection",
+     ["--close-after-calls", "5"], ["--count", "50", *WITH_EXPORT], scenario_export_closes),
+    ("refuses the export", "a run that waiting cannot help is refused before it begins, with advice",
+     ["--mount-refusal", "13"], ["--count", "30", *WITH_EXPORT], scenario_refused),
+    ("has no such export", "the same with the other advice",
+     ["--mount-refusal", "2"], ["--count", "30", *WITH_EXPORT], scenario_refused),
+    ("has no MOUNT service on the port given", "a wrong --mount-port is told from a server that is down",
+     [], ["--count", "30", "--export", "/export", "--mount-port", "1"], scenario_refused),
+    ("is not there, and an export was asked for", "an endpoint that is out of reach starts as down, whatever else is missing",
+     None, ["--count", "3", *WITH_EXPORT], scenario_closed_port),
 ]
 
 
@@ -654,6 +792,13 @@ def main():
             for who, x in results.items():
                 def f(v):
                     return "n/a" if v is None else f"{v:.3f}"
+                if x["refused"]:
+                    print(f"    {who:9} refused with status {x['status']}: {x['stderr'].strip()}")
+                    continue
+                if x["getattr"] is not None:
+                    g = x["getattr"]
+                    print(f"    {who:9} getattr: probes {g['probes']} lost {g['lost']} errors {g['errors']} late {g['late']}"
+                          f" | ms: min {f(g['min'])} p50 {f(g['p50'])} max {f(g['max'])} | server: {x['getattr_calls']} GETATTR calls")
                 print(f"    {who:9} probes {x['probes']} lost {x['lost']} errors {x['errors']} late {x['late']}"
                       f" | ms: min {f(x['min'])} p50 {f(x['p50'])} p90 {f(x['p90'])} p99 {f(x['p99'])} max {f(x['max'])}"
                       f" | server: {x['null_calls']} NULL calls, gap {f(x['gap_median'])} (off by p99 {f(x['gap_off_p99'])}, max {f(x['gap_off_max'])}), latest {f(x['late_max'])} behind, span {f(x['span'])}, {x['connections']} connections")

@@ -28,20 +28,41 @@ namespace nfspulse.prober
 /// trust.
 pub const LATE_SEND_THRESHOLD_NS: u64 = 1_000_000
 
+/// The two kinds of probe that travel on an endpoint's RPC connection. The third kind, the
+/// handshake, has a connection of its own (`nfspulse.handshake`).
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// NFS NULL, which does nothing on the server.
+    Null
+    /// NFS GETATTR on the root of the export, which takes the server's metadata path as well.
+    Getattr
+}
+
+/// The name of the procedure that a probe of this kind calls, as the protocol spells it.
+pub fn Kind.procedure_name(k: Kind) -> str {
+    match k {
+        .Null => "NULL",
+        .Getattr => "GETATTR",
+    }
+}
+
 /// Why a reply does not count as an answer.
 @derive(Copy, Eq, Show)
 pub enum Refusal {
     /// The server did not execute the call.
-    Rejected { why: nfspulse.rpc.Rejection }
-    /// The server executed the call, but its results are not those of NULL.
+    Rejected { kind: Kind, why: nfspulse.rpc.Rejection }
+    /// The server executed the call, but its results are not those of the procedure.
     BadResults { why: nfspulse.nfs3.Malformed }
+    /// The server could not do what GETATTR asks, and answered with this status.
+    Failed { status: nfspulse.nfs3.Status }
 }
 
 /// The refusal as a sentence for the user, in the words of the reference.
 pub fn Refusal.message(r: Refusal) -> str {
     match r {
-        .Rejected { why } => "NULL refused: ${why.message()}",
+        .Rejected { kind, why } => "${kind.procedure_name()} refused: ${why.message()}",
         .BadResults { why } => why.message(),
+        .Failed { status } => "GETATTR failed: ${status.message()}",
     }
 }
 
@@ -129,6 +150,10 @@ pub enum LinkLoss {
     OversizedRecord { cause: nfspulse.rpc.RecordTooLarge }
     /// A record was not an RPC reply.
     MalformedReply { cause: nfspulse.rpc.Malformed }
+    /// The connection has carried so many calls that their numbers would begin to repeat on
+    /// it, and there was no moment without a call in flight at which to replace it; see
+    /// `nfspulse.endpoint.CALLS_PER_CONNECTION`.
+    UsedUp { calls: u64 }
 }
 
 /// The loss as a sentence for the user, in the words of the reference.
@@ -141,6 +166,7 @@ pub fn LinkLoss.message(l: LinkLoss) -> str {
         .CannotWait { cause } => "cannot wait for replies: ${cause.kind.message()}",
         .OversizedRecord { cause } => cause.message(),
         .MalformedReply { cause } => cause.message(),
+        .UsedUp { calls } => "this connection has carried $calls calls, and the numbers that tell its calls apart must not repeat",
     }
 }
 
@@ -210,6 +236,7 @@ priv fn run_alone(move fd: Option<std.os.Fd>, plan: Plan, first_xid: u32, mut sa
                 .Disconnected { why, .. } => if loss.is_none() { loss = .Some(move why) },
                 .Connected => {},
                 .CannotConnect { .. } => {},
+                .StillListed { .. } => {},
                 // This endpoint has no address, so it makes no handshakes.
                 .Handshake { .. } => {},
             }
@@ -237,11 +264,22 @@ pub fn outcome_of(flight: nfspulse.flights.Flight, verdict: nfspulse.rpc.Verdict
     // expiring the probe. Which of the two the loop notices first is chance, and the outcome
     // must not depend on it: a late reply is a lost probe either way.
     if received_ns > flight.deadline_ns { return .Lost }
-    match verdict {
-        .Refused { why } => .ErrorReply { why: .Rejected { why } },
-        .Executed { results } => match try nfspulse.nfs3.check_null_result(results) {
-            .Ok(_) => .Answered { latency_ns: received_ns - flight.sent_ns },
-            .Err(why) => .ErrorReply { why: .BadResults { why } },
+    let results = match verdict {
+        .Refused { why } => return .ErrorReply { why: .Rejected { kind: flight.kind, why } },
+        .Executed { results } => results,
+    }
+    let failed: Result<Option<nfspulse.nfs3.Status>, nfspulse.nfs3.Malformed> = match flight.kind {
+        .Null => match try nfspulse.nfs3.check_null_result(results) {
+            .Ok(_) => .Ok(.None),
+            .Err(why) => .Err(why),
         },
+        .Getattr => try nfspulse.nfs3.check_getattr_result(results),
+    }
+    match failed {
+        .Ok(status) => match status {
+            .None => .Answered { latency_ns: received_ns - flight.sent_ns },
+            .Some(status) => .ErrorReply { why: .Failed { status } },
+        },
+        .Err(why) => .ErrorReply { why: .BadResults { why } },
     }
 }

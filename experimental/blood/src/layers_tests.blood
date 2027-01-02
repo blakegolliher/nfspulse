@@ -1,0 +1,26 @@
+/// Tests of `nfspulse.layers`, written from the rules in the reference's `src/statistics.rs`.
+/// `statistics_vectors_tests.blood` has what the reference itself makes of a hundred more.
+namespace nfspulse.layers
+
+test "each layer is what its probe takes beyond the probe before it" {
+    assert layers_of(.Some(300_000), .Some(700_000), .Some(900_000)) == Layers { network: .Some(300_000), rpc: .Some(400_000), metadata: .Some(200_000) }
+    assert boundaries_of(.Some(300_000), .Some(700_000), .Some(900_000)) == Boundaries { network_top: .Some(300_000), rpc_top: .Some(700_000), metadata_top: .Some(900_000) }
+}
+
+test "a layer is never negative: a shallower probe is held below the deeper one" {
+    // Noise can put the handshake's median above NULL's. The network layer is then the whole,
+    // and the RPC layer nothing.
+    assert layers_of(.Some(700_000), .Some(300_000), .None) == Layers { network: .Some(300_000), rpc: .Some(0), metadata: .None }
+    assert layers_of(.Some(900_000), .Some(700_000), .Some(300_000)) == Layers { network: .Some(300_000), rpc: .Some(0), metadata: .Some(0) }
+    assert layers_of(.Some(100_000), .Some(900_000), .Some(300_000)) == Layers { network: .Some(100_000), rpc: .Some(200_000), metadata: .Some(0) }
+    // Without a median of NULL the handshake is held below GETATTR.
+    assert boundaries_of(.Some(900_000), .None, .Some(300_000)) == Boundaries { network_top: .Some(300_000), rpc_top: .None, metadata_top: .Some(300_000) }
+}
+
+test "a layer that rests on a probe without a median is unknown, and not zero" {
+    assert layers_of(.None, .Some(700_000), .None) == Layers { network: .None, rpc: .None, metadata: .None }
+    assert layers_of(.Some(300_000), .None, .None) == Layers { network: .Some(300_000), rpc: .None, metadata: .None }
+    assert layers_of(.Some(300_000), .None, .Some(900_000)) == Layers { network: .Some(300_000), rpc: .None, metadata: .None }
+    assert layers_of(.None, .Some(700_000), .Some(900_000)) == Layers { network: .None, rpc: .None, metadata: .Some(200_000) }
+    assert layers_of(.None, .None, .None) == Layers { network: .None, rpc: .None, metadata: .None }
+}

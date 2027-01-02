@@ -11,11 +11,15 @@ the time given, and stops it with SIGINT. While it runs, every ten seconds:
   * the servers are asked for the calls that arrived since the last time.
 
     scripts/soak.py [--minutes N] [--healthy N] [--delayed N] [--silent N] [--closing N]
-                    [--unreachable N] [--interval MS] [--timeout MS] [--json FILE]
+                    [--unreachable N] [--interval MS] [--timeout MS] [--json FILE] [--export]
 
 The defaults are an hour, 100 healthy endpoints and 10 of each other kind, and the program's
 own default interval and timeout (100 ms and 2 s): 1,400 probes a second, of which 100 a
 second stay unanswered until their timeout and 100 a second have no connection.
+
+With --export the program probes the servers' export as well. Each endpoint then fetches a file
+handle and sends a GETATTR call for every NULL call. A silent server hands out no handle, so its
+endpoint never has a connection to probe on.
 
 Exit status 0 if every check passed, 1 if not. The checks:
 
@@ -40,8 +44,8 @@ Exit status 0 if every check passed, 1 if not. The checks:
     heap. Where the kernel is set to use them, it backs the stack of a thread with one page
     of 2 MiB or with small pages depending on the address the stack happens to get, so two
     runs of the same length differ by 2 MiB for no reason that lies in the program.
-  * Open files never exceed what is counted before a run (two for each endpoint and 16
-    more), and the most in the second half of the run is no more than in the first.
+  * Open files never exceed what is counted before a run (two for each endpoint, three with an
+    export, and 16 more), and the most in the second half of the run is no more than in the first.
   * The number of threads is three from the first reading to the last: the probing thread
     and the writers of the two output streams.
   * The reactor counted no wait that came back early and no turn without progress beyond a
@@ -104,7 +108,7 @@ def calls_of(farm):
         record = json.loads(farm.stdout.readline())
         if record.get("end") == "calls":
             return servers
-        servers.append({"kind": record["kind"], "calls": len(record["at_us"]), "connections": record["connections"]})
+        servers.append({"kind": record["kind"], "calls": len(record["at_us"]), "getattr_calls": len(record["getattr_at_us"]), "connections": record["connections"]})
 
 
 def reading_of(pid):
@@ -122,15 +126,15 @@ def reading_of(pid):
     }
 
 
-def statistics_ceiling(endpoints, timeout_ms):
-    """The most bytes that the histograms of a run can take: two for each endpoint, and one for
-    the run of how late the client was. The two tables of each histogram, which name and count
+def statistics_ceiling(endpoints, timeout_ms, with_export):
+    """The most bytes that the histograms of a run can take: two for each endpoint, a third with
+    an export, and one for the run of how late the client was. The two tables of each histogram, which name and count
     its pieces, are 32 bytes for a piece."""
     pieces, outside = 2, 2048
     while outside <= timeout_ms * 1_000_000:
         outside *= 2
         pieces += 1
-    return (2 * endpoints * pieces + LATENESS_PIECES) * (PIECE_BYTES + 32)
+    return ((3 if with_export else 2) * endpoints * pieces + LATENESS_PIECES) * (PIECE_BYTES + 32)
 
 
 def events_allowance_kb(short_most, long_most):
@@ -170,6 +174,7 @@ def other_memory_of_a_short_run(options, endpoints, scratch):
 
 def command_for(options, port, endpoints):
     return ([BENCH, "--port", str(port), "--interval", str(options["interval"]), "--timeout", str(options["timeout"])]
+            + (["--export", "/export", "--mount-port", str(port)] if options["export"] else [])
             + [address_of(number) for number in range(endpoints)])
 
 
@@ -195,19 +200,21 @@ def rows_of(summary):
             tables.append({"label": line})
             continue
         words = line.split()
-        if tables and len(words) >= 5 and words[0] in ("handshake", "null"):
+        if tables and len(words) >= 5 and words[0] in ("handshake", "null", "getattr"):
             tables[-1][words[0]] = {"probes": int(words[1]), "lost": int(words[2]), "errors": int(words[3]), "late": int(words[4])}
     return tables
 
 
 def main():
-    options = {"minutes": 60.0, "healthy": 100, "delayed": 10, "silent": 10, "closing": 10, "unreachable": 10, "interval": 100, "timeout": 2000}
+    options = {"minutes": 60.0, "healthy": 100, "delayed": 10, "silent": 10, "closing": 10, "unreachable": 10, "interval": 100, "timeout": 2000, "export": False}
     json_path = None
     arguments = sys.argv[1:]
     while arguments:
         name = arguments.pop(0)
         if name == "--json":
             json_path = arguments.pop(0)
+        elif name == "--export":
+            options["export"] = True
         elif name.startswith("--") and name[2:] in options:
             options[name[2:]] = float(arguments.pop(0)) if name == "--minutes" else int(arguments.pop(0))
         else:
@@ -236,7 +243,7 @@ def main():
             program = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err)
         began = time.monotonic()
         print(f"{endpoints} endpoints ({options['healthy']} healthy, {options['delayed']} delayed, {options['silent']} silent, {options['closing']} closing,"
-              f" {options['unreachable']} unreachable), a probe every {options['interval']} ms, timeout {options['timeout']} ms, for {options['minutes']:g} minutes;"
+              f" {options['unreachable']} unreachable), a probe every {options['interval']} ms, timeout {options['timeout']} ms, {'with' if options['export'] else 'without'} an export, for {options['minutes']:g} minutes;"
               f" process {program.pid}", flush=True)
         readings = []
         calls_of(farm)
@@ -258,7 +265,7 @@ def main():
             servers = calls_of(farm)
             took = time.monotonic() - window_began
             window_began = time.monotonic()
-            reading.update({"at_s": time.monotonic() - began, "window_s": took, "calls": [server["calls"] for server in servers]})
+            reading.update({"at_s": time.monotonic() - began, "window_s": took, "calls": [server["calls"] for server in servers], "getattr_calls": [server["getattr_calls"] for server in servers]})
             readings.append(reading)
             if reading["at_s"] - shown_at >= 300 or len(readings) == 1:
                 shown_at = reading["at_s"]
@@ -302,20 +309,25 @@ def main():
         failures.append(f"the summary has {len(tables)} tables for {endpoints} endpoints")
     else:
         expected = ran * 1000 / options["interval"]
+        # With an export and an endpoint that gives no answer, the run begins once the time for
+        # fetching its handle is over.
+        waits_for_handle = options["export"] and options["silent"] + options["unreachable"] > 0
+        allowed_missing = 4 + (options["timeout"] / options["interval"] if waits_for_handle else 0)
         for number, (kind, table) in enumerate(zip(kinds, tables)):
-            row = table.get("null")
-            if row is None:
-                failures.append(f"endpoint {number} ({kind}): no null row")
-                continue
-            if kind in ("healthy", "delayed"):
-                # The run is stopped at some moment of the last interval, and starts 50 ms
-                # after the connections are made.
-                if not expected - 4 <= row["probes"] <= expected + 1:
-                    failures.append(f"endpoint {number} ({kind}): {row['probes']} probes in {ran:.1f} s of a probe every {options['interval']} ms")
-                if row["lost"] or row["errors"]:
-                    failures.append(f"endpoint {number} ({kind}): {row['lost']} probes lost and {row['errors']} refused by a server that answers every call")
-            if kind in ("silent", "unreachable") and row["lost"] != row["probes"]:
-                failures.append(f"endpoint {number} ({kind}): {row['probes'] - row['lost']} probes not lost, where none can be answered")
+            for name in ("null", "getattr") if options["export"] else ("null",):
+                row = table.get(name)
+                if row is None:
+                    failures.append(f"endpoint {number} ({kind}): no {name} row")
+                    continue
+                if kind in ("healthy", "delayed"):
+                    # The run is stopped at some moment of the last interval, and starts 50 ms
+                    # after the connections are made.
+                    if not expected - allowed_missing <= row["probes"] <= expected + 1:
+                        failures.append(f"endpoint {number} ({kind}): {row['probes']} {name} probes in {ran:.1f} s of a probe every {options['interval']} ms")
+                    if row["lost"] or row["errors"]:
+                        failures.append(f"endpoint {number} ({kind}): {row['lost']} {name} probes lost and {row['errors']} refused by a server that answers every call")
+                if kind in ("silent", "unreachable") and row["lost"] != row["probes"]:
+                    failures.append(f"endpoint {number} ({kind}): {row['probes'] - row['lost']} {name} probes not lost, where none can be answered")
             shaken = table.get("handshake")
             if shaken is None or abs(shaken["probes"] - ran) > 3:
                 failures.append(f"endpoint {number} ({kind}): handshakes {shaken} in {ran:.1f} s of one a second")
@@ -324,11 +336,18 @@ def main():
     uneven = 0
     for reading in readings:
         room = reading["window_s"] * 1000 / options["interval"]
-        for number, kind in enumerate(kinds[:len(reading["calls"])]):
-            if kind in ("healthy", "delayed", "silent") and abs(reading["calls"][number] - room) > 2.5:
+        if reading is readings[0] and options["export"]:
+            continue  # The first window holds the fetching of the handles.
+        answering = ("healthy", "delayed") if options["export"] else ("healthy", "delayed", "silent")
+        counted = [("calls", number) for number in range(len(reading["calls"]))]
+        if options["export"]:
+            counted += [("getattr_calls", number) for number in range(len(reading["calls"]))]
+        for name, number in counted:
+            kind = kinds[number]
+            if kind in answering and abs(reading[name][number] - room) > 2.5:
                 uneven += 1
                 if uneven <= 5:
-                    failures.append(f"endpoint {number} ({kind}): {reading['calls'][number]} calls in the {reading['window_s']:.2f} s before {reading['at_s']:.0f} s, which have room for {room:.1f}")
+                    failures.append(f"endpoint {number} ({kind}): {reading[name][number]} {name} in the {reading['window_s']:.2f} s before {reading['at_s']:.0f} s, which have room for {room:.1f}")
     if uneven > 5:
         failures.append(f"and {uneven - 5} more windows with too few or too many calls")
 
@@ -341,10 +360,11 @@ def main():
         report.update({"rss_early_kb": early, "rss_late_kb": late, "rss_growth_kb": late - early,
                        "rss_peak_kb": max(reading["peak_rss_kb"] for reading in readings)})
         half = len(readings) // 2
+        descriptors = (3 if options["export"] else 2) * endpoints + OTHER_DESCRIPTORS
         files_first, files_second = max(r["open_files"] for r in readings[:half]), max(r["open_files"] for r in readings[half:])
-        report.update({"open_files_first_half": files_first, "open_files_second_half": files_second, "open_files_allowed": 2 * endpoints + OTHER_DESCRIPTORS})
-        if max(files_first, files_second) > 2 * endpoints + OTHER_DESCRIPTORS:
-            failures.append(f"{max(files_first, files_second)} files open, above the {2 * endpoints + OTHER_DESCRIPTORS} that are counted before a run")
+        report.update({"open_files_first_half": files_first, "open_files_second_half": files_second, "open_files_allowed": descriptors})
+        if max(files_first, files_second) > descriptors:
+            failures.append(f"{max(files_first, files_second)} files open, above the {descriptors} that are counted before a run")
         if files_second > files_first:
             failures.append(f"the most files open went from {files_first} in the first half of the run to {files_second} in the second")
         threads = sorted(set(reading["threads"] for reading in readings))
@@ -358,7 +378,7 @@ def main():
     if figures is None:
         failures.append("the program did not report its figures at the end")
     else:
-        ceiling = statistics_ceiling(endpoints, options["timeout"])
+        ceiling = statistics_ceiling(endpoints, options["timeout"], options["export"])
         report.update({"statistics_bytes": figures["statistics_bytes"], "statistics_ceiling_bytes": ceiling, "short_run_other_kb": short_other_kb})
         if figures["statistics_bytes"] > ceiling:
             failures.append(f"the statistics take {figures['statistics_bytes']} bytes, above their ceiling of {ceiling}")

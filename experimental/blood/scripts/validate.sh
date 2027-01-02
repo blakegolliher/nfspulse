@@ -54,6 +54,8 @@ step performance-self-test scripts/validate-performance.sh --self-test
 # The exact checks count; the timing checks are run as notes.
 step compare-probe      scripts/compare-probe.py --accounting --runs 3
 step output-and-signals scripts/output-and-signals.py
+# The port mapper at port 111 and source ports below 1024, in a network of the script's own.
+step privileged-ports   scripts/privileged-ports.py
 step experiments        bash -c 'cd experiments && blood check && blood test && cd term && blood test'
 
 if [[ $failed -eq 0 ]]; then

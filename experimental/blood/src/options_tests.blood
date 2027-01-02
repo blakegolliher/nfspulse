@@ -33,7 +33,7 @@ test "the defaults match the documentation" {
 test "every option and several targets are accepted" {
     let options = parse(["--interval", "20", "--timeout", "500", "--count", "100", "--port", "12049", "--export", "/data", "--mount-port", "20048", "--reserved-port", "--json", "vip1", "vip2"])?
     assert options == Options {
-        export: .Some("/data"),
+        export: .Some(nfspulse.mount.ExportPath.new("/data")?),
         interval_ms: 20,
         timeout_ms: 500,
         count: .Some(100),
@@ -112,6 +112,16 @@ test "the MOUNT port needs an export" {
     assert code == 2
     assert text.contains("--mount-port <PORT>") && text.contains("--export <PATH>")
     let _ = parse(["--mount-port", "20048", "--export", "/data", "vip1"])?
+}
+
+test "the path of an export is refused in the reference's words when it is empty or too long" {
+    let tail = "\n\nFor more information, try '--help'.\n"
+    assert answer(["--export", "", "x"]) == ("error: invalid value '' for '--export <PATH>': the export path is empty; give a path such as /data$tail", 2)
+    let longest = "/".repeat(1_024)
+    assert parse(["--export", longest.clone(), "x"])?.export == .Some(nfspulse.mount.ExportPath.new(longest)?)
+    let (text, code) = answer(["--export", "$longest/", "x"])
+    assert code == 2
+    assert text.contains("for '--export <PATH>': the export path is 1025 bytes long, but the MOUNT protocol carries at most 1024$tail")
 }
 
 test "at least one target is required" {

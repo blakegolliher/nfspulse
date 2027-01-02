@@ -31,11 +31,120 @@ test "NULL returns nothing, and nothing is accepted" {
 }
 
 test "result bytes after a NULL call are refused, however many" {
-    assert (try check_null_result(b"\x00\x00\x00\x00")) == .Err(Malformed { cause: .TrailingBytes { count: 4 } })
-    assert (try check_null_result(b"\x01")) == .Err(Malformed { cause: .TrailingBytes { count: 1 } })
+    assert (try check_null_result(b"\x00\x00\x00\x00")) == .Err(Malformed.Xdr { cause: .TrailingBytes { count: 4 } })
+    assert (try check_null_result(b"\x01")) == .Err(Malformed.Xdr { cause: .TrailingBytes { count: 1 } })
 }
 
 test "the error says that the reply was malformed, in the words of the reference" {
-    let e = Malformed { cause: .TrailingBytes { count: 4 } }
+    let e = Malformed.Xdr { cause: .TrailingBytes { count: 4 } }
     assert e.message() == "malformed NFS reply: the message has 4 unexpected bytes after its last field"
+}
+
+// ---------------------------------------------------------------------------------------------
+// GETATTR
+// ---------------------------------------------------------------------------------------------
+
+/// The results of a successful GETATTR on a directory, written out by hand from RFC 1813
+/// sections 3.3.1 and 2.6.
+priv const ATTRIBUTES: [u8; 88] = [
+    0x00, 0x00, 0x00, 0x00, // status = NFS3_OK
+    0x00, 0x00, 0x00, 0x02, // type = NF3DIR
+    0x00, 0x00, 0x01, 0xed, // mode = 0755
+    0x00, 0x00, 0x00, 0x03, // nlink = 3
+    0x00, 0x00, 0x03, 0xe8, // uid = 1000
+    0x00, 0x00, 0x00, 0x64, // gid = 100
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, // size = 4096
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, // used = 8192
+    0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x09, // rdev = 8, 9
+    0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x0b, // fsid
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, // fileid = 2
+    0x65, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x05, // atime
+    0x65, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x06, // mtime
+    0x65, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x07, // ctime
+]
+
+priv fn handle_of(bytes: [u8]) -> FileHandle {
+    FileHandle { bytes: bytes.to_vec() }
+}
+
+test "GETATTR is procedure 1 of version 3 of program 100003" {
+    assert GETATTR == nfspulse.rpc.Procedure { program: 100003, version: 3, number: 1 }
+}
+
+test "the arguments of GETATTR are one padded file handle" {
+    let out = std.bytes.Bytes.new()
+    put_getattr_arguments(mut out, handle_of(b"\xa1\xa2\xa3\xa4\xa5"))
+    let expected: [u8; 12] = [
+        0x00, 0x00, 0x00, 0x05, // object: its length
+        0xa1, 0xa2, 0xa3, 0xa4, // object: its bytes
+        0xa5, 0x00, 0x00, 0x00, // object: the last byte, and padding
+    ]
+    assert out.into_vec() == expected
+}
+
+test "a file handle has up to 64 bytes, and a longer one is refused" {
+    for length in [0u64, 1, 63, 64] {
+        let message = std.bytes.Bytes.new()
+        let bytes: Vec<u8> = []
+        for n in 0..length { bytes.push(n.to_u8()) }
+        nfspulse.xdr.put_opaque(mut message, bytes)
+        let r = std.bytes.Reader.new(message.view_of())
+        let handle = FileHandle.read(mut r)?
+        assert handle == handle_of(bytes)
+        assert handle.len() == length
+        assert r.remaining() == 0
+    }
+    let message = std.bytes.Bytes.new()
+    message.push_u32_be(65)
+    message.resize(4 + 68, 7)
+    let r = std.bytes.Reader.new(message.view_of())
+    assert (try FileHandle.read(mut r)) == .Err(nfspulse.xdr.Error.TooLong { length: 65, maximum: 64 })
+}
+
+test "complete attributes are an answer" {
+    assert check_getattr_result(ATTRIBUTES)?.is_none()
+}
+
+test "a status without attributes is the server's reason, and nothing may follow it" {
+    assert check_getattr_result(b"\x00\x00\x00\x46")? == .Some(Status { raw: 70 })
+    assert (try check_getattr_result(b"\x00\x00\x00\x46\x00\x00\x00\x00")) == .Err(Malformed.Xdr { cause: .TrailingBytes { count: 4 } })
+}
+
+test "attributes that are cut short at any length are refused, with what the cut item needed" {
+    for length in 0..ATTRIBUTES.len() {
+        // The items of 64 bits begin at 24, 32, 48 and 56. All others have 32.
+        let item = if length >= 24 && length < 40 || length >= 48 && length < 64 { 8u64 } else { 4u64 }
+        let available = length % item
+        assert (try check_getattr_result(ATTRIBUTES[0..length])) == .Err(Malformed.Xdr { cause: .Truncated { needed: item, available } })
+    }
+}
+
+test "bytes after the attributes are refused" {
+    let long: Vec<u8> = ATTRIBUTES.to_vec()
+    for _ in 0..4u64 { long.push(0) }
+    assert (try check_getattr_result(long)) == .Err(Malformed.Xdr { cause: .TrailingBytes { count: 4 } })
+}
+
+test "the kinds of object are the seven of the RFC" {
+    for value in 0u32..10 {
+        let changed: Vec<u8> = ATTRIBUTES.to_vec()
+        changed[7] = value.to_u8()
+        let read: Result<Option<Status>, Malformed> = try check_getattr_result(changed)
+        if value >= 1 && value <= 7 { assert read == .Ok(.None) } else { assert read == .Err(Malformed.UnknownFileType { value }) }
+    }
+}
+
+test "the statuses and the errors are said in the words of the reference" {
+    let cases: [(u32, str)] = [
+        (1, "not permitted (NFS3ERR_PERM); the server does not let this user read the attributes of the export's root"),
+        (5, "the server reported an I/O error (NFS3ERR_IO); check the server's log"),
+        (13, "permission denied (NFS3ERR_ACCES); the server does not let this user read the attributes of the export's root"),
+        (70, "the file handle is stale (NFS3ERR_STALE); the export has changed on the server, so restart nfspulse to look it up again"),
+        (10001, "the server does not accept the file handle (NFS3ERR_BADHANDLE); this endpoint may belong to a different server than the one that issued the handle"),
+        (10006, "the server failed internally (NFS3ERR_SERVERFAULT); check the server's log"),
+        (10008, "the server could not answer in time and asks to try again (NFS3ERR_JUKEBOX)"),
+        (12345, "the server returned NFS status 12345"),
+    ]
+    for (raw, words) in cases { assert Status { raw }.message() == words }
+    assert Malformed.UnknownFileType { value: 8 }.message() == "malformed NFS reply: 8 is not a file type of NFS version 3"
 }

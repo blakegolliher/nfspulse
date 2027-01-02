@@ -18,7 +18,7 @@ priv fn options(arguments: Vec<str>) -> nfspulse.options.Options fails { cli.Usa
 
 test "a run against any number of targets is what this build carries out, counted or not" {
     let one = request_of(options(["--count", "50", "--interval", "20", "--timeout", "500", "--port", "12049", "192.0.2.7"])?, false)?
-    assert one == Request { targets: ["192.0.2.7"], port: 12049, interval_ms: 20, timeout_ms: 500, count: .Some(50) }
+    assert one == Request { targets: ["192.0.2.7"], port: 12049, interval_ms: 20, timeout_ms: 500, count: .Some(50), export: .None, mount_port: .None, source_port: .Ephemeral }
     // A counted run prints a summary at its end, on a terminal as anywhere else.
     let three = request_of(options(["--count", "1", "nfs1", "nfs2", "192.0.2.9"])?, true)?
     assert three.targets == ["nfs1", "nfs2", "192.0.2.9"]
@@ -29,13 +29,38 @@ test "a run against any number of targets is what this build carries out, counte
 
 test "the defaults are the reference's" {
     let request = request_of(options(["--count", "1", "nfs1"])?, false)?
-    assert request == Request { targets: ["nfs1"], port: 2049, interval_ms: 100, timeout_ms: 2000, count: .Some(1) }
+    assert request == Request { targets: ["nfs1"], port: 2049, interval_ms: 100, timeout_ms: 2000, count: .Some(1), export: .None, mount_port: .None, source_port: .Ephemeral }
+}
+
+test "an export, the port of the MOUNT service and reserved ports are taken over from the command line" {
+    let request = request_of(options(["--count", "1", "--export", "/data", "--mount-port", "20048", "--reserved-port", "nfs1"])?, false)?
+    assert request.export == .Some(nfspulse.mount.ExportPath.new("/data")?)
+    assert request.mount_port == .Some(20_048)
+    assert request.source_port == .Reserved
+    assert request.timetables() == 2
+    let credential = nfspulse.rpc.Credential.None
+    assert request.export_as(credential) == .Some(nfspulse.root_handle.Export {
+        path: nfspulse.mount.ExportPath.new("/data")?,
+        mount_port: .Fixed { port: 20_048 },
+        credential: credential.clone(),
+        source_port: .Reserved,
+    })
+
+    // Without --mount-port every server's port mapper is asked.
+    let asking = request_of(options(["--count", "1", "--export", "/data", "nfs1"])?, false)?
+    assert asking.export_as(credential) == .Some(nfspulse.root_handle.Export {
+        path: nfspulse.mount.ExportPath.new("/data")?,
+        mount_port: .AskPortMapper { port: 111 },
+        credential: credential.clone(),
+        source_port: .Ephemeral,
+    })
+
+    let plain = request_of(options(["--count", "1", "nfs1"])?, false)?
+    assert plain.timetables() == 1
+    assert plain.export_as(credential).is_none()
 }
 
 test "what this build does not do yet is refused, by name" {
-    assert (try request_of(options(["--count", "1", "--export", "/data", "nfs1"])?, false)) == .Err(NotYet.Export)
-    assert (try request_of(options(["--count", "1", "--export", "/data", "--mount-port", "20048", "nfs1"])?, false)) == .Err(NotYet.Export)
-    assert (try request_of(options(["--count", "1", "--reserved-port", "nfs1"])?, false)) == .Err(NotYet.ReservedPort)
     assert (try request_of(options(["--count", "1", "--json", "nfs1"])?, false)) == .Err(NotYet.Json)
     // A run without --count shows the terminal UI when its output is a terminal, and this
     // build has none. Anywhere else it is carried out.
@@ -44,10 +69,8 @@ test "what this build does not do yet is refused, by name" {
 }
 
 test "every refusal names this phase and the phase the feature comes with" {
-    assert NotYet.Export.message() == "this experimental Blood build is at phase A2 on its way to a beta: --export needs the MOUNT protocol and the GETATTR probe, which come with phase B1"
-    assert NotYet.TerminalUi.message() == "this experimental Blood build is at phase A2 on its way to a beta: the terminal UI comes with phase C; give --count N to print a summary after N probes, or send the output to a file or a pipe to probe until Ctrl-C"
+    assert NotYet.TerminalUi.message() == "this experimental Blood build is at phase B1 on its way to a beta: the terminal UI comes with phase C; give --count N to print a summary after N probes, or send the output to a file or a pipe to probe until Ctrl-C"
     assert NotYet.Json.message().contains("phase B3")
-    assert NotYet.ReservedPort.message().contains("phase B1")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -149,7 +172,12 @@ test "the first calls of the endpoints carry XIDs that are 2^24 apart, and the f
 // ---------------------------------------------------------------------------------------------
 
 priv fn request(interval_ms: u64, timeout_ms: u64, count: Option<u64>) -> Request {
-    Request { targets: [], port: 2049, interval_ms, timeout_ms, count }
+    Request { targets: [], port: 2049, interval_ms, timeout_ms, count, export: .None, mount_port: .None, source_port: .Ephemeral }
+}
+
+/// The same run with an export.
+priv fn with_export(r: Request) -> Request fails { nfspulse.mount.BadPath } {
+    Request { export: .Some(nfspulse.mount.ExportPath.new("/export")?), ..r.clone() }
 }
 
 priv fn refusal(r: Request, endpoints: u64, open_files: Option<u64>) -> str {
@@ -176,8 +204,8 @@ test "a run whose calls in flight could take more than the budget is refused wit
 
 test "a run that needs more open files than the process may have is refused with what to change" {
     // Two for each endpoint, its connection and the socket of a handshake, and sixteen more.
-    assert descriptors_for(1) == 18
-    assert descriptors_for(504) == 1_024
+    assert descriptors_for(1, 1) == 18
+    assert descriptors_for(504, 1) == 1_024
     assert refusal(request(100, 2_000, .None), 504, .Some(1_024)) == "accepted"
     assert refusal(request(100, 2_000, .None), 505, .Some(1_024)) == "505 endpoints need 1026 open files, two for each endpoint and 16 more, and this process may have 1024; raise the limit (ulimit -n 1026), or give at most 504 endpoints"
     assert refusal(request(100, 2_000, .None), 1, .Some(17)) == "one endpoint needs 18 open files, two for each endpoint and 16 more, and this process may have 17; raise the limit (ulimit -n 18)"
@@ -185,8 +213,21 @@ test "a run that needs more open files than the process may have is refused with
     // A system that does not say how many files a process may have refuses nothing here.
     assert refusal(request(100, 2_000, .None), 100_000, .None) == "accepted"
     // The sum does not overflow.
-    assert descriptors_for(std.u64.MAX) == std.u64.MAX
-    assert descriptors_for(std.u64.MAX / 2) == std.u64.MAX
+    assert descriptors_for(std.u64.MAX, 1) == std.u64.MAX
+    assert descriptors_for(std.u64.MAX / 2, 2) == std.u64.MAX
+}
+
+test "an export takes a third open file for each endpoint, and twice the calls in flight" {
+    // The connection on which the file handle is fetched is there beside the two others.
+    assert descriptors_for(1, 2) == 19
+    assert descriptors_for(336, 2) == 1_024
+    let usual = with_export(request(100, 2_000, .None))?
+    assert refusal(usual, 336, .Some(1_024)) == "accepted"
+    assert refusal(usual, 337, .Some(1_024)) == "337 endpoints need 1027 open files, three for each endpoint and 16 more, and this process may have 1024; raise the limit (ulimit -n 1027), or give at most 336 endpoints"
+    // The two timetables share a connection and its ledger.
+    let extreme = with_export(request(1, 60_000, .Some(10)))?
+    assert refusal(extreme, 1, .None) == "accepted"
+    assert refusal(extreme, 183, .None).contains("can leave 240008 calls unanswered at an endpoint")
 }
 
 test "the number of open files a process may have is read from the system's own table" {
@@ -216,10 +257,10 @@ test "what happens to a connection is told in the reference's words" {
     let why = refused.kind.message()
     let address = "192.0.2.7:2049"
     // Before the run (`prepare` in the reference's src/probing.rs).
-    assert sentence(.CannotConnect { why: refused.clone(), retry_in_ns: .None }, address, false) == .Some("cannot connect to 192.0.2.7:2049: $why; the endpoint starts as down")
+    assert sentence(.CannotConnect { why: .Connection { why: .Connect { cause: refused.clone() } }, retry_in_ns: .None }, address, false) == .Some("cannot connect to 192.0.2.7:2049: $why; the endpoint starts as down")
     assert sentence(.Connected, address, false) == .None
     // During the run (`reconnect_if_due` and `disconnect` in src/prober.rs).
-    assert sentence(.CannotConnect { why: refused.clone(), retry_in_ns: .Some(250 * MS) }, address, true) == .Some("cannot connect to 192.0.2.7:2049: $why; trying again in 250 ms")
+    assert sentence(.CannotConnect { why: .Connection { why: .Connect { cause: refused.clone() } }, retry_in_ns: .Some(250 * MS) }, address, true) == .Some("cannot connect to 192.0.2.7:2049: $why; trying again in 250 ms")
     assert sentence(.Connected, address, true) == .Some("connected")
     assert sentence(.Disconnected { why: .ServerClosed, retry_in_ns: .Some(5_000 * MS) }, address, true) == .Some("the server closed the connection; reconnecting in 5000 ms")
     // The reference has no endpoint that stays down.
@@ -229,12 +270,12 @@ test "what happens to a connection is told in the reference's words" {
 test "a probe is told about only when the server refused it, and a handshake never" {
     let answered = nfspulse.prober.Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome: .Answered { latency_ns: 1 } }
     let lost = nfspulse.prober.Sample { slot: 1, scheduled_ns: 0, sent_late: true, outcome: .Lost }
-    let why = nfspulse.prober.Refusal.Rejected { why: .ProgramUnavailable }
+    let why = nfspulse.prober.Refusal.Rejected { kind: .Null, why: .ProgramUnavailable }
     let refused = nfspulse.prober.Sample { slot: 2, scheduled_ns: 0, sent_late: false, outcome: .ErrorReply { why } }
     let xid: Option<nfspulse.rpc.Xid> = .Some(nfspulse.rpc.Xid { raw: 7 })
-    assert sentence(.Probe { sample: answered, xid }, "", true) == .None
-    assert sentence(.Probe { sample: lost, xid: .None }, "", true) == .None
-    assert sentence(.Probe { sample: refused, xid }, "", true) == .Some(why.message())
+    assert sentence(.Probe { kind: .Null, sample: answered, xid }, "", true) == .None
+    assert sentence(.Probe { kind: .Null, sample: lost, xid: .None }, "", true) == .None
+    assert sentence(.Probe { kind: .Null, sample: refused, xid }, "", true) == .Some(why.message())
     // What became of a handshake is in the summary, and nowhere else, as in the reference.
     for outcome in [nfspulse.handshake.Outcome.Answered { latency_ns: 1 }, nfspulse.handshake.Outcome.Lost, nfspulse.handshake.Outcome.Refused] {
         let sample = nfspulse.handshake.Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome }
@@ -246,7 +287,7 @@ test "the exit status says what kind of end a run had" {
     assert STATUS_OK == 0
     assert Failure.Unsupported { what: .Json }.status() == 1
     assert Failure.NoAddress { target: "x" }.status() == 1
-    assert Failure.TooFewDescriptors { endpoints: 1, need: 18, limit: 17 }.status() == 1
+    assert Failure.TooFewDescriptors { endpoints: 1, each: 2, need: 18, limit: 17 }.status() == 1
     // A failure of the probing loop has a status of its own: the monitor failed, and that
     // says nothing about the servers.
     assert Failure.Engine { failure: .NothingToWaitFor }.status() == 3
@@ -468,14 +509,18 @@ priv fn nothing_more(_outcome: Outcome) -> Option<str> {
 }
 
 /// What `arguments` ask for, as the program works it out before it starts its output.
-priv fn asked(arguments: Vec<str>) -> (Request, Vec<Endpoint>)
+///
+/// The credential is none: what the program makes of its own identity is tested with
+/// `nfspulse.identity`.
+priv fn asked(arguments: Vec<str>) -> Prepared
     needs { std.sys.Dns }
     fails { cli.Usage, NotYet, Failure }
 {
     let request = request_of(options(arguments)?, false)?
     let endpoints = resolve(request.targets, request.port)?
     check_limits(request, endpoints.len(), .Some(1_024))?
-    (request, endpoints)
+    let export = request.export_as(.None)
+    Prepared { request, export, endpoints }
 }
 
 /// Carries out the run that `arguments` ask for as the program does, with output streams that
@@ -484,11 +529,11 @@ priv fn run_here(arguments: Vec<str>) -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Stdio, std.sys.Signals, nfspulse.sockopt.UserTimeout }
     fails { cli.Usage, NotYet, Failure, std.sys.IoError }
 {
-    let (request, endpoints) = asked(arguments)?
+    let prepared = asked(arguments)?
     let signals = watch_signals()?
     let out = nfspulse.outbox.Outbox.direct(.Out)
     let notes = nfspulse.outbox.Outbox.direct(.Err)
-    let (status, shutdown) = probe_and_tell(request, endpoints, signals, mut out, mut notes, nothing_more)
+    let (status, shutdown) = probe_and_tell(prepared, signals, mut out, mut notes, nothing_more)
     let ended = end_output(move out, move notes, signals, status, shutdown)
     std.sys.Signals.close(move signals)?
     ended
@@ -901,12 +946,12 @@ test "a reader of standard error that has stopped reading does not hold up the p
         let words = refused_words()
         let began = std.sys.Clock.now()
 
-        let (request, endpoints) = asked(arguments)?
+        let prepared = asked(arguments)?
         let signals = watch_signals()?
         let out = nfspulse.outbox.Outbox.held(.Out, 1)
         let notes = nfspulse.outbox.Outbox.held(.Err, 2)
         let (unread, shutdown) = provide { Servers(2, 40, 10 * MS) } {
-            probe_and_tell(request, endpoints, signals, mut out, mut notes, nothing_more)
+            probe_and_tell(prepared, signals, mut out, mut notes, nothing_more)
         }
         let _ = try std.sys.Signals.close(move signals)
 
@@ -937,13 +982,13 @@ test "a reader of standard error that has stopped reading does not hold up the p
 test "a summary that finds no room is not dropped in silence: the run fails and says so" {
     provide { World } {
         std.sim.Env.advance_ns(1_000 * MS)
-        let (request, endpoints) = asked(["--count", "5", "--interval", "10", "192.0.2.3"])?
+        let prepared = asked(["--count", "5", "--interval", "10", "192.0.2.3"])?
         let signals = watch_signals()?
         let out = nfspulse.outbox.Outbox.held(.Out, 1)
         let notes = nfspulse.outbox.Outbox.held(.Err, 8)
         assert out.results("something that was never read")
         let (status, _) = provide { Servers(1, 5, 10 * MS) } {
-            probe_and_tell(request, endpoints, signals, mut out, mut notes, nothing_more)
+            probe_and_tell(prepared, signals, mut out, mut notes, nothing_more)
         }
         let _ = try std.sys.Signals.close(move signals)
 
@@ -1229,13 +1274,193 @@ priv fn told_of(arguments: Vec<str>) -> (u8, Shutdown)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Stdio, std.sys.Signals, nfspulse.sockopt.UserTimeout }
     fails { cli.Usage, NotYet, Failure, std.sys.IoError }
 {
-    let (request, endpoints) = asked(arguments)?
+    let prepared = asked(arguments)?
     let signals = watch_signals()?
     let out = nfspulse.outbox.Outbox.direct(.Out)
     let notes = nfspulse.outbox.Outbox.direct(.Err)
-    let told = probe_and_tell(request, endpoints, signals, mut out, mut notes, nothing_more)
+    let told = probe_and_tell(prepared, signals, mut out, mut notes, nothing_more)
     let _ = out.finish()
     let _ = notes.finish()
     std.sys.Signals.close(move signals)?
     told
+}
+
+// ---------------------------------------------------------------------------------------------
+// What ends a run with an export before it begins
+// ---------------------------------------------------------------------------------------------
+
+/// Endpoints at 192.0.2.1, 192.0.2.2 and so on.
+priv fn endpoints_at(count: u64) -> Vec<Endpoint> needs { std.sys.Dns } fails { Failure } {
+    let targets: Vec<str> = []
+    for last in 1..count + 1 { targets.push("192.0.2.$last") }
+    resolve(targets, 2049)?
+}
+
+/// That the endpoint could not be brought up, for this reason.
+priv fn cannot(endpoint: u64, why: nfspulse.endpoint.Unreachable) -> nfspulse.endpoint.Event {
+    nfspulse.endpoint.Event { endpoint, what: .CannotConnect { why: why.clone(), retry_in_ns: .None } }
+}
+
+priv fn mount_address() -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr.parse("192.0.2.1") ?? std.sys.Ipv4Addr.UNSPECIFIED, port: 20048 }
+}
+
+/// The server hands out no handle of this export to this client.
+priv fn refused_export() -> nfspulse.endpoint.Unreachable fails { nfspulse.mount.BadPath } {
+    .Handle { why: .Refused { path: nfspulse.mount.ExportPath.new("/data")?, status: nfspulse.mount.Status { raw: 13 }, source_port: .Ephemeral } }
+}
+
+/// Nobody answers on the port of the MOUNT service.
+priv fn no_mount_service() -> nfspulse.endpoint.Unreachable {
+    .Handle { why: .MountCall { address: mount_address(), why: .TimedOut { timeout_ns: 2_000 * MS }, source_port: .Ephemeral } }
+}
+
+/// Nobody answers on the NFS port.
+priv fn no_server() -> nfspulse.endpoint.Unreachable {
+    .Connection { why: .Connect { cause: std.sys.io(.TimedOut, "") } }
+}
+
+test "a server that answers and hands out no handle ends the run, and one that is out of reach does not" {
+    provide { std.sys.Dns.Memory } {
+        let endpoints = endpoints_at(3)?
+        // Out of reach, all three in their own way: that may pass.
+        assert hopeless(endpoints, [cannot(0, no_server()), cannot(1, no_mount_service()), nfspulse.endpoint.Event { endpoint: 2, what: .Connected }]).is_none()
+        assert hopeless(endpoints, []).is_none()
+        // One refusal is enough, whatever the others do.
+        let refusal = refused_export()?
+        let found = hopeless(endpoints, [nfspulse.endpoint.Event { endpoint: 0, what: .Connected }, cannot(1, no_server()), cannot(2, refusal)])
+        assert found == .Some(Failure.CannotStart { label: "192.0.2.3", address: "192.0.2.3:2049", why: refusal.clone() })
+        // Of several, the endpoint that was given first is named, not the one that answered first.
+        let several = hopeless(endpoints, [cannot(2, refusal), cannot(1, refusal)])
+        assert several == .Some(Failure.CannotStart { label: "192.0.2.2", address: "192.0.2.2:2049", why: refusal })
+        // A source port that the system does not give to this program will not be given later.
+        assert hopeless(endpoints, [cannot(0, .Connection { why: .Denied })]).is_some()
+    }
+}
+
+test "a --mount-port on which no endpoint hands out the handle ends the run, and one handle proves it right" {
+    provide { std.sys.Dns.Memory } {
+        let endpoints = endpoints_at(3)?
+        let given = request_of(options(["--count", "1", "--export", "/data", "--mount-port", "20049", "192.0.2.1"])?, false)?
+        let up = nfspulse.endpoint.Event { endpoint: 2, what: .Connected }
+
+        let wrong = try check_mount_port(given, endpoints, [cannot(1, no_mount_service()), cannot(0, no_mount_service()), cannot(2, no_server())])
+        assert wrong is .Err(.WrongMountPort { .. })
+        if wrong is .Err(failure) {
+            // The first endpoint whose NFS port answers is named, with advice.
+            assert failure.message().starts_with("192.0.2.1: ")
+            assert failure.message().contains("so --mount-port 20049 looks wrong and nothing was probed. 'rpcinfo -p SERVER' lists the port that mountd listens on")
+            assert failure.status() == 1
+        }
+        assert (try check_mount_port(given, endpoints, [cannot(0, no_mount_service()), cannot(1, no_mount_service()), up])) is .Ok(_)
+        // Servers that are out of reach say nothing about the port.
+        assert (try check_mount_port(given, endpoints, [cannot(0, no_server()), cannot(1, no_server()), cannot(2, no_server())])) is .Ok(_)
+
+        // Without the option there is no one port that could be wrong for all of them.
+        let asking = request_of(options(["--count", "1", "--export", "/data", "192.0.2.1"])?, false)?
+        assert (try check_mount_port(asking, endpoints, [cannot(0, no_mount_service())])) is .Ok(_)
+        // And without an export nobody asks for a handle.
+        let plain = request_of(options(["--count", "1", "192.0.2.1"])?, false)?
+        assert (try check_mount_port(plain, endpoints, [cannot(0, no_server())])) is .Ok(_)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Whole runs with an export
+// ---------------------------------------------------------------------------------------------
+
+/// How a whole run against simulated hosts at 192.0.2.1, 192.0.2.2 and so on ended.
+priv struct WholeRun {
+    status: u8
+    out: str
+    err: str
+    /// What each host was asked.
+    calls: Vec<Vec<nfspulse.host.Call>>
+    /// The source ports that were tried.
+    ports: Vec<u16>
+}
+
+/// Carries out the run that `arguments` ask for, as the program does it, against hosts that answer
+/// as `ways` says, on a machine with these source ports `free`.
+priv fn run_against(ways: [nfspulse.host.Ways], free: nfspulse.host.Free, arguments: Vec<str>) -> WholeRun
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Stdio, std.sys.Signals, nfspulse.sockopt.UserTimeout,
+        std.sim.NetCtrl, std.sim.ClockCtrl, std.sys.Stdio.CaptureControl,
+    }
+    fails { cli.Usage, NotYet, Failure, std.sys.IoError, std.Malformed }
+{
+    std.sim.Env.advance_ns(1_000 * MS)
+    let hosts = nfspulse.host.attended(ways)?
+    defer nfspulse.host.dismiss(move hosts)
+    let tried = nfspulse.host.no_ports()
+    defer std.sync.Shared.release_mutex(move tried)
+    let status = provide { nfspulse.host.Attended(hosts), nfspulse.host.SourcePorts(free, tried) } { run_here(arguments)? }
+    WholeRun { status, out: std.sys.Stdio.Capture.stdout_text()?, err: std.sys.Stdio.Capture.stderr_text()?, calls: nfspulse.host.calls_in(hosts), ports: nfspulse.host.ports_in(tried) }
+}
+
+priv fn asked_of(calls: [nfspulse.host.Call], procedure: nfspulse.rpc.Procedure) -> u64 {
+    let count = 0u64
+    for call in calls { if call.procedure == procedure { count += 1 } }
+    count
+}
+
+test "a run with an export has a row for GETATTR and a metadata layer, each probe counted under its own kind" {
+    let host = nfspulse.host.healthy(2 * MS)
+    host.getattr = nfspulse.host.Service { way: .Proper, delay_ns: 5 * MS }
+    let ended = provide { World } { run_against([host], .Every, ["--count", "20", "--interval", "10", "--timeout", "200", "--export", "/export", "192.0.2.1"])? }
+    assert ended.status == 0
+    assert ended.err == ""
+    assert ended.out.contains("  null            20       0       0       0     2.000     2.000     2.000     2.000       n/a     2.000\n")
+    assert ended.out.contains("  getattr         20       0       0       0     5.000     5.000     5.000     5.000       n/a     5.000\n")
+    assert ended.out.contains("   metadata 3.000\n")
+    assert asked_of(ended.calls[0], nfspulse.portmap.GETPORT) == 1
+    assert asked_of(ended.calls[0], nfspulse.mount.MNT) == 1
+    assert asked_of(ended.calls[0], nfspulse.mount.UMNT) == 1
+    assert asked_of(ended.calls[0], nfspulse.nfs3.NULL) == 20
+    assert asked_of(ended.calls[0], nfspulse.nfs3.GETATTR) == 20
+    // Without --reserved-port the system picks every source port.
+    assert ended.ports == []
+}
+
+test "a run with --reserved-port leaves from such ports towards NFS and MOUNT" {
+    let ended = provide { World } { run_against([nfspulse.host.healthy(MS)], .Every, ["--count", "3", "--interval", "10", "--export", "/export", "--reserved-port", "192.0.2.1"])? }
+    assert ended.status == 0
+    assert ended.ports == [1023u16, 1022]
+    assert asked_of(ended.calls[0], nfspulse.nfs3.GETATTR) == 3
+}
+
+test "an export that one server refuses ends the run before a probe is sent to any" {
+    let refusing = nfspulse.host.healthy(MS)
+    refusing.mnt = nfspulse.host.Service { way: .Word { value: 13 }, delay_ns: MS }
+    let ended = provide { World } { run_against([nfspulse.host.healthy(MS), refusing], .Every, ["--count", "20", "--interval", "10", "--export", "/export", "192.0.2.1", "192.0.2.2"])? }
+    assert ended.status == 1
+    assert ended.out == ""
+    assert ended.err.starts_with("nfspulse: 192.0.2.2: the server refused the export '/export': permission denied (MNT3ERR_ACCES)")
+    for calls in ended.calls { assert asked_of(calls, nfspulse.nfs3.NULL) == 0 }
+}
+
+test "a source port that this program may not use ends the run before anything is sent" {
+    let ended = provide { World } { run_against([nfspulse.host.healthy(MS)], .NotAllowed, ["--count", "20", "--interval", "10", "--reserved-port", "192.0.2.1"])? }
+    assert ended.status == 1
+    assert ended.out == ""
+    assert ended.err.contains("a source port below 1024 needs root or the CAP_NET_BIND_SERVICE capability")
+    assert ended.calls[0] == []
+}
+
+test "a --mount-port where nobody listens ends the run, and is told as what is wrong" {
+    let ended = provide { World } { run_against([nfspulse.host.healthy(MS)], .Every, ["--count", "20", "--interval", "10", "--export", "/export", "--mount-port", "20049", "192.0.2.1"])? }
+    assert ended.status == 1
+    assert ended.out == ""
+    assert ended.err.contains("so --mount-port 20049 looks wrong and nothing was probed.")
+    assert ended.calls[0] == []
+}
+
+test "a server that still lists the client after the handle was fetched is told about, and probed" {
+    let host = nfspulse.host.healthy(MS)
+    host.umnt = nfspulse.host.Service { way: .Unavailable, delay_ns: MS }
+    let ended = provide { World } { run_against([host], .Every, ["--count", "3", "--interval", "10", "--export", "/export", "192.0.2.1"])? }
+    assert ended.status == 0
+    assert ended.err.starts_with("192.0.2.1: ")
+    assert ended.err.contains("PROG_UNAVAIL")
+    assert asked_of(ended.calls[0], nfspulse.nfs3.GETATTR) == 3
 }

@@ -1,0 +1,645 @@
+/// Fetching the file handle of an export's root directory.
+///
+/// A GETATTR probe needs a file handle to ask about, and the MOUNT service is where a client
+/// gets its first one. That takes a short conversation with the server: ask the port mapper
+/// where the MOUNT service listens, unless the user has said so, ask the MOUNT service for the
+/// handle with MNT, and take the client off the server's mount list again with UMNT.
+///
+/// The reference holds this conversation with blocking calls, one endpoint after another
+/// before the run, and in the endpoint's own thread during it (`src/root_handle.rs`,
+/// `src/rpc_client.rs`). Here a `Fetcher` is a state machine that never waits, and the
+/// endpoint it belongs to turns it (`nfspulse.endpoint`), so all endpoints fetch at the same
+/// time and none holds up another's probes:
+///
+/// | Step | What goes out | What ends it |
+/// | --- | --- | --- |
+/// | ask the port mapper | a connection to port 111, then GETPORT | the port |
+/// | ask for the handle | a connection to the MOUNT service, then MNT | the handle |
+/// | take the client off the list | UMNT on the same connection | an empty reply |
+///
+/// Every connection and every call may take as long as a probe may. One turn of the reactor
+/// does at most one thing of this for an endpoint: it starts or ends a connection, sends one
+/// call, or reads once.
+///
+/// The handle is fetched once. It is kept when the connection to the NFS port is lost, because
+/// a server hands out the same handle for the same directory every time.
+///
+/// Nothing here is timed. None of it counts in any figure that the program reports.
+namespace nfspulse.root_handle
+
+/// How to find the port of the MOUNT service.
+@derive(Copy, Eq, Show)
+pub enum MountPort {
+    /// The service listens on this port. The user said so with `--mount-port`.
+    Fixed { port: u16 }
+    /// Ask the server's port mapper, which listens on this port. On a real server that is
+    /// always `nfspulse.portmap.PORT`. The tests run a port mapper of their own on another.
+    AskPortMapper { port: u16 }
+}
+
+/// What to fetch and how. It is the same for every endpoint of a run.
+@derive(Eq, Show)
+pub struct Export {
+    /// The export whose root directory the GETATTR probes read.
+    path: nfspulse.mount.ExportPath
+    mount_port: MountPort
+    /// The credential to present. The MOUNT service does not accept AUTH_NONE, so this is an
+    /// AUTH_SYS credential.
+    credential: nfspulse.rpc.Credential
+    /// The kind of local port to call the MOUNT service from. The port mapper answers anyone,
+    /// so an ordinary one does for that even when the MOUNT service insists on a reserved one.
+    source_port: nfspulse.connection.SourcePort
+}
+
+/// Why a call brought back no results.
+@derive(Eq, Show)
+pub enum CallFailure {
+    /// The socket reported an error.
+    Failed { cause: std.sys.IoError }
+    /// No reply arrived in time.
+    TimedOut { timeout_ns: u64 }
+    /// The server closed the connection before replying.
+    Closed
+    /// What the server sent cannot be taken apart into records.
+    Oversized { cause: nfspulse.rpc.RecordTooLarge }
+    /// The server sent something that is no reply.
+    Malformed { cause: nfspulse.rpc.Malformed }
+    /// The server understood the call and refused to execute it.
+    Rejected { why: nfspulse.rpc.Rejection }
+}
+
+/// The failure in the words of the reference.
+pub fn CallFailure.message(f: CallFailure) -> str {
+    match f {
+        .Failed { cause } => "the connection failed: ${cause.kind.message()}",
+        .TimedOut { timeout_ns } => "no reply within ${timeout_ns / 1_000_000} ms; the server may be down, or a firewall may be dropping the traffic",
+        .Closed => "the server closed the connection without replying; it may not accept requests from this client",
+        .Oversized { cause } => cause.message(),
+        .Malformed { cause } => cause.message(),
+        .Rejected { why } => why.message(),
+    }
+}
+
+/// True if the server gave no answer, so that asking again later may bring one.
+priv fn CallFailure.is_silence(f: CallFailure) -> bool {
+    match f {
+        .Failed { .. } => true,
+        .TimedOut { .. } => true,
+        .Closed => true,
+        _ => false,
+    }
+}
+
+/// Why the file handle of an export's root could not be fetched. `address` is that of the
+/// service that was asked.
+@derive(Eq, Show)
+pub enum Unavailable {
+    /// The port mapper does not accept connections.
+    PortMapperUnreachable { address: std.sys.SocketAddr, why: nfspulse.connection.Failure }
+    /// The port mapper did not answer the question for the MOUNT port.
+    PortMapperCall { address: std.sys.SocketAddr, why: CallFailure }
+    /// The port mapper's answer was not what the protocol describes.
+    PortMapperReply { address: std.sys.SocketAddr, why: nfspulse.portmap.Malformed }
+    /// The port mapper has no MOUNT version 3 service over TCP on record.
+    NotRegistered { address: std.sys.SocketAddr }
+    /// The MOUNT service does not accept connections.
+    MountUnreachable { address: std.sys.SocketAddr, why: nfspulse.connection.Failure }
+    /// The MOUNT service did not answer the request for the file handle.
+    MountCall { address: std.sys.SocketAddr, why: CallFailure, source_port: nfspulse.connection.SourcePort }
+    /// The MOUNT service's answer was not what the protocol describes.
+    MountReply { address: std.sys.SocketAddr, why: nfspulse.mount.Malformed }
+    /// The MOUNT service refused to hand out the file handle.
+    Refused { path: nfspulse.mount.ExportPath, status: nfspulse.mount.Status, source_port: nfspulse.connection.SourcePort }
+}
+
+/// True if the port mapper or the MOUNT service could not be asked at all: it was out of
+/// reach, or it gave no answer. Such a failure says nothing about the export or the options,
+/// and asking again later may succeed.
+///
+/// In every other case a server answered, and would give the same answer again, or the cause is
+/// on this machine.
+pub fn Unavailable.is_out_of_reach(u: Unavailable) -> bool {
+    match u {
+        .PortMapperUnreachable { why, .. } => !why.is_local(),
+        .MountUnreachable { why, .. } => !why.is_local(),
+        .PortMapperCall { why, .. } => why.is_silence(),
+        .MountCall { why, .. } => why.is_silence(),
+        .PortMapperReply { .. } => false,
+        .NotRegistered { .. } => false,
+        .MountReply { .. } => false,
+        .Refused { .. } => false,
+    }
+}
+
+/// Advice for a refusal that may be about who is asking. Servers refuse a client that is not
+/// on the export's list in the same way as one that calls from a port of 1024 or above, so the
+/// advice depends on which of the two can still be the cause.
+priv fn access_advice(source_port: nfspulse.connection.SourcePort) -> str {
+    match source_port {
+        .Ephemeral => "The export may require a reserved source port: run nfspulse as root with --reserved-port. If that changes nothing, check that the export's client list includes this host",
+        .Reserved => "Check that the export's client list includes this host",
+    }
+}
+
+/// The failure in the words of the reference.
+pub fn Unavailable.message(u: Unavailable) -> str {
+    match u {
+        .PortMapperUnreachable { address, why } => "${why.message(nfspulse.connection.address_text(address))}. That is the port mapper, which nfspulse asks for the port of the MOUNT service. If it cannot be reached, give the port with --mount-port",
+        .PortMapperCall { address, why } => "the port mapper at ${nfspulse.connection.address_text(address)} did not say where the MOUNT service listens: ${why.message()}. Give the port with --mount-port; servers often need that for an IPv6 address",
+        .PortMapperReply { address, why } => "${why.message()}, from ${nfspulse.connection.address_text(address)}. Give the port of the MOUNT service with --mount-port",
+        .NotRegistered { address } => "the port mapper at ${nfspulse.connection.address_text(address)} knows of no MOUNT version 3 service over TCP. Check that the server offers NFS version 3, or give the port with --mount-port",
+        .MountUnreachable { address, why } => "${why.message(nfspulse.connection.address_text(address))}. That is the MOUNT service, which hands out the export's file handle. Check the port given with --mount-port, if any, and firewalls on the way",
+        .MountCall { address, why, source_port } => {
+            let advice = match why {
+                .Rejected { why: rejection } => if rejection.may_need_reserved_port() { ". ${access_advice(source_port)}" } else { "" },
+                _ => "",
+            }
+            "the MOUNT service at ${nfspulse.connection.address_text(address)} did not hand out the export's file handle: ${why.message()}$advice"
+        },
+        .MountReply { address, why } => "${why.message()}, from ${nfspulse.connection.address_text(address)}",
+        .Refused { path, status, source_port } => {
+            let advice = if status.is_access_error() {
+                access_advice(source_port)
+            } else {
+                "Check the path given with --export against the server's exports, which 'showmount -e SERVER' lists"
+            }
+            "the server refused the export '${path.text()}': ${status.message()}. $advice"
+        },
+    }
+}
+
+/// Why the client may still be on the server's mount list. The handle is good all the same: the
+/// list is a courtesy to administrators and plays no part in access control. A failure here
+/// costs a stale line in `showmount -a` and nothing else.
+@derive(Eq, Show)
+pub enum StillListed {
+    /// The UMNT call brought back no results.
+    Call { why: CallFailure }
+    /// The reply to UMNT was not what the protocol describes.
+    Reply { why: nfspulse.mount.Malformed }
+}
+
+/// The failure in the words of the reference.
+pub fn StillListed.message(s: StillListed) -> str {
+    let why = match s {
+        .Call { why } => why.message(),
+        .Reply { why } => why.message(),
+    }
+    "could not take this client off the server's mount list again: $why; the stale entry is harmless"
+}
+
+/// A fetched handle.
+@derive(Eq, Show)
+pub struct Fetched {
+    handle: nfspulse.nfs3.FileHandle
+    /// Set if the client may still be on the server's mount list.
+    still_listed: Option<StillListed>
+}
+
+/// What a step of the fetch came to.
+@derive(Eq, Show)
+pub enum Progress {
+    /// Nothing was to be done yet.
+    Nothing
+    /// Something was done, and the fetch goes on.
+    Something
+    /// The fetch is over, with a handle.
+    Done { fetched: Fetched }
+    /// The fetch is over, without one.
+    Failed { why: Unavailable }
+}
+
+/// Which service is being asked, and for what.
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// The fetch is not under way.
+    Idle
+    PortMapper
+    Mount
+    Unmount
+}
+
+/// The connection to the service that is being asked.
+priv enum Line {
+    /// There is none, and one is to be opened at once.
+    Closed
+    /// An attempt to connect.
+    Connecting { fd: std.os.Fd }
+    /// A call was sent.
+    Calling { fd: std.os.Fd }
+}
+
+/// Most bytes taken from a socket in one read.
+priv const READ_MAX: u64 = 16384
+
+pub struct Fetcher {
+    priv export: Export
+    /// Any port of the server. The fetch goes to others.
+    priv server: std.sys.SocketAddr
+    /// The time that each connection and each call may take.
+    priv timeout_ns: u64
+    priv step: Step
+    priv line: Line
+    /// When the attempt to connect is given up, or the call.
+    priv give_up_ns: u64
+    /// The service being asked.
+    priv asked: std.sys.SocketAddr
+    /// The source port of the last connection to the MOUNT service, if it was a reserved one.
+    priv latest_port: Option<u16>
+    /// The handle, between the reply to MNT and the end of UMNT.
+    priv handle: Option<nfspulse.nfs3.FileHandle>
+    /// The XID of the call that was sent last. Every conversation has a connection of its own,
+    /// so these never meet those of the probes.
+    priv xid: nfspulse.rpc.Xid
+    priv request: std.bytes.Bytes
+    priv assembler: nfspulse.rpc.Assembler
+}
+
+/// A fetcher for the root of `export` at the server whose NFS port is `server`. Its calls count
+/// their XIDs up from `first_xid`.
+pub fn Fetcher.new(move export: Export, server: std.sys.SocketAddr, timeout_ns: u64, first_xid: u32) -> Fetcher {
+    Fetcher {
+        export,
+        server,
+        timeout_ns,
+        step: .Idle,
+        line: .Closed,
+        give_up_ns: 0,
+        asked: server,
+        latest_port: .None,
+        handle: .None,
+        xid: nfspulse.rpc.Xid { raw: first_xid },
+        request: std.bytes.Bytes.new(),
+        assembler: nfspulse.rpc.Assembler.new(),
+    }
+}
+
+/// What is being fetched.
+pub fn Fetcher.export(f: Fetcher) -> Export {
+    f.export.clone()
+}
+
+pub fn Fetcher.step(f: Fetcher) -> Step {
+    f.step
+}
+
+/// `server` with another port. An IPv6 link-local address is of no use without its scope, so
+/// that is kept.
+pub fn at_port(server: std.sys.SocketAddr, port: u16) -> std.sys.SocketAddr {
+    match server {
+        .V4 { ip, .. } => .V4 { ip, port },
+        .V6 { ip, scope_id, .. } => .V6 { ip, port, scope_id },
+    }
+}
+
+/// Starts the conversation. Nothing is sent yet: the next `work` opens the first connection.
+pub fn Fetcher.begin(mut f: Fetcher)
+    requires f.step() == .Idle
+{
+    match f.export.mount_port {
+        .Fixed { port } => f.ask(.Mount, port),
+        .AskPortMapper { port } => f.ask(.PortMapper, port),
+    }
+}
+
+/// The next question goes to the service on `port`.
+priv fn Fetcher.ask(mut f: Fetcher, step: Step, port: u16) {
+    f.step = step
+    f.asked = at_port(f.server, port)
+}
+
+/// The moment at which the fetch has something to do without its socket becoming ready. It is
+/// zero, which is to say at once, when a connection is to be opened. `None` when no fetch is
+/// under way.
+pub fn Fetcher.wake_ns(f: Fetcher) -> Option<u64> {
+    if f.step == .Idle { return .None }
+    match f.line {
+        .Closed => .Some(0),
+        _ => .Some(f.give_up_ns),
+    }
+}
+
+/// Closes the connection, if there is one. `generation` counts the sockets that the owner's
+/// poller token has named, and moves on with every one that is closed.
+priv fn Fetcher.hang_up(mut f: Fetcher, mut poller: std.sys.Poller, mut generation: u32) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace(mut f.line, Line.Closed)
+    f.assembler.reset()
+    match move old {
+        .Closed => {},
+        .Connecting { fd } => shut(mut poller, move fd, mut generation),
+        .Calling { fd } => shut(mut poller, move fd, mut generation),
+    }
+}
+
+priv fn shut(mut poller: std.sys.Poller, move fd: std.os.Fd, mut generation: u32) needs { std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+    generation = nfspulse.endpoint.next_generation(generation)
+}
+
+/// Takes `line` as the connection, in the place of none.
+priv fn Fetcher.hold(mut f: Fetcher, move line: Line) needs { std.sys.Net } {
+    let old = std.mem.replace(mut f.line, move line)
+    match move old {
+        .Closed => {},
+        .Connecting { fd } => std.sys.Net.close_quiet(move fd),
+        .Calling { fd } => std.sys.Net.close_quiet(move fd),
+    }
+}
+
+/// Ends the fetch before it is over, and closes its connection.
+pub fn Fetcher.stop(mut f: Fetcher, mut poller: std.sys.Poller, mut generation: u32) needs { std.sys.Net, std.sys.Poll } {
+    f.hang_up(mut poller, mut generation)
+    f.step = .Idle
+    f.handle = .None
+}
+
+/// Closes whatever socket the fetch still has. The run is over.
+pub fn Fetcher.close(move f: Fetcher) needs { std.sys.Net } {
+    let Fetcher { line, .. } = move f
+    match move line {
+        .Closed => {},
+        .Connecting { fd } => std.sys.Net.close_quiet(move fd),
+        .Calling { fd } => std.sys.Net.close_quiet(move fd),
+    }
+}
+
+/// The fetch is over, with the handle.
+priv fn Fetcher.finish(mut f: Fetcher, mut poller: std.sys.Poller, mut generation: u32, move still_listed: Option<StillListed>) -> Progress
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let handle = std.mem.replace(mut f.handle, .None)
+    f.stop(mut poller, mut generation)
+    match move handle {
+        .Some(handle) => .Done { fetched: Fetched { handle, still_listed } },
+        // UMNT is only sent with a handle in hand.
+        .None => .Nothing,
+    }
+}
+
+/// The service that is being asked cannot be reached.
+priv fn Fetcher.unreachable(mut f: Fetcher, mut poller: std.sys.Poller, mut generation: u32, move why: nfspulse.connection.Failure) -> Progress
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let address = f.asked
+    let step = f.step
+    f.stop(mut poller, mut generation)
+    match step {
+        .PortMapper => .Failed { why: .PortMapperUnreachable { address, why } },
+        // UMNT goes out on a connection that is there.
+        _ => .Failed { why: .MountUnreachable { address, why } },
+    }
+}
+
+/// The call that was sent brought back no results.
+priv fn Fetcher.call_failed(mut f: Fetcher, mut poller: std.sys.Poller, mut generation: u32, move why: CallFailure) -> Progress
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let address = f.asked
+    let step = f.step
+    if step == .Unmount { return f.finish(mut poller, mut generation, .Some(StillListed.Call { why })) }
+    f.stop(mut poller, mut generation)
+    match step {
+        .PortMapper => .Failed { why: .PortMapperCall { address, why } },
+        _ => .Failed { why: .MountCall { address, why, source_port: f.export.source_port } },
+    }
+}
+
+/// What the fetch does in one turn without waiting: opens the connection that is to be opened,
+/// or gives up what has taken as long as it may.
+///
+/// `token` is the poller's name for the socket. Its owner makes it from `generation`.
+pub fn Fetcher.work(mut f: Fetcher, mut poller: std.sys.Poller, mut ports: nfspulse.connection.Ports, token: std.sys.Token, mut generation: u32) -> Progress
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
+{
+    let .Some(at_ns) = f.wake_ns() else { return .Nothing }
+    if at_ns == 0 { return f.dial(mut poller, mut ports, token, mut generation) }
+    if std.sys.Clock.now() < at_ns { return .Nothing }
+    match f.line {
+        .Connecting { .. } => f.unreachable(mut poller, mut generation, .Connect { cause: std.sys.io(.TimedOut, "") }),
+        _ => f.call_failed(mut poller, mut generation, .TimedOut { timeout_ns: f.timeout_ns }),
+    }
+}
+
+priv fn Fetcher.dial(mut f: Fetcher, mut poller: std.sys.Poller, mut ports: nfspulse.connection.Ports, token: std.sys.Token, mut generation: u32) -> Progress
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
+{
+    let source_port: nfspulse.connection.SourcePort = if f.step == .PortMapper { .Ephemeral } else { f.export.source_port }
+    match try nfspulse.connection.start(mut ports, f.asked, source_port, f.latest_port, f.timeout_ns) {
+        .Err(why) => f.unreachable(mut poller, mut generation, move why),
+        .Ok(started) => match move started {
+            // The turn has tried all the source ports it may.
+            .NotYet => .Nothing,
+            .Connected { fd, source_port } => {
+                if source_port.is_some() { f.latest_port = source_port }
+                f.connected(mut poller, move fd, token, true, mut generation)
+            },
+            .InProgress { fd, source_port } => {
+                if source_port.is_some() { f.latest_port = source_port }
+                match try std.sys.Poll.register_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Writable)) {
+                    .Ok(_) => {
+                        f.give_up_ns = std.sys.Clock.now() + f.timeout_ns
+                        f.hold(.Connecting { fd })
+                        .Something
+                    },
+                    .Err(cause) => {
+                        shut(mut poller, move fd, mut generation)
+                        f.unreachable(mut poller, mut generation, .Socket { cause })
+                    },
+                }
+            },
+        },
+    }
+}
+
+/// The connection is there: from here on the socket is watched for replies, and the first call
+/// goes out on it. `new` says that the poller does not know the socket yet.
+priv fn Fetcher.connected(mut f: Fetcher, mut poller: std.sys.Poller, move fd: std.os.Fd, token: std.sys.Token, new: bool, mut generation: u32) -> Progress
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let watched: Result<(), std.sys.IoError> = if new {
+        try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            std.sys.Poll.register_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Readable))?
+        }
+    } else {
+        try std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Readable))
+    }
+    match move watched {
+        .Ok(_) => {
+            f.hold(.Calling { fd })
+            f.send(mut poller, mut generation)
+        },
+        .Err(cause) => {
+            shut(mut poller, move fd, mut generation)
+            f.unreachable(mut poller, mut generation, .Socket { cause })
+        },
+    }
+}
+
+/// Sends the call of the present step on the connection.
+priv fn Fetcher.send(mut f: Fetcher, mut poller: std.sys.Poller, mut generation: u32) -> Progress
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    f.xid = nfspulse.rpc.Xid { raw: f.xid.raw.wrapping_add(1) }
+    let arguments = std.bytes.Bytes.new()
+    f.request.clear()
+    match f.step {
+        .PortMapper => {
+            nfspulse.portmap.put_getport_arguments(mut arguments, nfspulse.mount.PROGRAM, nfspulse.mount.VERSION)
+            nfspulse.rpc.encode_call(mut f.request, f.xid, nfspulse.portmap.GETPORT, .None, arguments.view_of())
+        },
+        .Mount => {
+            nfspulse.mount.put_path_argument(mut arguments, f.export.path)
+            nfspulse.rpc.encode_call(mut f.request, f.xid, nfspulse.mount.MNT, f.export.credential, arguments.view_of())
+        },
+        .Unmount => {
+            nfspulse.mount.put_path_argument(mut arguments, f.export.path)
+            nfspulse.rpc.encode_call(mut f.request, f.xid, nfspulse.mount.UMNT, f.export.credential, arguments.view_of())
+        },
+        .Idle => return .Nothing,
+    }
+    f.give_up_ns = std.sys.Clock.now() + f.timeout_ns
+    let written: Result<u64, std.sys.IoError> = match f.line {
+        .Calling { fd } => try std.sys.Net.send_from(fd, f.request, 0),
+        _ => return .Nothing,
+    }
+    // A call is under 2 KiB and nothing else is on its way on this connection, so the socket
+    // takes all of it, unless the connection is broken.
+    match move written {
+        .Ok(count) => if count != f.request.len() {
+            return f.call_failed(mut poller, mut generation, .Failed { cause: std.sys.io(.WouldBlock, "") })
+        },
+        .Err(cause) => return f.call_failed(mut poller, mut generation, .Failed { cause }),
+    }
+    .Something
+}
+
+/// The poller reported the fetch's socket ready.
+pub fn Fetcher.ready(mut f: Fetcher, mut poller: std.sys.Poller, token: std.sys.Token, mut generation: u32) -> Progress
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    match f.line {
+        .Closed => .Nothing,
+        .Connecting { .. } => f.finish_dial(mut poller, token, mut generation),
+        .Calling { .. } => f.receive(mut poller, mut generation),
+    }
+}
+
+/// The attempt to connect has ended, one way or the other.
+priv fn Fetcher.finish_dial(mut f: Fetcher, mut poller: std.sys.Poller, token: std.sys.Token, mut generation: u32) -> Progress
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let old = std.mem.replace(mut f.line, Line.Closed)
+    match move old {
+        .Connecting { fd } => match try std.sys.Net.connect_finish(fd) {
+            .Ok(_) => f.connected(mut poller, move fd, token, false, mut generation),
+            .Err(cause) => {
+                shut(mut poller, move fd, mut generation)
+                f.unreachable(mut poller, mut generation, .Connect { cause })
+            },
+        },
+        other => {
+            f.hold(move other)
+            .Nothing
+        },
+    }
+}
+
+/// Reads once, and goes on with the reply to the call if that has arrived in full.
+priv fn Fetcher.receive(mut f: Fetcher, mut poller: std.sys.Poller, mut generation: u32) -> Progress
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let received: Result<u64, std.sys.IoError> = match f.line {
+        .Calling { fd } => try f.assembler.receive(fd, READ_MAX),
+        _ => return .Nothing,
+    }
+    match move received {
+        .Ok(count) => if count == 0 { return f.call_failed(mut poller, mut generation, .Closed) },
+        // Nothing to read after all, or a signal interrupted the read.
+        .Err(cause) => {
+            if cause.kind is .WouldBlock || cause.is_interrupted() { return .Nothing }
+            return f.call_failed(mut poller, mut generation, .Failed { cause })
+        },
+    }
+    loop {
+        let next = try f.assembler.next()
+        let record = match next {
+            .Ok(found) => found,
+            .Err(cause) => return f.call_failed(mut poller, mut generation, .Oversized { cause }),
+        }
+        let .Some(bytes) = record else { return .Something }
+        let reply = match try nfspulse.rpc.decode_reply(bytes) {
+            .Ok(reply) => reply,
+            .Err(cause) => return f.call_failed(mut poller, mut generation, .Malformed { cause }),
+        }
+        // A reply with another XID answers no call of this connection that is still waited for.
+        if reply.xid != f.xid { continue }
+        return match reply.verdict {
+            .Refused { why } => f.call_failed(mut poller, mut generation, .Rejected { why }),
+            .Executed { results } => match f.step {
+                .PortMapper => f.port_named(mut poller, mut generation, try nfspulse.portmap.getport_result(results)),
+                .Mount => f.mount_answered(mut poller, mut generation, try nfspulse.mount.mnt_result(results)),
+                .Unmount => f.unmount_answered(mut poller, mut generation, try nfspulse.mount.check_umnt_result(results)),
+                .Idle => .Nothing,
+            },
+        }
+    }
+}
+
+/// The port mapper has answered.
+priv fn Fetcher.port_named(mut f: Fetcher, mut poller: std.sys.Poller, mut generation: u32, answer: Result<Option<u16>, nfspulse.portmap.Malformed>) -> Progress
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let address = f.asked
+    let named: Option<u16> = match answer {
+        .Ok(port) => port,
+        .Err(why) => {
+            f.stop(mut poller, mut generation)
+            return .Failed { why: .PortMapperReply { address, why } }
+        },
+    }
+    let .Some(port) = named else {
+        f.stop(mut poller, mut generation)
+        return .Failed { why: .NotRegistered { address } }
+    }
+    // The next turn opens the connection to the MOUNT service.
+    f.hang_up(mut poller, mut generation)
+    f.ask(.Mount, port)
+    .Something
+}
+
+/// The MOUNT service has answered MNT.
+priv fn Fetcher.mount_answered(mut f: Fetcher, mut poller: std.sys.Poller, mut generation: u32, move answer: Result<nfspulse.mount.Granted, nfspulse.mount.Malformed>) -> Progress
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let address = f.asked
+    match move answer {
+        .Err(why) => {
+            f.stop(mut poller, mut generation)
+            .Failed { why: .MountReply { address, why } }
+        },
+        .Ok(granted) => match move granted {
+            .Refused { status } => {
+                f.stop(mut poller, mut generation)
+                .Failed { why: .Refused { path: f.export.path.clone(), status, source_port: f.export.source_port } }
+            },
+            .Handle { handle } => {
+                f.handle = .Some(handle)
+                f.step = .Unmount
+                f.send(mut poller, mut generation)
+            },
+        },
+    }
+}
+
+/// The MOUNT service has answered UMNT.
+priv fn Fetcher.unmount_answered(mut f: Fetcher, mut poller: std.sys.Poller, mut generation: u32, answer: Result<(), nfspulse.mount.Malformed>) -> Progress
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let still_listed: Option<StillListed> = match answer {
+        .Ok(_) => .None,
+        .Err(why) => .Some(StillListed.Reply { why }),
+    }
+    f.finish(mut poller, mut generation, move still_listed)
+}

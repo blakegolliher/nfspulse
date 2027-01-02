@@ -469,56 +469,126 @@ test "the reference's milliseconds, cases 275 to 299" {
 }
 
 test "the reference's layers" {
-    assert layers_of(.None, .None) == Layers { network: .None, rpc: .None }
-    assert layers_of(.Some(300000), .None) == Layers { network: .Some(300000), rpc: .None }
-    assert layers_of(.None, .Some(700000)) == Layers { network: .None, rpc: .None }
-    assert layers_of(.Some(300000), .Some(700000)) == Layers { network: .Some(300000), rpc: .Some(400000) }
-    assert layers_of(.Some(700000), .Some(300000)) == Layers { network: .Some(300000), rpc: .Some(0) }
-    assert layers_of(.Some(500000), .Some(500000)) == Layers { network: .Some(500000), rpc: .Some(0) }
-    assert layers_of(.Some(0), .Some(0)) == Layers { network: .Some(0), rpc: .Some(0) }
-    assert layers_of(.Some(2717040), .Some(2439790)) == Layers { network: .Some(2439790), rpc: .Some(0) }
-    assert layers_of(.Some(573600), .Some(1446363)) == Layers { network: .Some(573600), rpc: .Some(872763) }
-    assert layers_of(.Some(3741702), .Some(2277832)) == Layers { network: .Some(2277832), rpc: .Some(0) }
-    assert layers_of(.Some(4323573), .Some(3876340)) == Layers { network: .Some(3876340), rpc: .Some(0) }
-    assert layers_of(.Some(1285481), .Some(1867511)) == Layers { network: .Some(1285481), rpc: .Some(582030) }
-    assert layers_of(.None, .Some(1696714)) == Layers { network: .None, rpc: .None }
-    assert layers_of(.Some(3961406), .Some(4369072)) == Layers { network: .Some(3961406), rpc: .Some(407666) }
-    assert layers_of(.Some(735363), .Some(2835507)) == Layers { network: .Some(735363), rpc: .Some(2100144) }
-    assert layers_of(.Some(4436868), .None) == Layers { network: .Some(4436868), rpc: .None }
-    assert layers_of(.Some(3141943), .Some(2169300)) == Layers { network: .Some(2169300), rpc: .Some(0) }
-    assert layers_of(.Some(1729514), .Some(4599210)) == Layers { network: .Some(1729514), rpc: .Some(2869696) }
-    assert layers_of(.Some(3523701), .Some(4922658)) == Layers { network: .Some(3523701), rpc: .Some(1398957) }
-    assert layers_of(.Some(2126913), .Some(1779320)) == Layers { network: .Some(1779320), rpc: .Some(0) }
-    assert layers_of(.Some(2965329), .Some(1628351)) == Layers { network: .Some(1628351), rpc: .Some(0) }
-    assert layers_of(.Some(4856802), .Some(4237750)) == Layers { network: .Some(4237750), rpc: .Some(0) }
-    assert layers_of(.Some(208099), .Some(1846307)) == Layers { network: .Some(208099), rpc: .Some(1638208) }
-    assert layers_of(.Some(3284404), .None) == Layers { network: .Some(3284404), rpc: .None }
-    assert layers_of(.Some(1815299), .Some(4861353)) == Layers { network: .Some(1815299), rpc: .Some(3046054) }
-    assert layers_of(.None, .Some(2337750)) == Layers { network: .None, rpc: .None }
-    assert layers_of(.Some(2576992), .Some(2532480)) == Layers { network: .Some(2532480), rpc: .Some(0) }
-    assert layers_of(.Some(1872439), .None) == Layers { network: .Some(1872439), rpc: .None }
-    assert layers_of(.None, .Some(3470831)) == Layers { network: .None, rpc: .None }
-    assert layers_of(.Some(1540441), .Some(684404)) == Layers { network: .Some(684404), rpc: .Some(0) }
-    assert layers_of(.Some(3053470), .Some(4078491)) == Layers { network: .Some(3053470), rpc: .Some(1025021) }
-    assert layers_of(.Some(4180473), .None) == Layers { network: .Some(4180473), rpc: .None }
-    assert layers_of(.Some(1248282), .Some(4747424)) == Layers { network: .Some(1248282), rpc: .Some(3499142) }
-    assert layers_of(.Some(158214), .Some(113255)) == Layers { network: .Some(113255), rpc: .Some(0) }
-    assert layers_of(.Some(4899195), .Some(2898958)) == Layers { network: .Some(2898958), rpc: .Some(0) }
-    assert layers_of(.Some(2642197), .Some(2704290)) == Layers { network: .Some(2642197), rpc: .Some(62093) }
-    assert layers_of(.Some(1326648), .Some(655104)) == Layers { network: .Some(655104), rpc: .Some(0) }
-    assert layers_of(.Some(4925134), .Some(4417043)) == Layers { network: .Some(4417043), rpc: .Some(0) }
-    assert layers_of(.Some(2509938), .Some(3149515)) == Layers { network: .Some(2509938), rpc: .Some(639577) }
-    assert layers_of(.Some(1377440), .Some(4132572)) == Layers { network: .Some(1377440), rpc: .Some(2755132) }
-    assert layers_of(.Some(2514135), .Some(3917301)) == Layers { network: .Some(2514135), rpc: .Some(1403166) }
-    assert layers_of(.Some(2045048), .Some(211139)) == Layers { network: .Some(211139), rpc: .Some(0) }
-    assert layers_of(.Some(1636429), .Some(3045063)) == Layers { network: .Some(1636429), rpc: .Some(1408634) }
-    assert layers_of(.Some(3849350), .Some(830262)) == Layers { network: .Some(830262), rpc: .Some(0) }
-    assert layers_of(.Some(441843), .Some(329667)) == Layers { network: .Some(329667), rpc: .Some(0) }
-    assert layers_of(.Some(2568169), .Some(2188130)) == Layers { network: .Some(2188130), rpc: .Some(0) }
-    assert layers_of(.Some(3931468), .Some(3982287)) == Layers { network: .Some(3931468), rpc: .Some(50819) }
-    assert layers_of(.Some(3345439), .None) == Layers { network: .Some(3345439), rpc: .None }
-    assert layers_of(.Some(2486857), .Some(3563181)) == Layers { network: .Some(2486857), rpc: .Some(1076324) }
-    assert layers_of(.None, .Some(1284144)) == Layers { network: .None, rpc: .None }
+    assert nfspulse.layers.layers_of(.None, .None, .None) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(300000), .None, .None) == nfspulse.layers.Layers { network: .Some(300000), rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.None, .Some(700000), .None) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.None, .None, .Some(900000)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(300000), .Some(700000), .None) == nfspulse.layers.Layers { network: .Some(300000), rpc: .Some(400000), metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(700000), .Some(300000), .None) == nfspulse.layers.Layers { network: .Some(300000), rpc: .Some(0), metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(500000), .Some(500000), .None) == nfspulse.layers.Layers { network: .Some(500000), rpc: .Some(0), metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(0), .Some(0), .Some(0)) == nfspulse.layers.Layers { network: .Some(0), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(300000), .Some(700000), .Some(900000)) == nfspulse.layers.Layers { network: .Some(300000), rpc: .Some(400000), metadata: .Some(200000) }
+    assert nfspulse.layers.layers_of(.Some(900000), .Some(700000), .Some(300000)) == nfspulse.layers.Layers { network: .Some(300000), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(300000), .Some(900000), .Some(700000)) == nfspulse.layers.Layers { network: .Some(300000), rpc: .Some(400000), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(700000), .Some(300000), .Some(900000)) == nfspulse.layers.Layers { network: .Some(300000), rpc: .Some(0), metadata: .Some(600000) }
+    assert nfspulse.layers.layers_of(.Some(900000), .None, .Some(700000)) == nfspulse.layers.Layers { network: .Some(700000), rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(300000), .None, .Some(700000)) == nfspulse.layers.Layers { network: .Some(300000), rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.None, .Some(900000), .Some(700000)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(2717040), .Some(2439790), .Some(573600)) == nfspulse.layers.Layers { network: .Some(573600), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(1446363), .Some(3741702), .Some(2277832)) == nfspulse.layers.Layers { network: .Some(1446363), rpc: .Some(831469), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(4323573), .Some(3876340), .Some(1285481)) == nfspulse.layers.Layers { network: .Some(1285481), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(1867511), .None, .Some(1696714)) == nfspulse.layers.Layers { network: .Some(1696714), rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(3961406), .Some(4369072), .Some(735363)) == nfspulse.layers.Layers { network: .Some(735363), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(2835507), .Some(4436868), .None) == nfspulse.layers.Layers { network: .Some(2835507), rpc: .Some(1601361), metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(3141943), .Some(2169300), .Some(1729514)) == nfspulse.layers.Layers { network: .Some(1729514), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(4599210), .Some(3523701), .Some(4922658)) == nfspulse.layers.Layers { network: .Some(3523701), rpc: .Some(0), metadata: .Some(1398957) }
+    assert nfspulse.layers.layers_of(.Some(2126913), .Some(1779320), .Some(2965329)) == nfspulse.layers.Layers { network: .Some(1779320), rpc: .Some(0), metadata: .Some(1186009) }
+    assert nfspulse.layers.layers_of(.Some(1628351), .Some(4856802), .Some(4237750)) == nfspulse.layers.Layers { network: .Some(1628351), rpc: .Some(2609399), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(208099), .Some(1846307), .Some(3284404)) == nfspulse.layers.Layers { network: .Some(208099), rpc: .Some(1638208), metadata: .Some(1438097) }
+    assert nfspulse.layers.layers_of(.None, .Some(1815299), .Some(4861353)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .Some(3046054) }
+    assert nfspulse.layers.layers_of(.None, .Some(2337750), .Some(2576992)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .Some(239242) }
+    assert nfspulse.layers.layers_of(.Some(2532480), .Some(1872439), .None) == nfspulse.layers.Layers { network: .Some(1872439), rpc: .Some(0), metadata: .None }
+    assert nfspulse.layers.layers_of(.None, .Some(3470831), .Some(1540441)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(684404), .Some(3053470), .Some(4078491)) == nfspulse.layers.Layers { network: .Some(684404), rpc: .Some(2369066), metadata: .Some(1025021) }
+    assert nfspulse.layers.layers_of(.Some(4180473), .None, .Some(1248282)) == nfspulse.layers.Layers { network: .Some(1248282), rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(4747424), .Some(158214), .Some(113255)) == nfspulse.layers.Layers { network: .Some(113255), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(4899195), .Some(2898958), .Some(2642197)) == nfspulse.layers.Layers { network: .Some(2642197), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(2704290), .Some(1326648), .Some(655104)) == nfspulse.layers.Layers { network: .Some(655104), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(4925134), .Some(4417043), .Some(2509938)) == nfspulse.layers.Layers { network: .Some(2509938), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(3149515), .Some(1377440), .Some(4132572)) == nfspulse.layers.Layers { network: .Some(1377440), rpc: .Some(0), metadata: .Some(2755132) }
+    assert nfspulse.layers.layers_of(.Some(2514135), .Some(3917301), .Some(2045048)) == nfspulse.layers.Layers { network: .Some(2045048), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(211139), .Some(1636429), .Some(3045063)) == nfspulse.layers.Layers { network: .Some(211139), rpc: .Some(1425290), metadata: .Some(1408634) }
+    assert nfspulse.layers.layers_of(.Some(3849350), .Some(830262), .Some(441843)) == nfspulse.layers.Layers { network: .Some(441843), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(329667), .Some(2568169), .Some(2188130)) == nfspulse.layers.Layers { network: .Some(329667), rpc: .Some(1858463), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(3931468), .Some(3982287), .Some(3345439)) == nfspulse.layers.Layers { network: .Some(3345439), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.None, .Some(2486857), .Some(3563181)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .Some(1076324) }
+    assert nfspulse.layers.layers_of(.None, .Some(1284144), .Some(3602608)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .Some(2318464) }
+    assert nfspulse.layers.layers_of(.Some(1368225), .Some(4540490), .Some(2337196)) == nfspulse.layers.Layers { network: .Some(1368225), rpc: .Some(968971), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(1162667), .Some(291336), .Some(928991)) == nfspulse.layers.Layers { network: .Some(291336), rpc: .Some(0), metadata: .Some(637655) }
+    assert nfspulse.layers.layers_of(.None, .Some(4716609), .Some(1866868)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(3048079), .Some(4575147), .Some(1251822)) == nfspulse.layers.Layers { network: .Some(1251822), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(2088066), .Some(3415878), .Some(828007)) == nfspulse.layers.Layers { network: .Some(828007), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(2417402), .Some(3689653), .Some(1804624)) == nfspulse.layers.Layers { network: .Some(1804624), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(2625076), .Some(2535588), .None) == nfspulse.layers.Layers { network: .Some(2535588), rpc: .Some(0), metadata: .None }
+    assert nfspulse.layers.layers_of(.None, .Some(4572219), .Some(2258479)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(4772660), .Some(3660221), .Some(4453541)) == nfspulse.layers.Layers { network: .Some(3660221), rpc: .Some(0), metadata: .Some(793320) }
+    assert nfspulse.layers.layers_of(.Some(4356300), .Some(4718127), .Some(2715402)) == nfspulse.layers.Layers { network: .Some(2715402), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(2922537), .Some(2562764), .Some(956624)) == nfspulse.layers.Layers { network: .Some(956624), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(1578293), .Some(1396952), .Some(1241116)) == nfspulse.layers.Layers { network: .Some(1241116), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(3530365), .Some(2509454), .None) == nfspulse.layers.Layers { network: .Some(2509454), rpc: .Some(0), metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(2040208), .Some(4184893), .Some(812746)) == nfspulse.layers.Layers { network: .Some(812746), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(539436), .Some(3880463), .Some(4571003)) == nfspulse.layers.Layers { network: .Some(539436), rpc: .Some(3341027), metadata: .Some(690540) }
+    assert nfspulse.layers.layers_of(.Some(2193124), .Some(1757736), .None) == nfspulse.layers.Layers { network: .Some(1757736), rpc: .Some(0), metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(4922455), .Some(240867), .None) == nfspulse.layers.Layers { network: .Some(240867), rpc: .Some(0), metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(4648084), .Some(4396253), .Some(4451024)) == nfspulse.layers.Layers { network: .Some(4396253), rpc: .Some(0), metadata: .Some(54771) }
+    assert nfspulse.layers.layers_of(.Some(2723218), .None, .Some(1772841)) == nfspulse.layers.Layers { network: .Some(1772841), rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.None, .Some(2929170), .Some(3364443)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .Some(435273) }
+    assert nfspulse.layers.layers_of(.Some(4585652), .Some(2794338), .Some(3841054)) == nfspulse.layers.Layers { network: .Some(2794338), rpc: .Some(0), metadata: .Some(1046716) }
+    assert nfspulse.layers.layers_of(.None, .Some(4255092), .Some(4878754)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .Some(623662) }
+    assert nfspulse.layers.layers_of(.None, .Some(2392761), .Some(2938551)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .Some(545790) }
+    assert nfspulse.layers.layers_of(.Some(3765339), .Some(4928781), .Some(29257)) == nfspulse.layers.Layers { network: .Some(29257), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(2617566), .None, .Some(1689318)) == nfspulse.layers.Layers { network: .Some(1689318), rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(2537807), .None, .Some(3946472)) == nfspulse.layers.Layers { network: .Some(2537807), rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(3880750), .Some(1270814), .Some(2351898)) == nfspulse.layers.Layers { network: .Some(1270814), rpc: .Some(0), metadata: .Some(1081084) }
+    assert nfspulse.layers.layers_of(.Some(2063231), .Some(605369), .Some(282490)) == nfspulse.layers.Layers { network: .Some(282490), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(3802455), .Some(615669), .Some(287240)) == nfspulse.layers.Layers { network: .Some(287240), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(2720206), .Some(737203), .None) == nfspulse.layers.Layers { network: .Some(737203), rpc: .Some(0), metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(1436535), .Some(3217309), .Some(4126826)) == nfspulse.layers.Layers { network: .Some(1436535), rpc: .Some(1780774), metadata: .Some(909517) }
+    assert nfspulse.layers.layers_of(.Some(4917501), .Some(4615481), .Some(4921468)) == nfspulse.layers.Layers { network: .Some(4615481), rpc: .Some(0), metadata: .Some(305987) }
+    assert nfspulse.layers.layers_of(.Some(1521272), .None, .Some(2216984)) == nfspulse.layers.Layers { network: .Some(1521272), rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(1967755), .Some(1821741), .Some(762813)) == nfspulse.layers.Layers { network: .Some(762813), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(1891101), .Some(2856714), .Some(4184298)) == nfspulse.layers.Layers { network: .Some(1891101), rpc: .Some(965613), metadata: .Some(1327584) }
+    assert nfspulse.layers.layers_of(.None, .Some(3662228), .Some(316303)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(3497898), .Some(3696445), .Some(343571)) == nfspulse.layers.Layers { network: .Some(343571), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(1278150), .Some(3029273), .Some(1990004)) == nfspulse.layers.Layers { network: .Some(1278150), rpc: .Some(711854), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(3028188), .Some(4722211), .Some(1437259)) == nfspulse.layers.Layers { network: .Some(1437259), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.None, .Some(722760), .Some(3839426)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .Some(3116666) }
+    assert nfspulse.layers.layers_of(.Some(701369), .None, .Some(4604640)) == nfspulse.layers.Layers { network: .Some(701369), rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(2305455), .Some(137738), .Some(2193826)) == nfspulse.layers.Layers { network: .Some(137738), rpc: .Some(0), metadata: .Some(2056088) }
+    assert nfspulse.layers.layers_of(.Some(3892931), .Some(3076936), .None) == nfspulse.layers.Layers { network: .Some(3076936), rpc: .Some(0), metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(4209339), .Some(49552), .Some(430190)) == nfspulse.layers.Layers { network: .Some(49552), rpc: .Some(0), metadata: .Some(380638) }
+    assert nfspulse.layers.layers_of(.Some(4788177), .Some(3211626), .Some(4956586)) == nfspulse.layers.Layers { network: .Some(3211626), rpc: .Some(0), metadata: .Some(1744960) }
+    assert nfspulse.layers.layers_of(.Some(3063940), .Some(892495), .None) == nfspulse.layers.Layers { network: .Some(892495), rpc: .Some(0), metadata: .None }
+    assert nfspulse.layers.layers_of(.None, .Some(2628418), .Some(2591839)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(279216), .Some(3466478), .Some(348010)) == nfspulse.layers.Layers { network: .Some(279216), rpc: .Some(68794), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(777726), .Some(4620925), .Some(1582351)) == nfspulse.layers.Layers { network: .Some(777726), rpc: .Some(804625), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.None, .Some(4726688), .Some(992752)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(4706626), .Some(4425022), .Some(3584630)) == nfspulse.layers.Layers { network: .Some(3584630), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(416643), .Some(1280151), .Some(373984)) == nfspulse.layers.Layers { network: .Some(373984), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.None, .Some(1051585), .None) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(622432), .Some(1919124), .Some(1207618)) == nfspulse.layers.Layers { network: .Some(622432), rpc: .Some(585186), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(2917147), .Some(392923), .Some(518692)) == nfspulse.layers.Layers { network: .Some(392923), rpc: .Some(0), metadata: .Some(125769) }
+    assert nfspulse.layers.layers_of(.Some(292787), .Some(12525), .Some(4351825)) == nfspulse.layers.Layers { network: .Some(12525), rpc: .Some(0), metadata: .Some(4339300) }
+    assert nfspulse.layers.layers_of(.None, .None, .Some(448584)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(2182927), .Some(613773), .Some(2395977)) == nfspulse.layers.Layers { network: .Some(613773), rpc: .Some(0), metadata: .Some(1782204) }
+    assert nfspulse.layers.layers_of(.Some(27951), .Some(4008245), .Some(450435)) == nfspulse.layers.Layers { network: .Some(27951), rpc: .Some(422484), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.None, .Some(2190775), .Some(3374849)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .Some(1184074) }
+    assert nfspulse.layers.layers_of(.Some(760559), .Some(2012992), .Some(4321693)) == nfspulse.layers.Layers { network: .Some(760559), rpc: .Some(1252433), metadata: .Some(2308701) }
+    assert nfspulse.layers.layers_of(.Some(3187330), .Some(2854252), .Some(1037373)) == nfspulse.layers.Layers { network: .Some(1037373), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(3753745), .None, .Some(4746649)) == nfspulse.layers.Layers { network: .Some(3753745), rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(1326610), .Some(2897470), .Some(2836814)) == nfspulse.layers.Layers { network: .Some(1326610), rpc: .Some(1510204), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(2212033), .Some(715058), .Some(2361738)) == nfspulse.layers.Layers { network: .Some(715058), rpc: .Some(0), metadata: .Some(1646680) }
+    assert nfspulse.layers.layers_of(.Some(4672857), .None, .None) == nfspulse.layers.Layers { network: .Some(4672857), rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(2952235), .Some(1068901), .None) == nfspulse.layers.Layers { network: .Some(1068901), rpc: .Some(0), metadata: .None }
+    assert nfspulse.layers.layers_of(.None, .Some(4448719), .Some(4315382)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(4097629), .Some(3254866), .Some(3941821)) == nfspulse.layers.Layers { network: .Some(3254866), rpc: .Some(0), metadata: .Some(686955) }
+    assert nfspulse.layers.layers_of(.Some(4148315), .Some(3610733), .Some(386279)) == nfspulse.layers.Layers { network: .Some(386279), rpc: .Some(0), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.None, .None, .Some(677114)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(4723101), .Some(4343548), .Some(4737785)) == nfspulse.layers.Layers { network: .Some(4343548), rpc: .Some(0), metadata: .Some(394237) }
+    assert nfspulse.layers.layers_of(.Some(3611860), .None, .Some(2553844)) == nfspulse.layers.Layers { network: .Some(2553844), rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.None, .None, .Some(951894)) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .None }
+    assert nfspulse.layers.layers_of(.Some(1726), .Some(4966988), .Some(2349921)) == nfspulse.layers.Layers { network: .Some(1726), rpc: .Some(2348195), metadata: .Some(0) }
+    assert nfspulse.layers.layers_of(.Some(4528358), .Some(2444817), .Some(2743043)) == nfspulse.layers.Layers { network: .Some(2444817), rpc: .Some(0), metadata: .Some(298226) }
 }
 
 test "the reference's places in the interval" {

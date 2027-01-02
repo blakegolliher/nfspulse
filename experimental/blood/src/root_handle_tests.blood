@@ -1,0 +1,371 @@
+/// Tests of `nfspulse.root_handle`: the conversation that fetches an export's file handle, on
+/// the simulated network, against a host that answers well (`nfspulse.host`) or fails at one
+/// step of it in every way a host can.
+namespace nfspulse.root_handle
+
+priv const MS: u64 = 1_000_000
+priv const TIMEOUT: u64 = 2_000 * MS
+
+priv layer World = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+    nfspulse.watch.WatchedClock, nfspulse.watch.AnyUserTimeout,
+}
+
+priv fn export_of(mount_port: MountPort, source_port: nfspulse.connection.SourcePort) -> Export {
+    Export {
+        path: nfspulse.mount.ExportPath.new("/export") ?? unreachable_path(),
+        mount_port,
+        credential: .Sys { auth: nfspulse.rpc.AuthSys.new(7, "client.example", 1000, 100) ?? unreachable_identity() },
+        source_port,
+    }
+}
+
+/// "/export" and "client.example" are well within the limits of both types.
+priv fn unreachable_path() -> nfspulse.mount.ExportPath requires false { unreachable_path() }
+priv fn unreachable_identity() -> nfspulse.rpc.AuthSys requires false { unreachable_identity() }
+
+/// What a fetch came to.
+@derive(Eq, Show)
+priv struct Came {
+    progress: Progress
+    /// The time it took.
+    took_ns: u64
+    calls: Vec<nfspulse.host.Call>
+    /// Connections that the host accepted.
+    accepted: u64
+    /// Connections that were still open at the end.
+    left_open: u64
+    /// Sockets that the poller's token named, one after the other.
+    generation: u32
+}
+
+/// Lets one fetcher fetch from a host that answers as `ways` says.
+priv fn fetch(ways: nfspulse.host.Ways, mount_port: MountPort) -> Came
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, nfspulse.sockopt.UserTimeout }
+    fails { std.sys.IoError }
+{
+    let host = nfspulse.host.Host.open(0, ways)?
+    defer host.close()
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let fetcher = Fetcher.new(export_of(mount_port, .Ephemeral), nfspulse.host.address(0), TIMEOUT, 100)
+    defer fetcher.close()
+    let ports = nfspulse.connection.Ports.new()
+    let generation = 0u32
+    let started_ns = std.sys.Clock.now()
+    fetcher.begin()
+    let events: Vec<std.sys.PollEvent> = []
+    let progress: Progress = .Nothing
+    for _ in 0..200u64 {
+        ports.new_turn()
+        let token = nfspulse.endpoint.token_of(0, .Rpc, generation)
+        progress = fetcher.work(mut poller, mut ports, token, mut generation)
+        if is_over(progress) { break }
+        host.serve()
+        let wake_ns = fetcher.wake_ns() ?? 0
+        let ready = std.sys.Poll.wait(mut poller, mut events, .Some(wake_ns.saturating_sub(std.sys.Clock.now())))?
+        for n in 0..ready {
+            if events[n].token != nfspulse.endpoint.token_of(0, .Rpc, generation) { continue }
+            progress = fetcher.ready(mut poller, events[n].token, mut generation)
+        }
+        if is_over(progress) { break }
+        continue
+    }
+    let took_ns = std.sys.Clock.now() - started_ns
+    host.serve()
+    Came { progress, took_ns, calls: host.calls.clone(), accepted: host.accepted, left_open: host.connections(), generation }
+}
+
+priv fn is_over(p: Progress) -> bool {
+    match p {
+        .Done { .. } => true,
+        .Failed { .. } => true,
+        _ => false,
+    }
+}
+
+/// The handle that the host gives out.
+priv fn root() -> nfspulse.nfs3.FileHandle fails { nfspulse.xdr.Error } {
+    let b = std.bytes.Bytes.new()
+    nfspulse.xdr.put_opaque(mut b, nfspulse.host.ROOT)
+    let r = std.bytes.Reader.new(b.view_of())
+    nfspulse.nfs3.FileHandle.read(mut r)?
+}
+
+priv const ASKING: MountPort = MountPort.AskPortMapper { port: nfspulse.host.PORT_MAPPER }
+
+/// The service with `way` in the place of the proper one, a millisecond after the call.
+priv fn way(way: nfspulse.host.Way) -> nfspulse.host.Service {
+    nfspulse.host.Service { way, delay_ns: MS }
+}
+
+priv fn at(port: u16) -> std.sys.SocketAddr {
+    at_port(nfspulse.host.address(0), port)
+}
+
+test "the port mapper is asked for MOUNT, MOUNT for the handle, and then to forget the client" {
+    provide { World } {
+        let came = fetch(nfspulse.host.healthy(MS), ASKING)?
+        assert came.progress == .Done { fetched: Fetched { handle: root()?, still_listed: .None } }
+        let procedures: Vec<nfspulse.rpc.Procedure> = []
+        for call in came.calls { procedures.push(call.procedure) }
+        assert procedures == [nfspulse.portmap.GETPORT, nfspulse.mount.MNT, nfspulse.mount.UMNT]
+        // The port mapper is asked with AUTH_NONE and the MOUNT service with AUTH_SYS.
+        assert came.calls[0].flavor == 0 && came.calls[1].flavor == 1 && came.calls[2].flavor == 1
+        // MNT and UMNT carry "/export", which is 4 bytes of length, 7 of text and one of padding.
+        assert came.calls[0].arguments == 16 && came.calls[1].arguments == 12 && came.calls[2].arguments == 12
+        // They go out on one connection, and GETPORT on another.
+        assert came.calls[0].connection == 0 && came.calls[1].connection == 1 && came.calls[2].connection == 1
+        assert came.calls[1].xid != came.calls[2].xid
+        assert came.accepted == 2
+        assert came.left_open == 0
+        assert came.took_ns == 3 * MS
+        // Each of the two sockets had a name of its own in the poller.
+        assert came.generation == 2
+    }
+}
+
+test "with --mount-port the port mapper is not asked" {
+    provide { World } {
+        let ways = nfspulse.host.healthy(MS)
+        ways.port_mapper_open = false
+        let came = fetch(ways, .Fixed { port: nfspulse.host.MOUNT })?
+        assert came.progress is .Done { .. }
+        assert came.accepted == 1
+        assert came.calls.len() == 2
+        assert came.left_open == 0
+    }
+}
+
+test "a reply in pieces and a reply to a call that nobody made change nothing" {
+    provide { World } {
+        for how in [nfspulse.host.Way.InPieces, nfspulse.host.Way.AfterAStray] {
+            let ways = nfspulse.host.healthy(MS)
+            ways.getport = way(how)
+            ways.mnt = way(how)
+            ways.umnt = way(how)
+            let came = fetch(ways, ASKING)?
+            assert came.progress == .Done { fetched: Fetched { handle: root()?, still_listed: .None } }
+            assert came.calls.len() == 3
+        }
+    }
+}
+
+test "a service that does not accept connections is named, and may come back" {
+    provide { World } {
+        let ways = nfspulse.host.healthy(MS)
+        ways.port_mapper_open = false
+        let came = fetch(ways, ASKING)?
+        assert came.progress is .Failed { why: .PortMapperUnreachable { .. } }
+        assert out_of_reach(came.progress)
+
+        let ways = nfspulse.host.healthy(MS)
+        ways.mount_open = false
+        let came = fetch(ways, ASKING)?
+        assert came.progress is .Failed { why: .MountUnreachable { .. } }
+        assert out_of_reach(came.progress)
+        assert came.left_open == 0
+    }
+}
+
+priv fn out_of_reach(p: Progress) -> bool {
+    match p {
+        .Failed { why } => why.is_out_of_reach(),
+        _ => false,
+    }
+}
+
+/// What a call that is answered in this way fails with, and whether asking again may help.
+priv fn failures() -> Vec<(nfspulse.host.Way, CallFailure, bool)> {
+    [
+        (.Silent, .TimedOut { timeout_ns: TIMEOUT }, true),
+        (.Closes, .Closed, true),
+        (.Unavailable, .Rejected { why: .ProgramUnavailable }, false),
+        (.Unwelcome { stat: 5 }, .Rejected { why: .AuthenticationError { status: 5 } }, false),
+    ]
+}
+
+test "GETPORT and MNT that bring back no results fail the fetch, each with its reason" {
+    provide { World } {
+        for (how, why, again) in failures() {
+            let ways = nfspulse.host.healthy(MS)
+            ways.getport = way(how)
+            let came = fetch(ways, ASKING)?
+            assert came.progress == .Failed { why: .PortMapperCall { address: at(nfspulse.host.PORT_MAPPER), why: why.clone() } }
+            assert out_of_reach(came.progress) == again
+            assert came.left_open == 0
+            assert came.accepted == 1
+
+            let ways = nfspulse.host.healthy(MS)
+            ways.mnt = way(how)
+            let came = fetch(ways, ASKING)?
+            assert came.progress == .Failed { why: .MountCall { address: at(nfspulse.host.MOUNT), why: why.clone(), source_port: .Ephemeral } }
+            assert out_of_reach(came.progress) == again
+            assert came.left_open == 0
+            // Without a handle there is no entry to take off a list.
+            assert came.calls.len() == 2
+        }
+    }
+}
+
+test "a broken connection, a record that is no reply and one without an end fail the fetch" {
+    provide { World } {
+        for (how, again) in [(nfspulse.host.Way.Resets, true), (nfspulse.host.Way.NoReply, false), (nfspulse.host.Way.TooLong, false)] {
+            let ways = nfspulse.host.healthy(MS)
+            ways.mnt = way(how)
+            let came = fetch(ways, ASKING)?
+            assert came.progress is .Failed { why: .MountCall { .. } }
+            assert out_of_reach(came.progress) == again
+            assert came.left_open == 0
+        }
+    }
+}
+
+test "a call is given up after the timeout exactly, and so is the whole fetch" {
+    provide { World } {
+        let ways = nfspulse.host.healthy(0)
+        ways.mnt = way(.Silent)
+        let came = fetch(ways, .Fixed { port: nfspulse.host.MOUNT })?
+        assert came.took_ns == TIMEOUT
+        // A reply that is there just before that still counts.
+        let ways = nfspulse.host.healthy(0)
+        ways.mnt = nfspulse.host.Service { way: .Proper, delay_ns: TIMEOUT - 1 }
+        let came = fetch(ways, .Fixed { port: nfspulse.host.MOUNT })?
+        assert came.progress is .Done { .. }
+        assert came.took_ns == TIMEOUT - 1
+    }
+}
+
+/// A network in which nobody answers an attempt to connect, and nobody refuses it.
+priv layer NobodyAnswers: std.sys.Net needs { std.sys.Net } {
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        .InProgress { fd: std.sys.Net.socket(.V4, .Stream)? }
+    }
+    ..
+}
+
+test "an attempt to connect that nobody answers is given up after the timeout exactly" {
+    provide { World } {
+        let came = provide { NobodyAnswers } { fetch(nfspulse.host.healthy(0), ASKING)? }
+        assert came.progress is .Failed { .. }
+        assert out_of_reach(came.progress)
+        assert came.took_ns == TIMEOUT
+        assert came.calls == []
+        assert came.left_open == 0
+    }
+}
+
+test "a turn that comes a nanosecond before the time is up changes nothing" {
+    provide { World } {
+        let ways = nfspulse.host.healthy(0)
+        ways.mnt = way(.Silent)
+        let host = nfspulse.host.Host.open(0, ways)?
+        defer host.close()
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let fetcher = Fetcher.new(export_of(.Fixed { port: nfspulse.host.MOUNT }, .Ephemeral), nfspulse.host.address(0), TIMEOUT, 100)
+        defer fetcher.close()
+        let ports = nfspulse.connection.Ports.new()
+        let generation = 0u32
+        let token = nfspulse.endpoint.token_of(0, .Rpc, generation)
+        fetcher.begin()
+        let _ = fetcher.work(mut poller, mut ports, token, mut generation)
+        host.serve()
+        // Something else woke the program, as with other endpoints there is always something.
+        std.sim.Env.advance_ns(TIMEOUT - 1)
+        assert fetcher.work(mut poller, mut ports, token, mut generation) == .Nothing
+        std.sim.Env.advance_ns(1)
+        assert fetcher.work(mut poller, mut ports, token, mut generation) is .Failed { .. }
+    }
+}
+
+test "answers that the protocols do not have are refused, with the address they came from" {
+    provide { World } {
+        // No results at all where the port should be, and a port that is none.
+        for how in [nfspulse.host.Way.Empty, nfspulse.host.Way.Word { value: 65536 }] {
+            let ways = nfspulse.host.healthy(MS)
+            ways.getport = way(how)
+            let came = fetch(ways, ASKING)?
+            assert came.progress is .Failed { why: .PortMapperReply { .. } }
+            assert !out_of_reach(came.progress)
+        }
+        let ways = nfspulse.host.healthy(MS)
+        ways.getport = way(.Word { value: 0 })
+        let came = fetch(ways, ASKING)?
+        assert came.progress == .Failed { why: .NotRegistered { address: at(nfspulse.host.PORT_MAPPER) } }
+        assert !out_of_reach(came.progress)
+
+        let ways = nfspulse.host.healthy(MS)
+        ways.mnt = way(.Empty)
+        let came = fetch(ways, ASKING)?
+        assert came.progress is .Failed { why: .MountReply { .. } }
+        assert !out_of_reach(came.progress)
+    }
+}
+
+test "an export that the server refuses is refused with the server's status" {
+    provide { World } {
+        let ways = nfspulse.host.healthy(MS)
+        ways.mnt = way(.Word { value: 13 })
+        let came = fetch(ways, ASKING)?
+        let path = nfspulse.mount.ExportPath.new("/export")?
+        assert came.progress == .Failed { why: .Refused { path, status: nfspulse.mount.Status { raw: 13 }, source_port: .Ephemeral } }
+        assert !out_of_reach(came.progress)
+        assert came.calls.len() == 2
+        assert came.left_open == 0
+    }
+}
+
+test "a failed UMNT leaves the handle good and says so" {
+    provide { World } {
+        for (how, why, _) in failures() {
+            let ways = nfspulse.host.healthy(MS)
+            ways.umnt = way(how)
+            let came = fetch(ways, ASKING)?
+            assert came.progress == .Done { fetched: Fetched { handle: root()?, still_listed: .Some(StillListed.Call { why: why.clone() }) } }
+            assert came.left_open == 0
+        }
+        let ways = nfspulse.host.healthy(MS)
+        ways.umnt = way(.Word { value: 0 })
+        let came = fetch(ways, ASKING)?
+        assert came.progress == .Done { fetched: Fetched { handle: root()?, still_listed: .Some(StillListed.Reply { why: nfspulse.mount.Malformed { cause: .TrailingBytes { count: 4 } } }) } }
+    }
+}
+
+test "another port of a server keeps its address, and the scope of a link-local one" {
+    let link_local = std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.parse("fe80::1")?, port: 2049, scope_id: 3 }
+    assert at_port(link_local, 111) == std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.parse("fe80::1")?, port: 111, scope_id: 3 }
+    assert at_port(nfspulse.host.address(0), 111) == std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("192.0.2.1")?, 111)
+}
+
+test "the failures are said in the words of the reference" {
+    let mapper = at(111)
+    let mount = at(20048)
+    let refused = std.sys.io_of(std.os.ECONNREFUSED, "")
+    let broken = refused.kind.message()
+    let path = nfspulse.mount.ExportPath.new("/data")?
+    let silent: CallFailure = .TimedOut { timeout_ns: TIMEOUT }
+    assert Unavailable.PortMapperUnreachable { address: mapper, why: .Connect { cause: refused.clone() } }.message() == "cannot connect to 192.0.2.1:111: $broken. That is the port mapper, which nfspulse asks for the port of the MOUNT service. If it cannot be reached, give the port with --mount-port"
+    assert Unavailable.PortMapperCall { address: mapper, why: silent.clone() }.message() == "the port mapper at 192.0.2.1:111 did not say where the MOUNT service listens: no reply within 2000 ms; the server may be down, or a firewall may be dropping the traffic. Give the port with --mount-port; servers often need that for an IPv6 address"
+    assert Unavailable.PortMapperReply { address: mapper, why: .NotAPort { value: 65536 } }.message() == "malformed port mapper reply: 65536 is not a TCP port, from 192.0.2.1:111. Give the port of the MOUNT service with --mount-port"
+    assert Unavailable.NotRegistered { address: mapper }.message() == "the port mapper at 192.0.2.1:111 knows of no MOUNT version 3 service over TCP. Check that the server offers NFS version 3, or give the port with --mount-port"
+    assert Unavailable.MountUnreachable { address: mount, why: .Connect { cause: refused.clone() } }.message() == "cannot connect to 192.0.2.1:20048: $broken. That is the MOUNT service, which hands out the export's file handle. Check the port given with --mount-port, if any, and firewalls on the way"
+    assert Unavailable.MountCall { address: mount, why: .Closed, source_port: .Ephemeral }.message() == "the MOUNT service at 192.0.2.1:20048 did not hand out the export's file handle: the server closed the connection without replying; it may not accept requests from this client"
+    assert Unavailable.MountReply { address: mount, why: nfspulse.mount.Malformed { cause: .TrailingBytes { count: 4 } } }.message() == "malformed MOUNT reply: the message has 4 unexpected bytes after its last field, from 192.0.2.1:20048"
+    assert Unavailable.Refused { path: path.clone(), status: nfspulse.mount.Status { raw: 2 }, source_port: .Ephemeral }.message() == "the server refused the export '/data': no such export (MNT3ERR_NOENT). Check the path given with --export against the server's exports, which 'showmount -e SERVER' lists"
+    assert StillListed.Call { why: .Failed { cause: refused.clone() } }.message() == "could not take this client off the server's mount list again: the connection failed: $broken; the stale entry is harmless"
+}
+
+test "the advice about a refusal depends on the source port that was used" {
+    let may_need_one = "The export may require a reserved source port: run nfspulse as root with --reserved-port. If that changes nothing, check that the export's client list includes this host"
+    let has_one = "Check that the export's client list includes this host"
+    let path = nfspulse.mount.ExportPath.new("/data")?
+    for (source_port, advice) in [(nfspulse.connection.SourcePort.Ephemeral, may_need_one), (nfspulse.connection.SourcePort.Reserved, has_one)] {
+        let refused = Unavailable.Refused { path: path.clone(), status: nfspulse.mount.Status { raw: 13 }, source_port }
+        assert refused.message() == "the server refused the export '/data': permission denied (MNT3ERR_ACCES). $advice"
+        // AUTH_TOOWEAK is what a server says that wants a reserved port.
+        let weak: nfspulse.rpc.Rejection = .AuthenticationError { status: 5 }
+        let call = Unavailable.MountCall { address: at(20048), why: .Rejected { why: weak }, source_port }
+        assert call.message() == "the MOUNT service at 192.0.2.1:20048 did not hand out the export's file handle: ${weak.message()}. $advice"
+    }
+}

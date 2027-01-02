@@ -1,0 +1,414 @@
+/// A simulated NFS server for the tests of phase B1: one address with a port mapper, a MOUNT
+/// service and an NFS service, each behind a port of its own, on the simulated network.
+///
+/// It reads whole RPC calls, checks nothing, and keeps a log of what it was asked. How it
+/// answers each procedure is a `Service`: properly, or in one of the ways in which a server or
+/// something between the client and the server can fail. It acts when the test lets it
+/// (`Host.serve`), which the tests do between the two halves of a turn of the reactor.
+namespace nfspulse.host
+
+pub const PORT_MAPPER: u16 = 111
+pub const MOUNT: u16 = 20048
+pub const NFS: u16 = 2049
+
+/// The file handle of the export's root. Its length is not a multiple of four, so it travels
+/// with padding.
+pub const ROOT: [u8; 10] = [0xfa, 0xce, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07]
+
+/// How one procedure is answered.
+@derive(Copy, Eq, Show)
+pub enum Way {
+    /// As the protocol says.
+    Proper
+    /// Not at all.
+    Silent
+    /// By closing the connection.
+    Closes
+    /// By resetting the connection.
+    Resets
+    /// With a successful reply whose results are this one word: a status, or a port.
+    Word { value: u32 }
+    /// With a successful reply without results.
+    Empty
+    /// MSG_ACCEPTED, PROG_UNAVAIL.
+    Unavailable
+    /// MSG_DENIED, AUTH_ERROR, with this `auth_stat`.
+    Unwelcome { stat: u32 }
+    /// With a record that is no reply.
+    NoReply
+    /// With a record mark that announces more than a reply can be.
+    TooLong
+    /// Properly, after an answer to a call that nobody made.
+    AfterAStray
+    /// Properly, in two pieces, the first of which ends in the middle of the record mark.
+    InPieces
+}
+
+/// How a procedure is answered, and how long after the call.
+@derive(Copy, Eq, Show)
+pub struct Service {
+    way: Way
+    delay_ns: u64
+}
+
+/// How a host answers. A door that is shut refuses connections.
+@derive(Copy, Eq, Show)
+pub struct Ways {
+    port_mapper_open: bool
+    mount_open: bool
+    nfs_open: bool
+    getport: Service
+    mnt: Service
+    umnt: Service
+    null: Service
+    getattr: Service
+}
+
+/// A healthy host that answers everything `delay_ns` after it was asked.
+pub fn healthy(delay_ns: u64) -> Ways {
+    let service = Service { way: .Proper, delay_ns }
+    Ways { port_mapper_open: true, mount_open: true, nfs_open: true, getport: service, mnt: service, umnt: service, null: service, getattr: service }
+}
+
+/// One call as the host received it.
+@derive(Copy, Eq, Show)
+pub struct Call {
+    procedure: nfspulse.rpc.Procedure
+    xid: u32
+    /// The `auth_flavor` of its credential: 0 is AUTH_NONE and 1 is AUTH_SYS.
+    flavor: u32
+    /// Bytes of arguments.
+    arguments: u64
+    /// Which of the host's connections it came on, counted from zero over all its services.
+    connection: u64
+    at_ns: u64
+}
+
+priv struct Wire {
+    fd: std.os.Fd
+    serial: u64
+    inbox: std.bytes.Bytes
+    /// True once the client has closed its side or the host has given the connection up.
+    over: bool
+}
+
+priv enum Door {
+    Shut
+    Open { fd: std.os.Fd }
+}
+
+pub struct Host {
+    ways: Ways
+    priv ip: u32
+    priv doors: Vec<Door>
+    priv wires: Vec<Wire>
+    /// Connections accepted, over all services.
+    accepted: u64
+    /// Every call received, in the order of arrival.
+    calls: Vec<Call>
+}
+
+/// The NFS port of host `n`: one of the addresses that RFC 5737 sets aside for examples.
+pub fn address(n: u64) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xc000_0201 + n.to_u32()), NFS)
+}
+
+/// Host `n`, which listens from now on, with `backlog` connections that may wait for it.
+pub fn Host.open(n: u64, ways: Ways) -> Host needs { std.sys.Net } fails { std.sys.IoError } {
+    let host = Host { ways, ip: 0xc000_0201 + n.to_u32(), doors: Vec.new_linear<Door>(), wires: Vec.new_linear<Wire>(), accepted: 0, calls: [] }
+    host.add_door(PORT_MAPPER, ways.port_mapper_open)
+    host.add_door(MOUNT, ways.mount_open)
+    host.add_door(NFS, ways.nfs_open)
+    host
+}
+
+priv fn Host.add_door(mut h: Host, port: u16, open: bool) needs { std.sys.Net } {
+    if !open {
+        h.doors.push_linear(Door.Shut)
+        return
+    }
+    let listening = try std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(h.ip), port), std.sys.ListenOptions {})
+    match move listening {
+        .Ok(fd) => h.doors.push_linear(Door.Open { fd }),
+        .Err(_) => h.doors.push_linear(Door.Shut),
+    }
+}
+
+/// Opens the doors that `ways` says are open and that are shut, and answers as `ways` says from
+/// now on.
+pub fn Host.change(mut h: Host, ways: Ways) needs { std.sys.Net } {
+    h.ways = ways
+    let old = std.mem.replace(mut h.doors, Vec.new_linear<Door>())
+    Vec.drain_with(move old) { move door => match move door {
+        .Shut => {},
+        .Open { fd } => std.sys.Net.close_quiet(move fd),
+    } }
+    h.add_door(PORT_MAPPER, ways.port_mapper_open)
+    h.add_door(MOUNT, ways.mount_open)
+    h.add_door(NFS, ways.nfs_open)
+}
+
+pub fn Host.close(move h: Host) needs { std.sys.Net } {
+    let Host { doors, wires, .. } = move h
+    Vec.drain_with(move doors) { move door => match move door {
+        .Shut => {},
+        .Open { fd } => std.sys.Net.close_quiet(move fd),
+    } }
+    Vec.drain_with(move wires) { move wire => {
+        let Wire { fd, .. } = move wire
+        std.sys.Net.close_quiet(move fd)
+    } }
+}
+
+/// The calls of `procedure` among those received.
+pub fn Host.calls_of(h: Host, procedure: nfspulse.rpc.Procedure) -> Vec<Call> {
+    let found: Vec<Call> = []
+    for call in h.calls { if call.procedure == procedure { found.push(call) } }
+    found
+}
+
+/// Connections that are open at this moment, as far as the host has noticed.
+pub fn Host.connections(h: Host) -> u64 {
+    h.wires.len()
+}
+
+/// Takes the connections and the calls that have reached the host, and answers them.
+pub fn Host.serve(mut h: Host) needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl } {
+    for n in 0..h.doors.len() {
+        loop {
+            let .Some(fd) = h.next_caller(n) else { break }
+            h.wires.push_linear(Wire { fd: move fd, serial: h.accepted, inbox: std.bytes.Bytes.new(), over: false })
+            h.accepted += 1
+            continue
+        }
+    }
+    for at in 0..h.wires.len() {
+        h.read(at)
+        loop {
+            let .Some(length) = whole_record(h.wires[at].inbox) else { break }
+            let message: Vec<u8> = h.wires[at].inbox.view_range(4, 4 + length).to_vec()
+            h.wires[at].inbox.consume(4 + length)
+            h.take_call(at, message)
+            continue
+        }
+    }
+    h.sweep()
+}
+
+/// The length of the record at the start of `inbox`, if all of it is there.
+priv fn whole_record(inbox: std.bytes.Bytes) -> Option<u64> {
+    if inbox.len() < 4 { return .None }
+    let reader = std.bytes.Reader.new(inbox.view_range(0, 4))
+    let length = ((reader.u32_be() ?? 0) & 0x7fff_ffff).to_u64()
+    if inbox.len() < 4 + length { .None } else { .Some(length) }
+}
+
+priv fn Host.next_caller(h: Host, n: u64) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let .Open { fd } = h.doors[n] else { return .None }
+    let accepted = try std.sys.Net.accept_nonblocking(fd)
+    match move accepted {
+        .Ok(caller) => .Some(move caller),
+        .Err(_) => .None,
+    }
+}
+
+priv fn Host.read(mut h: Host, at: u64) needs { std.sys.Net } {
+    if h.wires[at].over { return }
+    let inbox = std.mem.replace(mut h.wires[at].inbox, std.bytes.Bytes.new())
+    let over = false
+    loop {
+        match try std.sys.Net.recv_upto(h.wires[at].fd, mut inbox, 65536) {
+            .Ok(count) => if count == 0 {
+                over = true
+                break
+            },
+            .Err(_) => break,
+        }
+        continue
+    }
+    h.wires[at].inbox = move inbox
+    if over { h.wires[at].over = true }
+}
+
+priv fn Host.sweep(mut h: Host) needs { std.sys.Net } {
+    let kept = Vec.new_linear<Wire>()
+    let old = std.mem.replace(mut h.wires, Vec.new_linear<Wire>())
+    Vec.drain_with(move old) { move wire => {
+        if wire.over {
+            let Wire { fd, .. } = move wire
+            std.sys.Net.close_quiet(move fd)
+        } else {
+            kept.push_linear(move wire)
+        }
+    } }
+    let empty = std.mem.replace(mut h.wires, move kept)
+    Vec.drain_with(move empty) { move wire => {
+        let Wire { fd, .. } = move wire
+        std.sys.Net.close_quiet(move fd)
+    } }
+}
+
+/// Notes one call and answers it.
+priv fn Host.take_call(mut h: Host, at: u64, message: [u8]) needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl } {
+    let r = std.bytes.Reader.new(message)
+    let xid = r.u32_be() ?? 0
+    // A call, of RPC version 2.
+    let _ = r.skip(8)
+    let procedure = nfspulse.rpc.Procedure { program: r.u32_be() ?? 0, version: r.u32_be() ?? 0, number: r.u32_be() ?? 0 }
+    let flavor = r.u32_be() ?? 0
+    let credential = (r.u32_be() ?? 0).to_u64()
+    let _ = r.skip((credential + 3) / 4 * 4 + 8)
+    h.calls.push(Call { procedure, xid, flavor, arguments: r.remaining(), connection: h.wires[at].serial, at_ns: std.sys.Clock.now() })
+
+    let proper = std.bytes.Bytes.new()
+    for word in [xid, 1, 0, 0, 0, 0] { proper.push_u32_be(word) }
+    let service = h.ways.null
+    if procedure == nfspulse.portmap.GETPORT {
+        service = h.ways.getport
+        proper.push_u32_be(MOUNT.to_u32())
+    } else if procedure == nfspulse.mount.MNT {
+        service = h.ways.mnt
+        proper.push_u32_be(0)
+        nfspulse.xdr.put_opaque(mut proper, ROOT)
+        for word in [1u32, 1] { proper.push_u32_be(word) }
+    } else if procedure == nfspulse.mount.UMNT {
+        service = h.ways.umnt
+    } else if procedure == nfspulse.nfs3.GETATTR {
+        service = h.ways.getattr
+        // NFS3_OK, NF3DIR, and nothing but zeros in the rest of a `fattr3`.
+        for word in [0u32, 2] { proper.push_u32_be(word) }
+        proper.resize(proper.len() + 80, 0)
+    }
+    h.answer(at, xid, service, proper)
+}
+
+priv fn Host.answer(mut h: Host, at: u64, xid: u32, service: Service, proper: std.bytes.Bytes) needs { std.sys.Net, std.sim.NetCtrl } {
+    match service.way {
+        .Proper => h.say(at, record(proper.view_of()), service.delay_ns),
+        .Silent => {},
+        .Closes => {
+            std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: service.delay_ns })
+            let _ = try std.sys.Net.shutdown_write(h.wires[at].fd)
+            std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+        },
+        .Resets => {
+            let _ = try std.sim.NetCtrl.reset_socket(h.wires[at].fd.borrow().raw_fd())
+            h.wires[at].over = true
+        },
+        .Word { value } => h.say(at, words([xid, 1, 0, 0, 0, 0, value]), service.delay_ns),
+        .Empty => h.say(at, words([xid, 1, 0, 0, 0, 0]), service.delay_ns),
+        .Unavailable => h.say(at, words([xid, 1, 0, 0, 0, 1]), service.delay_ns),
+        .Unwelcome { stat } => h.say(at, words([xid, 1, 1, 1, stat]), service.delay_ns),
+        .NoReply => h.say(at, words([xid, 0, 2, 100003]), service.delay_ns),
+        .TooLong => {
+            let mark = std.bytes.Bytes.new()
+            mark.push_u32_be(0xffff_ffff)
+            h.say(at, mark, service.delay_ns)
+        },
+        .AfterAStray => {
+            h.say(at, words([xid.wrapping_add(0x0080_0000), 1, 0, 0, 0, 0, 7]), service.delay_ns)
+            h.say(at, record(proper.view_of()), service.delay_ns)
+        },
+        .InPieces => {
+            let whole = record(proper.view_of())
+            let first = std.bytes.Bytes.new()
+            first.push_bytes(whole.view_range(0, 3))
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(whole.view_range(3, whole.len()))
+            h.say(at, first, service.delay_ns / 2)
+            h.say(at, rest, service.delay_ns)
+        },
+    }
+}
+
+/// Writes `bytes` on connection `at` so that they reach the client `delay_ns` from now.
+priv fn Host.say(mut h: Host, at: u64, bytes: std.bytes.Bytes, delay_ns: u64) needs { std.sys.Net, std.sim.NetCtrl } {
+    std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: delay_ns })
+    let _ = try std.sys.Net.send_from(h.wires[at].fd, bytes, 0)
+    std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+}
+
+/// `message` as one record in one fragment.
+priv fn record(message: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(0x8000_0000 | message.len().to_u32())
+    b.push_bytes(message)
+    b
+}
+
+priv fn words(of: [u32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for word in of { b.push_u32_be(word) }
+    record(b.view_of())
+}
+
+/// Hosts `0`, `1` and so on, answering as `all` says, for a test of a whole run, which does not see
+/// the loop and so cannot let them act between its turns. `Attended` lets them act.
+pub fn attended(all: [Ways]) -> std.sync.Shared<std.sync.Mutex<Vec<Host>>> needs { std.sys.Net } fails { std.sys.IoError } {
+    let hosts = Vec.new_linear<Host>()
+    defer Vec.drain_with(move hosts) { move host => host.close() }
+    for n in 0..all.len() { hosts.push_linear(Host.open(n, all[n])?) }
+    std.sync.Shared.new_mutex<Vec<Host>>(std.mem.replace(mut hosts, Vec.new_linear<Host>()))
+}
+
+/// What each of the hosts of `attended` was asked until now.
+pub fn calls_in(hosts: std.sync.Shared<std.sync.Mutex<Vec<Host>>>) -> Vec<Vec<Call>> {
+    std.sync.Shared.with_mutex<Vec<Host>, Vec<Vec<Call>>>(hosts, |mut them: Vec<Host>| -> Vec<Vec<Call>> {
+        let calls: Vec<Vec<Call>> = []
+        for n in 0..them.len() { calls.push(them[n].calls.clone()) }
+        calls
+    })
+}
+
+/// Closes the hosts of `attended`.
+pub fn dismiss(move hosts: std.sync.Shared<std.sync.Mutex<Vec<Host>>>) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with(move hosts) { move all => Vec.drain_with(move all) { move host => host.close() } }
+}
+
+/// The hosts act whenever the program begins to wait, which is after it has written what it had to
+/// write: the same moment at which the tests of the reactor let them act.
+pub layer Attended(hosts: std.sync.Shared<std.sync.Mutex<Vec<Host>>>): std.sys.Poll needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sim.NetCtrl } {
+    fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
+        let all = std.sync.Shared.with_mutex<Vec<Host>, Vec<Host>>(hosts, |mut them: Vec<Host>| -> Vec<Host> { std.mem.replace(mut them, Vec.new_linear<Host>()) })
+        for n in 0..all.len() { all[n].serve() }
+        let empty = std.sync.Shared.with_mutex<Vec<Host>, Vec<Host>>(hosts, |mut them: Vec<Host>| -> Vec<Host> { std.mem.replace(mut them, move all) })
+        Vec.drain_with(move empty) { move host => host.close() }
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+/// Which source ports the machine has left, and the ones that were tried. The simulated network has no
+/// source ports and refuses to bind a socket that does not listen, so nothing is passed on to it.
+pub layer SourcePorts(free: Free, tried: std.sync.Shared<std.sync.Mutex<Vec<u16>>>): std.sys.Net needs { std.sys.Net } {
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        let port = match addr {
+            .V4 { port, .. } => port,
+            .V6 { port, .. } => port,
+        }
+        std.sync.Shared.with_mutex<Vec<u16>, ()>(tried, |mut all: Vec<u16>| { all.push(port) })
+        match free {
+            .Every => {},
+            .Two { one, other } => if port != one && port != other { fail std.sys.io_of(std.os.EADDRINUSE, "") },
+            .NotAllowed => fail std.sys.io_of(std.os.EACCES, ""),
+        }
+    }
+    ..
+}
+
+@derive(Copy, Eq, Show)
+pub enum Free {
+    Every
+    /// All but these two are taken by other programs.
+    Two { one: u16, other: u16 }
+    /// The process may not use a port below 1024.
+    NotAllowed
+}
+
+pub fn no_ports() -> std.sync.Shared<std.sync.Mutex<Vec<u16>>> {
+    std.sync.Shared.new_mutex<Vec<u16>>([])
+}
+
+pub fn ports_in(tried: std.sync.Shared<std.sync.Mutex<Vec<u16>>>) -> Vec<u16> {
+    std.sync.Shared.with_mutex<Vec<u16>, Vec<u16>>(tried, |mut all: Vec<u16>| -> Vec<u16> { all.clone() })
+}

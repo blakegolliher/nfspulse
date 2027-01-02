@@ -1,0 +1,165 @@
+/// The two MOUNT version 3 procedures that nfspulse calls, from RFC 1813 appendix I.
+///
+/// NFS has no way to turn a path into a file handle from nothing: every NFS call needs a handle
+/// to start from, and the MOUNT service hands out the first one. MNT maps the path of an export
+/// to the file handle of its root directory, and nfspulse then reads that directory's
+/// attributes with GETATTR.
+///
+/// Despite its name, MNT mounts nothing. Its one side effect is an entry in a list of clients
+/// that the server keeps for administrators to look at, and UMNT takes that entry off again.
+namespace nfspulse.mount
+
+/// The RPC program number of the MOUNT service (RFC 1813 section 5.1.2, `PROGRAM`). The port
+/// mapper is asked for it by this number.
+pub const PROGRAM: u32 = 100005
+
+/// The version that returns file handles of NFS version 3 (RFC 1813 section 5.1.2, `VERSION`).
+pub const VERSION: u32 = 3
+
+/// Procedure numbers (RFC 1813 sections 5.2.1 and 5.2.3).
+priv const PROCEDURE_MNT: u32 = 1
+priv const PROCEDURE_UMNT: u32 = 3
+
+/// Longest path of an export in bytes (RFC 1813 section 5.1.4, `MNTPATHLEN`).
+pub const MAX_PATH_LENGTH: u64 = 1024
+
+/// `mountstat3` (RFC 1813 section 5.1.5).
+priv const STATUS_OK: u32 = 0
+priv const STATUS_NOT_OWNER: u32 = 1
+priv const STATUS_NO_SUCH_PATH: u32 = 2
+priv const STATUS_IO_ERROR: u32 = 5
+priv const STATUS_ACCESS_DENIED: u32 = 13
+priv const STATUS_NOT_A_DIRECTORY: u32 = 20
+priv const STATUS_INVALID_ARGUMENT: u32 = 22
+priv const STATUS_NAME_TOO_LONG: u32 = 63
+priv const STATUS_NOT_SUPPORTED: u32 = 10004
+priv const STATUS_SERVER_FAULT: u32 = 10006
+
+/// `MOUNTPROC3_MNT` (RFC 1813 section 5.2.1): takes the path of an export and returns the file
+/// handle of its root directory.
+pub const MNT: nfspulse.rpc.Procedure = nfspulse.rpc.Procedure { program: PROGRAM, version: VERSION, number: PROCEDURE_MNT }
+
+/// `MOUNTPROC3_UMNT` (RFC 1813 section 5.2.3): takes the path of an export and takes the caller
+/// off the server's list of clients that mounted it.
+pub const UMNT: nfspulse.rpc.Procedure = nfspulse.rpc.Procedure { program: PROGRAM, version: VERSION, number: PROCEDURE_UMNT }
+
+/// The path of an export on the server (RFC 1813 section 5.1.5, `dirpath`): 1 to 1024 bytes.
+@derive(Eq, Show)
+pub struct ExportPath {
+    priv path: str
+}
+
+/// Why a path cannot be that of an export.
+@derive(Copy, Eq, Show)
+pub enum BadPath {
+    Empty
+    TooLong { length: u64 }
+}
+
+/// The refusal in the words of the reference.
+pub fn BadPath.message(e: BadPath) -> str {
+    match e {
+        .Empty => "the export path is empty; give a path such as /data",
+        .TooLong { length } => "the export path is $length bytes long, but the MOUNT protocol carries at most $MAX_PATH_LENGTH",
+    }
+}
+
+pub fn ExportPath.new(path: str) -> ExportPath fails { BadPath } {
+    if path.len() == 0 { fail BadPath.Empty }
+    if path.len() > MAX_PATH_LENGTH { fail BadPath.TooLong { length: path.len() } }
+    ExportPath { path: path.clone() }
+}
+
+pub fn ExportPath.text(p: ExportPath) -> str {
+    p.path.clone()
+}
+
+/// Appends the arguments of an MNT or a UMNT call. Both take the path and nothing else.
+// RFC 1813 section 5.1.5: `dirpath` is a string of at most 1024 bytes.
+pub fn put_path_argument(mut out: std.bytes.Bytes, path: ExportPath) {
+    nfspulse.xdr.put_opaque(mut out, path.path)
+}
+
+/// The status of an MNT call that the server refused (RFC 1813 section 5.1.5, `mountstat3`, any
+/// value but `MNT3_OK`).
+@derive(Copy, Eq, Show)
+pub struct Status {
+    raw: u32
+}
+
+/// True if the server refused because of who is asking, and not because of what was asked for.
+///
+/// A server answers this way when the export's client list does not include the caller, and also
+/// when the export demands a source port below 1024 and the request came from a higher one.
+pub fn Status.is_access_error(s: Status) -> bool {
+    s.raw == STATUS_NOT_OWNER || s.raw == STATUS_ACCESS_DENIED
+}
+
+/// The status in the words of the reference.
+pub fn Status.message(s: Status) -> str {
+    match s.raw {
+        STATUS_NOT_OWNER => "not permitted (MNT3ERR_PERM)",
+        STATUS_NO_SUCH_PATH => "no such export (MNT3ERR_NOENT)",
+        STATUS_IO_ERROR => "I/O error on the server (MNT3ERR_IO)",
+        STATUS_ACCESS_DENIED => "permission denied (MNT3ERR_ACCES)",
+        STATUS_NOT_A_DIRECTORY => "not a directory (MNT3ERR_NOTDIR)",
+        STATUS_INVALID_ARGUMENT => "invalid argument (MNT3ERR_INVAL)",
+        STATUS_NAME_TOO_LONG => "path too long (MNT3ERR_NAMETOOLONG)",
+        STATUS_NOT_SUPPORTED => "operation not supported (MNT3ERR_NOTSUPP)",
+        STATUS_SERVER_FAULT => "failure on the server (MNT3ERR_SERVERFAULT)",
+        other => "MOUNT status $other",
+    }
+}
+
+/// What a server answered to an MNT call. A refusal is a well-formed answer.
+@derive(Eq, Show)
+pub enum Granted {
+    /// The file handle of the export's root directory.
+    Handle { handle: nfspulse.nfs3.FileHandle }
+    /// The server refused, for this reason.
+    Refused { status: Status }
+}
+
+/// The results of a MOUNT call were not encoded as RFC 1813 describes.
+@derive(Copy, Eq, Show)
+pub struct Malformed {
+    cause: nfspulse.xdr.Error
+}
+
+pub fn Malformed.message(e: Malformed) -> str {
+    "malformed MOUNT reply: ${e.cause.message()}"
+}
+
+/// Reads the results of an MNT call.
+///
+/// The list of authentication flavors that the export accepts is read and not used: nfspulse
+/// has one flavor, AUTH_SYS, and some servers answer the GETATTR of an export's root whatever
+/// the list says, so the GETATTR probe itself is the better evidence. It is read item by item,
+/// so a count that promises more than the reply holds is a malformed reply, and costs no more
+/// than the bytes that are there.
+// RFC 1813 section 5.2.1: `mountres3` is a union on `mountstat3`. `MNT3_OK` carries `fhandle`,
+// an opaque of at most 64 bytes, and `auth_flavors`, an array of integers. Every other status
+// carries nothing.
+pub fn mnt_result(results: [u8]) -> Granted fails { Malformed } {
+    let r = std.bytes.Reader.new(results)
+    read_mnt_result(mut r) catch { cause => fail Malformed { cause } }
+}
+
+priv fn read_mnt_result(mut r: std.bytes.Reader) -> Granted fails { nfspulse.xdr.Error } {
+    let raw = nfspulse.xdr.u32(mut r)?
+    if raw != STATUS_OK {
+        nfspulse.xdr.finish(r)?
+        return Granted.Refused { status: Status { raw } }
+    }
+    let handle = nfspulse.nfs3.FileHandle.read(mut r)?
+    let flavors = nfspulse.xdr.u32(mut r)?
+    for _ in 0..flavors { let _ = nfspulse.xdr.u32(mut r)? }
+    nfspulse.xdr.finish(r)?
+    Granted.Handle { handle }
+}
+
+/// Checks the results of a UMNT call, which must be empty.
+// RFC 1813 section 5.2.3: `void MOUNTPROC3_UMNT(dirpath) = 3;`
+pub fn check_umnt_result(results: [u8]) fails { Malformed } {
+    nfspulse.xdr.finish(std.bytes.Reader.new(results)) catch { cause => fail Malformed { cause } }
+}

@@ -34,7 +34,7 @@ priv fn handshakes_of(latencies_ns: [u64]) -> Tally {
 }
 
 test "every outcome is counted once, and a loss is in no latency" {
-    let refused = nfspulse.prober.Refusal.Rejected { why: .ProgramUnavailable }
+    let refused = nfspulse.prober.Refusal.Rejected { kind: .Null, why: .ProgramUnavailable }
     let samples: Vec<nfspulse.prober.Sample> = [
         answered(3 * MS),
         nfspulse.prober.Sample { slot: 1, scheduled_ns: 0, sent_late: false, outcome: .Lost },
@@ -150,7 +150,7 @@ test "a row lines up under the heading" {
     for n in 0..18 { samples.push(answered(130_000 + n * 20_000)) }
     samples.push(answered(482_000))
     samples.push(nfspulse.prober.Sample { slot: 0, scheduled_ns: 0, sent_late: true, outcome: .Lost })
-    samples.push(nfspulse.prober.Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome: .ErrorReply { why: .Rejected { why: .SystemError } } })
+    samples.push(nfspulse.prober.Sample { slot: 0, scheduled_ns: 0, sent_late: false, outcome: .ErrorReply { why: .Rejected { kind: .Null, why: .SystemError } } })
     let t = Tally.of(samples, TIMEOUT_NS)
     // 19 answers: 0.130, 0.150, ..., 0.470, and 0.482. The median is the 10th (0.310), the 90th
     // percentile the 18th (0.470), the 99th the 19th (0.482). At these sizes a bucket is 256 ns
@@ -189,21 +189,17 @@ test "a count too long for its column is printed in full" {
     assert row("null", t).starts_with("  null      12345678901234567890       0       0")
 }
 
-test "the layers are the handshake's median and what the null median adds to it" {
-    assert layers_of(.Some(300_000), .Some(700_000)) == Layers { network: .Some(300_000), rpc: .Some(400_000) }
-    // Noise can put the handshake's median above NULL's. The network layer is then the whole,
-    // and the RPC layer nothing: never a negative time.
-    assert layers_of(.Some(700_000), .Some(300_000)) == Layers { network: .Some(300_000), rpc: .Some(0) }
-    // A layer that rests on a probe without a median is unknown, and not zero.
-    assert layers_of(.None, .Some(700_000)) == Layers { network: .None, rpc: .None }
-    assert layers_of(.Some(300_000), .None) == Layers { network: .Some(300_000), rpc: .None }
-    assert layers_of(.None, .None) == Layers { network: .None, rpc: .None }
-    assert layers_row(layers_of(.Some(300_000), .Some(700_000))) == "  layers    network 0.300   rpc 0.400"
-    assert layers_row(layers_of(.None, .Some(700_000))) == "  layers    network n/a   rpc n/a"
+test "the layers' line names the metadata layer in a run with an export, and only there" {
+    let known = nfspulse.layers.layers_of(.Some(300_000), .Some(700_000), .Some(900_000))
+    assert layers_row(known, true) == "  layers    network 0.300   rpc 0.400   metadata 0.200"
+    assert layers_row(nfspulse.layers.layers_of(.Some(300_000), .Some(700_000), .None), false) == "  layers    network 0.300   rpc 0.400"
+    // A layer that is not known is n/a, and the key stays.
+    assert layers_row(nfspulse.layers.layers_of(.Some(300_000), .Some(700_000), .None), true) == "  layers    network 0.300   rpc 0.400   metadata n/a"
+    assert layers_row(nfspulse.layers.layers_of(.None, .Some(700_000), .None), false) == "  layers    network n/a   rpc n/a"
 }
 
 test "the summary is the reference's: the run, and for each endpoint its label, the two rows and the layers" {
-    let text = render(10, 2000, [Part { label: "nfs1 (192.0.2.7)", handshake: handshakes_of([300_000, 340_000]), null: tally_of_ms([1, 2, 3]) }])
+    let text = render(10, 2000, [Part { label: "nfs1 (192.0.2.7)", handshake: handshakes_of([300_000, 340_000]), null: tally_of_ms([1, 2, 3]), getattr: .None }])
     let lines = text.split("\n")
     assert lines[0] == "nfspulse summary: NFSv3 over TCP, interval 10 ms, timeout 2000 ms"
     assert lines[1] == ""
@@ -227,11 +223,21 @@ test "the summary is the reference's: the run, and for each endpoint its label, 
     assert lines.len() == 16
 }
 
+test "in a run with an export the GETATTR probes have a row, and the layers a third" {
+    let text = render(10, 2000, [Part { label: "192.0.2.7", handshake: handshakes_of([300_000]), null: tally_of_ms([1]), getattr: .Some(tally_of_ms([4])) }])
+    let lines = text.split("\n")
+    assert lines[4].starts_with("  handshake        1       0")
+    assert lines[5].starts_with("  null             1       0       0       0     1.000")
+    assert lines[6] == "  getattr          1       0       0       0     4.000     4.000     4.000     4.000       n/a     4.000"
+    assert lines[7] == "  layers    network 0.300   rpc 0.700   metadata 3.000"
+    assert lines[8] == ""
+}
+
 test "every endpoint has its table, in the order given, with a blank line before each" {
     let text = render(100, 2000, [
-        Part { label: "192.0.2.7", handshake: handshakes_of([200_000]), null: tally_of_ms([1, 2, 3]) },
-        Part { label: "nfs2.example (192.0.2.8)", handshake: handshakes_of([]), null: tally_of_ms([]) },
-        Part { label: "2001:db8::7", handshake: handshakes_of([]), null: tally_of_ms([5]) },
+        Part { label: "192.0.2.7", handshake: handshakes_of([200_000]), null: tally_of_ms([1, 2, 3]), getattr: .None },
+        Part { label: "nfs2.example (192.0.2.8)", handshake: handshakes_of([]), null: tally_of_ms([]), getattr: .None },
+        Part { label: "2001:db8::7", handshake: handshakes_of([]), null: tally_of_ms([5]), getattr: .None },
     ])
     let lines = text.split("\n")
     assert lines[1] == ""

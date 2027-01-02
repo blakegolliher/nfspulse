@@ -43,6 +43,8 @@ They are in the earlier records. This record adds none.
 | 13 | Publication needs a separate approval. | Confirms the rule of the first brief: no release, no merge into `main`, no submission to Bloodfolio without it. |
 | 14 | Phase A0 is accepted for progression to phase A1, with four follow-ups from the independent review: the accounting after a failed write, the ledger's size limit for the reactor, the life of XIDs across reconnection, and the rules for deadlines and receive times. | [0008](0008-concurrency-model.md), [0014](0014-resource-policy.md), [validation-a1.md](../validation-a1.md). |
 | 15 | Phase B1 and the phases after it follow without waiting for the independent review, so that there is a demonstration that works and does as much as possible. Each phase is still committed, pushed and reported. | Lifts the rule of the brief "Road to Beta" that every phase is reviewed before the next begins. It changes nothing about decisions 7, 11 and 13: real servers, and anything that is published, still need the owner's word. |
+| 16 | One NFS server in the owner's lab, and one export of it, may be probed (2027-01-01). Their names are not in this repository, which is public. | Opens decisions 7 and 11 for that server and that export, and for nothing else. Probes at the default interval or slower, no mount, no write, no failure brought about on purpose. |
+| 17 | There is no machine with more than two processors for this work (2027-01-01). | The performance qualification of [0019](0019-performance-verdict.md) cannot be made and stays pending. Its criteria are not relaxed for that, and no claim about performance is made. What the beta says about it is the owner's to decide in phase D2. |
 
 ## Reasoning
 

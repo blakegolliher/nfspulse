@@ -258,6 +258,13 @@ change to the program.
   `provide { Stall(a, b) } { provide { TwoStalls(c, d, e, f) } { ... } }` a wait goes through
   `TwoStalls`, then `Stall`, then the world beneath.
 
+- It can let simulated servers act in a run whose loop the test does not see: the servers sit in
+  a `Shared<Mutex<Vec<Host>>>`, and the layer has them serve at the start of every `Poll.wait`
+  (`nfspulse.host.Attended`). What is linear in there is let go of with
+  `Shared.release_mutex_with(move hosts) { move all => ... }`.
+- A function that is not a test cannot provide the layers of the simulated world. It names the
+  services in its `needs`, and the test provides the world around the call.
+
 One caution that cost this phase a wrong conclusion. On the simulated host time passes only
 where something makes it pass: in a wait, a sleep, or a layer like the one above. Code
 between two clock readings takes no time at all, so a property that holds there may not hold
@@ -586,6 +593,19 @@ Each of these cost a failed build or a failed test.
 - `std.Tape` has `pick(n)` for a number below `n`.
 - `std.sys.Net.write` sends with `MSG_NOSIGNAL`, so a write to a connection that the peer has closed
   is an error and no SIGPIPE. For standard output there is `write_out_no_sigpipe`.
+
+**Written for the metadata path (phase B1)**
+
+- A closure that captures something cannot be stored in a local, and neither can one whose
+  parameter is `mut` or that fails. `let f = |x| ...` works without a capture. What would be a small
+  local helper elsewhere is a private function here.
+- Literals in a list, a tuple or a local that changes later need their suffix (`[3u64, 5, 7]`,
+  `let n = 0u64`), unless something else says the type.
+- `contract` clauses may call plain functions only.
+- A named constant is no pattern. `x if x == LIMIT` is.
+- `(try f()) is .Ok(x)` needs its parentheses.
+- There are no type aliases, and `u64` has no methods `min`, `max` and `clamp`: `std.num` has them as
+  functions. `f64` has the methods.
 
 ## Part 3: what we chose not to use
 

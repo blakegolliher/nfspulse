@@ -60,7 +60,7 @@ With `q = timeout / interval` in whole numbers:
 | The server answers | a few: those whose reply is on its way |
 | The server answers nothing, the client keeps up | `q + 1`: the calls of one timeout |
 | The server answers nothing and the client is held up at the worst moments | at most `2(q + 1) + 4` |
-| The same with a second timetable on the connection (the GETATTR probes of phase B1) | at most `4(q + 1) + 4` |
+| The same with a second timetable on the connection (the GETATTR probes of a run with an export) | at most `4(q + 1) + 4` |
 
 The 4 is the number of calls an endpoint may write in one turn of the reactor. Until phase
 A2 the third line was `3(q + 1) + 4`. It went down because a request is no longer written
@@ -75,7 +75,7 @@ No probe is ever dropped to keep a ledger small. What bounds the memory is the r
 refused: before anything is sent, the program works out the worst case for its settings
 over all its endpoints, and refuses a run that could need more than 1 GiB for its ledgers.
 
-### One timetable (NULL probes, phase A2)
+### One timetable (NULL probes: a run without an export)
 
 "In step" is the second row above, "worst case" the third. The chunks and the memory are those
 of the worst case, in bytes for one endpoint. The columns for several endpoints are the
@@ -93,7 +93,7 @@ a time in the moment of doubling.
 | 10 ms | 60 s | 6,001 | 12,006 | 190 | 589,824 | 592,896 | 4.5 MiB | 18 MiB | 57 MiB | 145 MiB | 1,811 |
 | 1 ms | 60 s | 60,001 | 120,006 | 1,878 | 5,818,368 | 5,842,944 | 45 MiB | 178 MiB | 557 MiB | 1.4 GiB (refused) | 183 |
 
-### Two timetables (NULL and GETATTR probes, from phase B1)
+### Two timetables (NULL and GETATTR probes: a run with an export)
 
 | Interval | Timeout | In step | Worst case | Chunks | Retained, 1 endpoint | Peak, 1 endpoint | Peak, 8 | 32 | 100 | 256 | Most endpoints in 1 GiB |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -112,10 +112,10 @@ only where an interval of 1 ms meets a timeout of a minute and many endpoints.
 
 ## Statistics
 
-Each endpoint has two histograms, one for its handshakes and one for its NULL probes. They are
-the reference's: three significant digits up to the timeout, in pieces of 1024 counts, 8 KiB
+Each endpoint has two histograms, one for its handshakes and one for its NULL probes, and a
+third for GETATTR in a run with an export. They are the reference's: three significant digits up to the timeout, in pieces of 1024 counts, 8 KiB
 each. A piece is allocated when the first latency falls into its range, and a range covers a
-doubling of the latency, so a run has a handful of pieces at first and gets one more when a
+doubling of the latency. The table is for two; with an export it is half as much again. A run has a handful of pieces at first and gets one more when a
 reply takes longer, or less long, than any before it. What they can come to is fixed by the
 timeout:
 
@@ -212,9 +212,10 @@ One run of each.
   the stacks of three threads come to some 2.5 to 4 MiB beside them. A kernel with transparent
   huge pages set to `always` may back a thread's stack with one page of 2 MiB, or not, from one
   run to the next.
-- **The kernel's memory for the sockets**: two sockets an endpoint at the most, with the
-  system's own buffer sizes.
+- **The kernel's memory for the sockets**: two sockets an endpoint at the most, three with an
+  export while its file handle is fetched, with the system's own buffer sizes.
 - **The allocator.** Freed chunks go back to the C library, which may keep them for the process.
   Whether the resident memory goes down again after a silent server answers was not measured.
-- **The second timetable, MOUNT and GETATTR** of phase B1, beyond the ledger's rows for two.
+- **Fetching the file handle.** An endpoint keeps the export's path, the credential and a
+  buffer for the reply until it has the handle: a few kilobytes that are then given back.
 - **Statistics over time** and what the display of phase C keeps.

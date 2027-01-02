@@ -59,8 +59,11 @@ system calls, or what the loop does when a real kernel behaves less kindly.
   reference handles and this build did not
   ([decisions/0015](decisions/0015-output-isolation.md),
   [0018](decisions/0018-continuous-runs.md)).
-- **Still missing:** a comparison against a real NFS server over a real network (phase D3,
-  with the owner's endpoints), and a run under CPU pressure (phase D2).
+- **A real NFS server was probed with phase B1**, for some seconds at a time: six addresses, no
+  probe lost, and the figures in the range of the reference's ([validation-b1.md](validation-b1.md),
+  section 3).
+- **Still missing:** long runs against it and other servers (phase D3), and a run under CPU
+  pressure (phase D2).
 - **Would show as:** latencies that differ from the reference's by more than the stated
   tolerance on the same server.
 
@@ -84,7 +87,8 @@ endpoints that is 100,000 sends a second from one thread.
   the client and can run it as several processes, so the same questions can be put on a
   better machine. The fallback is sketched in the decision record.
 - **Still needed:** the same matrix on a machine with four or more processors that does
-  nothing else, with the servers on another machine.
+  nothing else, with the servers on another machine. The owner has no such machine
+  ([decision 17](decisions/0012-owner-decisions-for-beta.md)), so this risk stays open.
 - **Would show as:** a failed slot check of `scripts/measure-reactor.py` for the Blood build
   in a setting where the reference passes.
 
@@ -159,6 +163,9 @@ Both were written by the same implementer from the same reading of the reference
   One defect is left out with the reason (R2). The five that ran into the time limit led to
   a sharper watchdog and to a contract in the reactor
   ([decisions/0013](decisions/0013-liveness-watchdog.md), R16).
+- **Phase B1: 23 of 168 new defects were not caught at first.** No whole run of the program had an
+  export, and a test of the reserved ports passed although no connection came about. Each has its
+  test now ([validation-b1.md](validation-b1.md), section 5).
 - **Would show as:** a review finding that no test catches. Each such finding gets a test
   before a fix.
 
@@ -255,11 +262,12 @@ and tested.
 
 - Likelihood very low: it needs a connection that lasts that long and a server that holds one
   reply back for all of it. Impact low for one sample, high for trust in a run of months.
-- **Open for the beta.** The mitigation that is proposed, a planned new connection long before
-  the 2^32nd call, and a test for it that needs no billions of calls, are in
-  [decisions/0007](decisions/0007-flight-ledger.md).
-- **Done about it:** `flights_tests.blood` drives a ledger over the 2^32nd call and has one test
-  that is named a known limit, so the day the mitigation is built that test has to change.
+- **Mitigated in phase B1.** From 2^31 calls on, a connection is replaced by a new one in the
+  first moment without a call in flight, and after 2^20 calls more in any case
+  ([decisions/0022](decisions/0022-planned-reconnection.md)). The tests lower the limit: no run
+  has made 2^31 calls.
+- **What is left:** the ledger itself still has the limit, and one test in `flights_tests.blood`
+  says so by its name. An endpoint no longer gets there.
 - **Would show as:** one answered probe with a latency that is too short, at a server that had
   left a call unanswered 2^32 calls before.
 

@@ -1,0 +1,67 @@
+/// The one port mapper procedure that nfspulse calls, from RFC 1833.
+///
+/// NFS has a fixed port, but the MOUNT service has not: a server may put it on any port and
+/// registers that port with its port mapper. Before nfspulse can ask the MOUNT service for an
+/// export's file handle, it asks the port mapper where the MOUNT service listens.
+///
+/// This is version 2 of the protocol, which knows plain port numbers only. That is enough to
+/// learn a TCP port, but some servers answer version 2 over IPv4 only. For an IPv6 target the
+/// user may have to give the port with `--mount-port` instead.
+namespace nfspulse.portmap
+
+/// The TCP port that every port mapper listens on (RFC 1833 section 3.1, `PMAP_PORT`).
+pub const PORT: u16 = 111
+
+/// The RPC program number of the port mapper (RFC 1833 section 3.1, `PMAP_PROG`).
+priv const PROGRAM: u32 = 100000
+
+/// The version of the protocol (RFC 1833 section 3.1, `PMAP_VERS`).
+priv const VERSION: u32 = 2
+
+/// Procedure number of `PMAPPROC_GETPORT` (RFC 1833 section 3.1).
+priv const PROCEDURE_GETPORT: u32 = 3
+
+/// The `prot` value for TCP (RFC 1833 section 3.1, `IPPROTO_TCP`).
+priv const PROTOCOL_TCP: u32 = 6
+
+/// `PMAPPROC_GETPORT` (RFC 1833 section 3.2): given a program, a version and a transport
+/// protocol, returns the port on which that program listens.
+pub const GETPORT: nfspulse.rpc.Procedure = nfspulse.rpc.Procedure { program: PROGRAM, version: VERSION, number: PROCEDURE_GETPORT }
+
+/// Appends the arguments of a GETPORT call that asks for the TCP port of `version` of `program`.
+// RFC 1833 section 3.1: the argument is a `mapping`: `prog`, `vers`, `prot`, `port`. Section
+// 3.2: GETPORT ignores `port`.
+pub fn put_getport_arguments(mut out: std.bytes.Bytes, program: u32, version: u32) {
+    out.push_u32_be(program)
+    out.push_u32_be(version)
+    out.push_u32_be(PROTOCOL_TCP)
+    out.push_u32_be(0)
+}
+
+/// Why the results of a GETPORT call could not be used.
+@derive(Copy, Eq, Show)
+pub enum Malformed {
+    /// The results were not encoded as RFC 1833 describes.
+    Xdr { cause: nfspulse.xdr.Error }
+    /// The port mapper named a port above 65535.
+    NotAPort { value: u32 }
+}
+
+pub fn Malformed.message(e: Malformed) -> str {
+    match e {
+        .Xdr { cause } => "malformed port mapper reply: ${cause.message()}",
+        .NotAPort { value } => "malformed port mapper reply: $value is not a TCP port",
+    }
+}
+
+/// The port in the results of a GETPORT call, or `None` if the program is not registered with
+/// the port mapper.
+// RFC 1833 section 3.1: the result is one `unsigned int`. Section 3.2: "A port value of zeros
+// means the program has not been registered."
+pub fn getport_result(results: [u8]) -> Option<u16> fails { Malformed } {
+    let r = std.bytes.Reader.new(results)
+    let value = nfspulse.xdr.u32(mut r) catch { cause => fail Malformed.Xdr { cause } }
+    nfspulse.xdr.finish(r) catch { cause => fail Malformed.Xdr { cause } }
+    if value > 65535 { fail Malformed.NotAPort { value } }
+    if value == 0 { .None } else { .Some(value.to_u16()) }
+}

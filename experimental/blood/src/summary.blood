@@ -1,9 +1,9 @@
 /// The summary that a run prints when it ends, and the counting behind it.
 ///
 /// Every endpoint has a table, as in the reference: a row for its handshake probes, a row for
-/// its NULL probes, and a line that divides the latency into layers. The text is the
-/// reference's, character for character (`src/output.rs`), so the two can be read by the same
-/// eye and the same script. The GETATTR row and the metadata layer come with phase B1.
+/// its NULL probes, a row for its GETATTR probes if the run has an export, and a line that
+/// divides the latency into layers. The text is the reference's, character for character
+/// (`src/output.rs`), so the two can be read by the same eye and the same script.
 ///
 /// What a run keeps of its samples is a `Tally` for each kind of probe of each endpoint: four
 /// counts, the two extremes, and a histogram of the latencies (`nfspulse.histogram`). None of
@@ -143,47 +143,6 @@ pub fn Tally.median(t: Tally) -> Option<u64> {
     t.percentile(500)
 }
 
-/// An estimate of where the latency of an endpoint goes.
-///
-/// The probes reach successively deeper into the server. A handshake is answered by the
-/// server's kernel, so it costs a network round trip and little else. A NULL call also passes
-/// through the server's RPC layer. A layer is what one probe takes beyond the probe before it,
-/// by their medians. These are estimates: each is a difference between the medians of separate
-/// probes sent at different moments, and the handshake travels on a connection of its own.
-///
-/// A layer is `None` when a probe it rests on has no median. It is never reported as zero in
-/// that case, because that would show a measurement that was not made.
-@derive(Copy, Eq, Show)
-pub struct Layers {
-    /// Time in the network: the handshake's median.
-    network: Option<u64>
-    /// Time in the server's RPC layer: what NULL takes beyond the handshake.
-    rpc: Option<u64>
-}
-
-/// Divides the latency into layers, from the medians of the handshake and of NULL.
-///
-/// The upper edge of the network layer is the handshake's median, but never above NULL's:
-/// noise can put the median of the shallower probe above that of the deeper one, and the
-/// layer between them would come out negative.
-pub fn layers_of(handshake_ns: Option<u64>, null_ns: Option<u64>) -> Layers {
-    let network: Option<u64> = match handshake_ns {
-        .None => .None,
-        .Some(handshake) => match null_ns {
-            .Some(null) => .Some(std.num.min(handshake, null)),
-            .None => .Some(handshake),
-        },
-    }
-    let rpc: Option<u64> = match network {
-        .None => .None,
-        .Some(bottom) => match null_ns {
-            .Some(top) => .Some(top.saturating_sub(bottom)),
-            .None => .None,
-        },
-    }
-    Layers { network, rpc }
-}
-
 /// A latency in milliseconds with three decimals, or "n/a".
 ///
 /// The reference formats the latency as a floating-point number of milliseconds, and so does
@@ -228,9 +187,11 @@ pub fn row(name: str, t: Tally) -> str {
     line
 }
 
-/// The line that divides an endpoint's latency into layers.
-pub fn layers_row(layers: Layers) -> str {
-    "  ${left("layers", LABEL_WIDTH)}network ${milliseconds(layers.network)}   rpc ${milliseconds(layers.rpc)}"
+/// The line that divides an endpoint's latency into layers. The metadata layer is listed only
+/// if GETATTR probes were part of the run.
+pub fn layers_row(layers: nfspulse.layers.Layers, with_metadata: bool) -> str {
+    let line = "  ${left("layers", LABEL_WIDTH)}network ${milliseconds(layers.network)}   rpc ${milliseconds(layers.rpc)}"
+    if with_metadata { "$line   metadata ${milliseconds(layers.metadata)}" } else { line }
 }
 
 /// One endpoint's part of the summary.
@@ -241,6 +202,8 @@ pub struct Part {
     handshake: Tally
     /// What its NULL probes came to.
     null: Tally
+    /// What its GETATTR probes came to, if the run has an export.
+    getattr: Option<Tally>
 }
 
 /// The whole summary of a run: a title, a table for each endpoint in the order of `parts`, and
@@ -254,7 +217,13 @@ pub fn render(interval_ms: u64, timeout_ms: u64, parts: [Part]) -> str {
         text.push_line(heading())
         text.push_line(row("handshake", part.handshake))
         text.push_line(row("null", part.null))
-        text.push_line(layers_row(layers_of(part.handshake.median(), part.null.median())))
+        match part.getattr {
+            .Some(getattr) => {
+                text.push_line(row("getattr", getattr))
+                text.push_line(layers_row(nfspulse.layers.layers_of(part.handshake.median(), part.null.median(), getattr.median()), true))
+            },
+            .None => text.push_line(layers_row(nfspulse.layers.layers_of(part.handshake.median(), part.null.median(), .None), false)),
+        }
     }
     text.push_line("")
     // What the figures mean, in the reference's lines, which fit a terminal of 80 columns.

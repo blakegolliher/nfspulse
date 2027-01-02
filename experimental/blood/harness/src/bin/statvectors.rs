@@ -237,42 +237,48 @@ fn format_cases(out: &mut String) {
 
 fn layer_cases(out: &mut String) {
     let mut dice = Dice(0x5eed_0003_cafe_f00d);
-    let mut medians: Vec<(Option<u64>, Option<u64>)> = vec![
-        (None, None),
-        (Some(300_000), None),
-        (None, Some(700_000)),
-        (Some(300_000), Some(700_000)),
-        (Some(700_000), Some(300_000)),
-        (Some(500_000), Some(500_000)),
-        (Some(0), Some(0)),
+    let mut medians: Vec<[Option<u64>; 3]> = vec![
+        [None, None, None],
+        [Some(300_000), None, None],
+        [None, Some(700_000), None],
+        [None, None, Some(900_000)],
+        [Some(300_000), Some(700_000), None],
+        [Some(700_000), Some(300_000), None],
+        [Some(500_000), Some(500_000), None],
+        [Some(0), Some(0), Some(0)],
+        [Some(300_000), Some(700_000), Some(900_000)],
+        [Some(900_000), Some(700_000), Some(300_000)],
+        [Some(300_000), Some(900_000), Some(700_000)],
+        [Some(700_000), Some(300_000), Some(900_000)],
+        [Some(900_000), None, Some(700_000)],
+        [Some(300_000), None, Some(700_000)],
+        [None, Some(900_000), Some(700_000)],
     ];
-    while medians.len() < 50 {
-        let handshake = if dice.roll(6) == 0 {
-            None
-        } else {
-            Some(dice.roll(5_000_000))
-        };
-        let null = if dice.roll(6) == 0 {
-            None
-        } else {
-            Some(dice.roll(5_000_000))
-        };
-        medians.push((handshake, null));
+    while medians.len() < 120 {
+        medians.push([(); 3].map(|()| {
+            if dice.roll(6) == 0 {
+                None
+            } else {
+                Some(dice.roll(5_000_000))
+            }
+        }));
     }
     writeln!(out, "test \"the reference's layers\" {{").unwrap();
-    for (handshake, null) in medians {
+    for [handshake, null, getattr] in medians {
         let layers = Layers::from_medians(ProbeMedians {
             handshake: handshake.map(Duration::from_nanos),
             null: null.map(Duration::from_nanos),
-            getattr: None,
+            getattr: getattr.map(Duration::from_nanos),
         });
         writeln!(
             out,
-            "    assert layers_of({}, {}) == Layers {{ network: {}, rpc: {} }}",
+            "    assert nfspulse.layers.layers_of({}, {}, {}) == nfspulse.layers.Layers {{ network: {}, rpc: {}, metadata: {} }}",
             option_text(handshake.map(Duration::from_nanos)),
             option_text(null.map(Duration::from_nanos)),
+            option_text(getattr.map(Duration::from_nanos)),
             option_text(layers.network),
             option_text(layers.rpc),
+            option_text(layers.metadata),
         )
         .unwrap();
     }

@@ -11,23 +11,30 @@
 //!
 //! ```text
 //! fakefarm --port P [--healthy N] [--delayed N --delay-us D] [--silent N]
-//!          [--closing N --close-after-calls C]
+//!          [--closing N --close-after-calls C] [--refusing N]
+//!          [--getattr-delay-us D]
 //! ```
 //!
 //! The servers are numbered in that order: first the healthy ones, which
 //! answer at once; then the delayed ones, which answer after `D`
 //! microseconds; then the silent ones, which read every call and answer
 //! none; then the closing ones, which close each connection after `C`
-//! answers. Server number `n`, counted from zero, listens at
+//! answers; then the refusing ones, which answer NULL at once and do not
+//! hand out the file handle of their export (MNT3ERR_ACCES). Server number `n`, counted from zero, listens at
 //! 127.0.(n / 254).(n % 254 + 1): the first 254 at 127.0.0.(n+1).
 //!
 //! Standard output, one JSON object per line:
 //!
 //! * at once: `{"servers":N,"port":P}`
 //! * for the line `calls` on standard input: for each server one object
-//!   `{"server":n,"kind":"healthy","connections":K,"at_us":[...]}` with the
-//!   arrival time of every call since the last time, in microseconds since
-//!   this program started, then `{"end":"calls"}`
+//!   `{"server":n,"kind":"healthy","connections":K,"at_us":[...],"getattr_at_us":[...],"mnt":M}`
+//!   with the arrival time of every NULL call and of every GETATTR call since
+//!   the last time, in microseconds since this program started, and how many
+//!   MNT calls came, then `{"end":"calls"}`
+//!
+//! Each server has the export `/export`, and its port serves MOUNT as well:
+//! a client finds the handle with `--export /export --mount-port P`. Every
+//! server answers GETATTR after `--getattr-delay-us`.
 //!
 //! The program ends when standard input closes.
 
@@ -40,7 +47,10 @@ use std::time::{Duration, Instant};
 #[path = "../../../../../tests/support/fake_nfs_server.rs"]
 mod fake_nfs_server;
 
-use fake_nfs_server::{Behavior, FakeNfsServer, Stall};
+use fake_nfs_server::{
+    Behavior, FakeNfsServer, MOUNT_PROCEDURE_MNT, MOUNT_PROGRAM, NFS_PROCEDURE_GETATTR,
+    NFS_PROCEDURE_NULL, NFS_PROGRAM, Stall,
+};
 
 /// Longer than any run: a server that is silent for this long answers
 /// nothing.
@@ -61,7 +71,12 @@ struct Farm {
     silent: u64,
     closing: u64,
     close_after_calls: u64,
+    refusing: u64,
+    getattr_delay: Duration,
 }
+
+/// MNT3ERR_ACCES (RFC 1813 section 5.1.5).
+const MOUNT_ACCESS_DENIED: u32 = 13;
 
 fn main() -> ExitCode {
     let started = Instant::now();
@@ -100,6 +115,16 @@ fn main() -> ExitCode {
             ..Behavior::default()
         };
         kinds.push(("closing", behavior));
+    }
+    for _ in 0..farm.refusing {
+        let behavior = Behavior {
+            mount_refusal: Some(MOUNT_ACCESS_DENIED),
+            ..Behavior::default()
+        };
+        kinds.push(("refusing", behavior));
+    }
+    for (_, behavior) in &mut kinds {
+        behavior.getattr_delay = farm.getattr_delay;
     }
 
     let mut servers = Vec::with_capacity(kinds.len());
@@ -153,19 +178,24 @@ fn write_calls(
     for (number, (kind, server)) in servers.iter().enumerate() {
         let calls = server.take_received_calls();
         let connections = server.take_accepted_connection_count();
-        let times: Vec<String> = calls
-            .iter()
-            .map(|call| {
-                call.received_at
-                    .duration_since(started)
-                    .as_micros()
-                    .to_string()
-            })
-            .collect();
+        let times_of = |program: u32, procedure: u32| -> Vec<String> {
+            calls
+                .iter()
+                .filter(|call| (call.program, call.procedure) == (program, procedure))
+                .map(|call| {
+                    call.received_at
+                        .duration_since(started)
+                        .as_micros()
+                        .to_string()
+                })
+                .collect()
+        };
         writeln!(
             output,
-            "{{\"server\":{number},\"kind\":\"{kind}\",\"connections\":{connections},\"at_us\":[{}]}}",
-            times.join(",")
+            "{{\"server\":{number},\"kind\":\"{kind}\",\"connections\":{connections},\"at_us\":[{}],\"getattr_at_us\":[{}],\"mnt\":{}}}",
+            times_of(NFS_PROGRAM, NFS_PROCEDURE_NULL).join(","),
+            times_of(NFS_PROGRAM, NFS_PROCEDURE_GETATTR).join(","),
+            times_of(MOUNT_PROGRAM, MOUNT_PROCEDURE_MNT).len()
         )?;
     }
     writeln!(output, "{{\"end\":\"calls\"}}")
@@ -181,6 +211,8 @@ fn farm_from_arguments() -> Result<Farm, String> {
         silent: 0,
         closing: 0,
         close_after_calls: 1,
+        refusing: 0,
+        getattr_delay: Duration::ZERO,
     };
     let mut arguments = std::env::args().skip(1);
     while let Some(name) = arguments.next() {
@@ -201,6 +233,8 @@ fn farm_from_arguments() -> Result<Farm, String> {
             "--silent" => farm.silent = number,
             "--closing" => farm.closing = number,
             "--close-after-calls" => farm.close_after_calls = number,
+            "--refusing" => farm.refusing = number,
+            "--getattr-delay-us" => farm.getattr_delay = Duration::from_micros(number),
             _ => return Err(format!("unknown option {name}")),
         }
     }
@@ -211,7 +245,8 @@ fn farm_from_arguments() -> Result<Farm, String> {
         .healthy
         .saturating_add(farm.delayed)
         .saturating_add(farm.silent)
-        .saturating_add(farm.closing);
+        .saturating_add(farm.closing)
+        .saturating_add(farm.refusing);
     if servers == 0 || servers > MAX_SERVERS {
         return Err(format!(
             "{servers} servers were asked for; give 1 to {MAX_SERVERS}"

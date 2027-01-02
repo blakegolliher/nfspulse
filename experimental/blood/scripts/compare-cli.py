@@ -50,6 +50,16 @@ COMMAND_LINES = [
     ["--port", "abc", "x"],
     ["--port=-1", "x"],
     ["--export"],
+    ["--export", "", "y"],
+    ["--export=", "y"],
+    # MOUNT takes a path of at most 1024 bytes. The text that is refused counts bytes, not letters.
+    ["--export", "x" * 1025, "y"],
+    ["--export", "\u00e9" * 513, "y"],
+    ["--export", "/a", "--export", "/b", "y"],
+    # Accepted as they are, so that the run ends at the name that does not exist.
+    ["--count", "1", "--export", "/", "no-such-host.invalid"],
+    ["--count", "1", "--export", "x" * 1024, "no-such-host.invalid"],
+    ["--count", "1", "--export", "/a b", "--mount-port", "65535", "--reserved-port", "no-such-host.invalid"],
     ["--mount-port", "0", "--export", "/x", "y"],
     ["--mount-port", "65536", "--export", "/x", "y"],
     ["--count", "1", "--count", "2", "x"],
@@ -90,6 +100,13 @@ def answer(program, arguments):
     return (run.stdout.decode(errors="replace"), run.stderr.decode(errors="replace"), run.returncode)
 
 
+def shorten(argument):
+    """An argument as the report shows it: quoted if it must be, and cut if it is long."""
+    if len(argument) > 40:
+        argument = f"{argument[:8]}...({len(argument.encode())} bytes)"
+    return repr(argument) if argument == "" or " " in argument else argument
+
+
 def main():
     reference = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "build/reference/release/nfspulse")
     blood = sys.argv[2] if len(sys.argv) > 2 else os.path.join(HERE, "build/nfspulse")
@@ -100,7 +117,7 @@ def main():
 
     same = expected_differences = failures = 0
     for arguments in COMMAND_LINES:
-        shown = " ".join(repr(a) if a == "" or " " in a else a for a in arguments) or "(no arguments)"
+        shown = " ".join(shorten(a) for a in arguments) or "(no arguments)"
         ours, theirs = answer(blood, arguments), answer(reference, arguments)
         reason = KNOWN_DIFFERENCES.get(tuple(arguments))
         if ours == theirs:

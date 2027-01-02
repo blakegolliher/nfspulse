@@ -7,7 +7,7 @@ priv fn xid(raw: u32) -> nfspulse.rpc.Xid {
 
 /// A call for slot `slot`, sent at `sent_ns` with a timeout of 100 ns.
 priv fn call(slot: u64, sent_ns: u64) -> Flight {
-    Flight { slot, scheduled_ns: slot * 10, sent_ns, deadline_ns: sent_ns + 100, sent_late: false }
+    Flight { kind: .Null, slot, scheduled_ns: slot * 10, sent_ns, deadline_ns: sent_ns + 100, sent_late: false }
 }
 
 /// The call that `settle` gives up at `now_ns`, if it gives one up. Seats that it gives back
@@ -671,7 +671,7 @@ priv fn Turns.turn(mut t: Turns, mut f: Flights, read_ns: u64, write_ns: u64, ex
         let due_ns = t.next_slot * t.interval_ns
         // In time by the batch's reading, and still in time at the moment of the write.
         if t.batch_read_ns - due_ns <= t.timeout_ns && write_ns - due_ns <= t.timeout_ns {
-            f.launch(Flight { slot: t.next_slot, scheduled_ns: due_ns, sent_ns: write_ns, deadline_ns: write_ns + t.timeout_ns, sent_late: false })
+            f.launch(Flight { kind: .Null, slot: t.next_slot, scheduled_ns: due_ns, sent_ns: write_ns, deadline_ns: write_ns + t.timeout_ns, sent_late: false })
             written += 1
         }
         t.next_slot += 1

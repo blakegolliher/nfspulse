@@ -482,7 +482,7 @@ test "a connection whose socket the poller will not watch is not used: it is clo
             if when == .AtOnce {
                 .Disconnected { why: .CannotWait { cause: refused.clone() }, retry_in_ns: wait }
             } else {
-                .CannotConnect { why: refused.clone(), retry_in_ns: wait }
+                .CannotConnect { why: .Connection { why: .Socket { cause: refused.clone() } }, retry_in_ns: wait }
             }
         })
     }
@@ -504,7 +504,7 @@ test "an attempt to connect that is under way is given up at once when the syste
         }
     }
     check_fourth_attempt_stands(played, |wait: Option<u64>| -> nfspulse.endpoint.What {
-        .CannotConnect { why: std.sys.io_of(std.os.ENOPROTOOPT, ""), retry_in_ns: wait }
+        .CannotConnect { why: .Connection { why: .Socket { cause: std.sys.io_of(std.os.ENOPROTOOPT, "") } }, retry_in_ns: wait }
     })
 }
 
@@ -515,7 +515,7 @@ test "an attempt to connect that ends badly is no connection: it is told with th
         }
     }
     check_fourth_attempt_stands(played, |wait: Option<u64>| -> nfspulse.endpoint.What {
-        .CannotConnect { why: std.sys.io_of(std.os.ECONNREFUSED, ""), retry_in_ns: wait }
+        .CannotConnect { why: .Connection { why: .Connect { cause: std.sys.io_of(std.os.ECONNREFUSED, "") } }, retry_in_ns: wait }
     })
 }
 
@@ -783,7 +783,7 @@ test "where the system refuses the option no connection is used: every attempt f
     assert played.counters[0].failed_attempts == 5
     for what in link_events_of(played.events, 0) {
         match what {
-            .CannotConnect { why, .. } => assert why == std.sys.io_of(std.os.ENOPROTOOPT, ""),
+            .CannotConnect { why, .. } => assert why == .Connection { why: .Socket { cause: std.sys.io_of(std.os.ENOPROTOOPT, "") } },
             .Handshake { .. } => {},
             _ => assert false,
         }
@@ -1829,7 +1829,7 @@ priv fn foretold(played: Played, n: u64, setup: Setup, of: u64) -> Vec<Told> nee
                         counted = true
                     },
                     .Refused { at_ns } => if at_ns <= sent_ns + setup.order.timeout_ns && at_ns <= end_ns {
-                        told[flying[position]].sample.outcome = .ErrorReply { why: .Rejected { why: .ProgramUnavailable } }
+                        told[flying[position]].sample.outcome = .ErrorReply { why: .Rejected { kind: .Null, why: .ProgramUnavailable } }
                         counted = true
                     },
                     _ => {},

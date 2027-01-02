@@ -73,6 +73,9 @@ The program never mounts a filesystem and never sends an NFS procedure that writ
 - The reactor's one wait always has a time limit, and it is what paces the loop. Whatever an
   endpoint or its handshake probe can be waiting for (a slot, a deadline, an attempt to
   connect, and whatever a later phase adds) must show in its `wake_ns`.
+- A file handle, a user name and everything else that a server sends is data of a length that is
+  checked before it is used, and text from outside (a name on the command line, a server's words) is
+  never written to a terminal as it came.
 - A fault of the loop itself is `nfspulse.reactor.Failure`, ends the run with status 3, and is
   never told as lost probes ([docs/decisions/0016](docs/decisions/0016-engine-failure.md)).
 - The thread that probes writes to no stream and waits for no writer. Text goes to an
@@ -128,6 +131,12 @@ The program never mounts a filesystem and never sends an NFS procedure that writ
   a test layer makes it pass. A real host can hold the program up anywhere. Before you
   conclude that something cannot happen, ask whether a stall between two particular lines
   would make it happen, and write the layer that puts one there.
+- A test that looks at one detail of a run also checks that the run did what it was for: that
+  the connections were made and the probes answered. The simulated network refuses what it does
+  not know, such as a source port, and a test of the source ports passed for that reason while
+  every attempt to connect failed.
+- A whole run of the program with an export is tested with `run_against` in
+  `headless_tests.blood`. Its servers (`nfspulse.host.attended`) act whenever the program waits.
 - `Outbox.direct` and `Outbox.held` are for tests only, as are the functions at the end of
   `reactor_tests.blood`'s farm section, which exist because a private method is for its file
   alone and `reactor_a2_tests.blood` needs them.
@@ -153,6 +162,7 @@ scripts/compare-probe.py           # it compares times; add --strict on an idle 
 scripts/compare-probe.py --self-test
 scripts/ring-bound-search.py       # the ledger's size limit, over every placement of stalls
 scripts/output-and-signals.py      # the program with readers that stop, are slow or gone, and real signals
+scripts/privileged-ports.py        # a port mapper at port 111 and source ports below 1024, in a network of its own
 scripts/mutation-check.py [NAME]   # all planted defects, or those in files matching NAME
 scripts/mutation-check.py --named TEXT   # the planted defects whose name contains TEXT
 scripts/validate.sh                # the correctness suite: everything above except the mutation check
@@ -200,4 +210,5 @@ one before is pushed and reported. A finding from a review that arrives meanwhil
 before new work is put on top of what it is about.
 
 No probe is sent to a real NFS server until the owner has named the endpoint and authorized
-it. No failure is injected into real storage without a separate approval.
+it. One server and one export are ([decision 16](docs/decisions/0012-owner-decisions-for-beta.md)),
+for probes at the default interval or slower; their names stay out of this repository. No failure is injected into real storage without a separate approval.

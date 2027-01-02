@@ -1,0 +1,79 @@
+/// Where the latency of an endpoint goes, estimated from the medians of its probes.
+///
+/// The probes reach successively deeper into the server. A handshake is answered by the
+/// server's kernel, so it costs a network round trip and little else. A NULL call also passes
+/// through the server's RPC layer, and a GETATTR call through its metadata path as well. A layer
+/// is what one probe takes beyond the probe before it. These are estimates: each is a difference
+/// between the medians of separate probes sent at different moments, and the handshake travels
+/// on a connection of its own.
+///
+/// The same rules hold for a whole run in the summary, for one second of a JSON line, and for
+/// one second on the graph. `Boundaries` are the edges between the layers, which the graph
+/// needs to stack them, and `Layers` how thick each is.
+namespace nfspulse.layers
+
+/// The upper edge of each layer, as a latency counted from zero. `None` if it is not known.
+@derive(Copy, Eq, Show)
+pub struct Boundaries {
+    network_top: Option<u64>
+    rpc_top: Option<u64>
+    /// The median of GETATTR.
+    metadata_top: Option<u64>
+}
+
+/// The time that each layer takes.
+///
+/// A layer is `None` when a probe it rests on has no median. It is never reported as zero in
+/// that case, and its share is never added to another layer, because either would show a
+/// measurement that was not made.
+@derive(Copy, Eq, Show)
+pub struct Layers {
+    /// Time in the network: the handshake's median.
+    network: Option<u64>
+    /// Time in the server's RPC layer: what NULL takes beyond the handshake.
+    rpc: Option<u64>
+    /// Time in the server's metadata path: what GETATTR takes beyond NULL.
+    metadata: Option<u64>
+}
+
+/// Finds the edges between the layers from the median of each kind of probe.
+///
+/// The upper edge of each layer is the median of its probe, but never above the edge of the
+/// layer over it: noise can put the median of a shallower probe above that of a deeper one,
+/// and the layer between them would come out negative. A probe is only held below the nearest
+/// edge above it that is known.
+pub fn boundaries_of(handshake_ns: Option<u64>, null_ns: Option<u64>, getattr_ns: Option<u64>) -> Boundaries {
+    let rpc_top = at_most(null_ns, getattr_ns)
+    // If NULL has no median, the handshake is still held below GETATTR, so that the network
+    // layer cannot exceed the whole.
+    let network_top = at_most(handshake_ns, if rpc_top.is_some() { rpc_top } else { getattr_ns })
+    Boundaries { network_top, rpc_top, metadata_top: getattr_ns }
+}
+
+/// How thick each layer between these edges is.
+pub fn Boundaries.layers(b: Boundaries) -> Layers {
+    Layers { network: b.network_top, rpc: thickness(b.network_top, b.rpc_top), metadata: thickness(b.rpc_top, b.metadata_top) }
+}
+
+/// Divides the latency into layers, from the median of each kind of probe.
+pub fn layers_of(handshake_ns: Option<u64>, null_ns: Option<u64>, getattr_ns: Option<u64>) -> Layers {
+    boundaries_of(handshake_ns, null_ns, getattr_ns).layers()
+}
+
+/// `median`, lowered to `ceiling` if it lies above. Without a ceiling there is no deeper probe to
+/// stay below.
+priv fn at_most(median: Option<u64>, ceiling: Option<u64>) -> Option<u64> {
+    let .Some(ns) = median else { return .None }
+    match ceiling {
+        .Some(most) => .Some(std.num.min(ns, most)),
+        .None => .Some(ns),
+    }
+}
+
+/// The distance between the two edges of a layer, or `None` if either is unknown.
+priv fn thickness(bottom: Option<u64>, top: Option<u64>) -> Option<u64> {
+    let .Some(low) = bottom else { return .None }
+    let .Some(high) = top else { return .None }
+    // `at_most` has made sure that the top is not below the bottom.
+    .Some(high.saturating_sub(low))
+}

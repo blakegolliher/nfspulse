@@ -57,18 +57,18 @@ Every major choice of the reference falls into one of five classes:
 | Disconnect: every call in flight is lost at once; probes due while the link is down are lost, and not late unless the client is further behind than the timeout | Contract | Kept (the exception since phase A0) |
 | Reconnecting after 250 ms, doubling to 5 s | Contract | Kept (`endpoint.blood`) |
 | Handshake probe: once a second, a new connection, `connect()` timed, capped at 900 ms | Contract | Kept (`handshake.blood`); see [decisions/0017](decisions/0017-handshake-probe.md) |
-| Layers as differences of medians, clamped at zero, never invented | Contract | Network and RPC: kept (`summary.blood`). Metadata comes with its probe in phase B1 |
+| Layers as differences of medians, clamped at zero, never invented | Contract | Kept (`layers.blood`) |
 | Summary layout, JSON schema, completeness rule of a JSON second | Contract | Layout of the summary: kept. JSON: phase B3 |
 | Percentiles of the summary from a histogram with 3 significant digits | Contract (the numbers), History (the means) | Kept, to the nanosecond (`histogram.blood`); see [decisions/0018](decisions/0018-continuous-runs.md) |
 | Without `--count` and without a terminal: probe until SIGINT, SIGTERM or SIGHUP, then the summary | Contract | Kept (`headless.blood`) |
 | Terminal UI: panels, keys, colours | Contract | Phase C |
-| XDR, ONC RPC v2, record marking, AUTH_NONE and AUTH_SYS, NFSv3 NULL and GETATTR, MOUNT v3, port mapper v2 | Protocol | XDR, RPC and NULL are here. The rest: phase B1 |
-| Only NULL and GETATTR are ever sent to NFS; nothing is mounted | Contract and Protocol | Kept. This build sends NULL only |
+| XDR, ONC RPC v2, record marking, AUTH_NONE and AUTH_SYS, NFSv3 NULL and GETATTR, MOUNT v3, port mapper v2 | Protocol | Kept (`xdr`, `rpc`, `nfs3`, `mount`, `portmap`) |
+| Only NULL and GETATTR are ever sent to NFS; nothing is mounted | Contract and Protocol | Kept |
 | Record size limit of 64 KiB; fragments reassembled | Protocol (the marking), History (the limit) | Kept, limit included |
 | Non-blocking socket and readiness waiting with a deadline | Linux | Kept, through `std.sys.Poll` (epoll with a nanosecond timeout) |
 | `TCP_USER_TIMEOUT` on the RPC connection, so a dead peer is noticed | Linux | Kept (`sockopt.blood`), through the one foreign call of the program. See [decisions/0009](decisions/0009-tcp-user-timeout.md) |
-| Reserved source port by `bind` before `connect` | Linux and Protocol | Phase B1 |
-| Identity read from `/proc/self/status` | Rust (avoids a crate feature) | Free; phase B1 |
+| Reserved source port by `bind` before `connect` | Linux and Protocol | Kept, with one search for all endpoints (`connection.blood`). See [decisions/0021](decisions/0021-source-ports.md) |
+| Identity read from `/proc/self/status` | Rust (avoids a crate feature) | Kept (`identity.blood`): the standard library has no call for the effective uid either |
 | Static musl binary | Contract of the release, Linux | Phase D; not yet possible to verify here, see [feasibility.md](feasibility.md) |
 | One OS thread per prober and per handshake prober | Rust and History | Changed: one reactor in one thread. See [decisions/0008](decisions/0008-concurrency-model.md) |
 | One unbounded channel of events to the main thread | Rust and History | Changed: a vector that is emptied every turn, and a bounded queue for each output stream. See [decisions/0015](decisions/0015-output-isolation.md) |
@@ -343,6 +343,7 @@ The texts are the reference's, compared by the generated vectors
 | A run | Refusals; targets to endpoints; the limits; the sentences; whole runs, counted and until a signal, against several simulated servers with captured output; every exit status | `headless_tests` |
 | Whole program, against the reference | Text of the command lines; server behaviours on loopback, with stated tolerances; many servers on loopback with a check of every slot | `scripts/compare-cli.py`, `scripts/compare-probe.py`, `scripts/measure-reactor.py` |
 | The program with real pipes and signals | Readers that stop, are slow or have gone; told to stop, once and twice; open files | `scripts/output-and-signals.py` |
+| The port mapper and reserved source ports, over real sockets | Which calls go to which port, as which user, from which source port; what is said without the right to such a port | `scripts/privileged-ports.py` |
 | The program over an hour | Memory, open files, threads, and every slot of the healthy servers | `scripts/soak.py` |
 | `TCP_USER_TIMEOUT` at work | A server that vanishes behind a firewall rule (needs root) | `scripts/user-timeout-behaviour.py` |
 | The tests themselves | Planted defects, each of which a test must catch by failing | `scripts/mutation-check.py` |
@@ -352,15 +353,6 @@ The texts are the reference's, compared by the generated vectors
 
 None of this is built. Each item is a question that its phase answers with a decision record
 and an experiment. The phases are in [milestones.md](milestones.md).
-
-### Phase B1: the metadata path
-
-The port mapper, MOUNT and GETATTR are more of what `xdr.blood` and `rpc.blood` already do, and
-AUTH_SYS is already encoded and compared with the reference. What is new is where the file
-handle is fetched. In the reference each endpoint's thread blocks for it, as part of connecting.
-One reactor may not block for one server, so here it has to be one more state machine beside the
-endpoint, with a deadline that shows in its `wake_ns`. [milestones.md](milestones.md) has the
-proposed scope.
 
 ### Phases B2 and B3: statistics and output
 

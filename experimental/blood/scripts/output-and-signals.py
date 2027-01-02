@@ -842,10 +842,21 @@ def case_too_few_open_files():
 def case_descriptors_held():
     """What a run really holds open stays within what is counted before the run: two for
     each endpoint and 16 more. Half of the servers close their connections all the time."""
-    endpoints = 40
-    farm = Farm(healthy=20, closing=20, close_after=2)
+    return descriptors_held(Farm(healthy=20, closing=20, close_after=2), 2, [])
+
+
+def case_descriptors_held_with_an_export():
+    """The same with an export: three for each endpoint, as the file handle is asked for over a
+    connection of its own. The silent servers never hand it out, so they are asked all the
+    time, with the connection to the NFS port and a handshake open beside it."""
+    farm = Farm(healthy=10, silent=20, closing=10, close_after=2)
+    return descriptors_held(farm, 3, ["--export", "/export", "--mount-port", str(farm.port)])
+
+
+def descriptors_held(farm, each, extra):
+    endpoints = farm.count
     try:
-        process = start(PROGRAM, run_args(farm, 5, 500), subprocess.PIPE, subprocess.DEVNULL)
+        process = start(PROGRAM, extra + run_args(farm, 5, 500), subprocess.PIPE, subprocess.DEVNULL)
         out = Collector(process.stdout)
         counts, sockets, others = [], [], []
         until = time.monotonic() + 4.0
@@ -872,8 +883,8 @@ def case_descriptors_held():
         check(status == 0, f"exit status {status}")
         check(len(counts) > 100, f"only {len(counts)} looks at the open files")
         most = max(counts)
-        check(most <= 2 * endpoints + OTHER_DESCRIPTORS, f"{most} open files with {endpoints} endpoints, above the {2 * endpoints + OTHER_DESCRIPTORS} that are counted before a run")
-        check(max(sockets) <= 2 * endpoints, f"{max(sockets)} sockets with {endpoints} endpoints: more than two for each")
+        check(most <= each * endpoints + OTHER_DESCRIPTORS, f"{most} open files with {endpoints} endpoints, above the {each * endpoints + OTHER_DESCRIPTORS} that are counted before a run")
+        check(max(sockets) <= each * endpoints, f"{max(sockets)} sockets with {endpoints} endpoints: more than {each} for each")
         beside = max(others)
         check(beside <= OTHER_DESCRIPTORS, f"{beside} open files that are no sockets, above the {OTHER_DESCRIPTORS} that are counted")
         return f"in {len(counts)} looks at most {most} open files with {endpoints} endpoints: at most {max(sockets)} sockets, and {beside} other files of {OTHER_DESCRIPTORS} counted"
@@ -905,6 +916,7 @@ CASES = [
     ("server-resets", case_server_resets),
     ("too-few-open-files", case_too_few_open_files),
     ("descriptors-held", case_descriptors_held),
+    ("descriptors-held-with-an-export", case_descriptors_held_with_an_export),
 ]
 
 

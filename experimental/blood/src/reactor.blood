@@ -5,7 +5,7 @@
 /// moment at which any endpoint has something to do. Nothing in a turn blocks but that wait.
 ///
 /// What a turn does for one endpoint is bounded: it starts at most one connection attempt and
-/// one handshake, writes at most `SENDS_PER_TURN` requests, takes at most `SLOTS_PER_TURN`
+/// one handshake, or does one thing for the file handle of an export, writes at most `SENDS_PER_TURN` requests, takes at most `SLOTS_PER_TURN`
 /// slots from the timetable, gives up at most `SETTLES_PER_TURN` calls, and reads once, at
 /// most `READ_MAX` bytes, whose replies it then handles. An endpoint with more to do than that
 /// is served again in the next turn, after the others, and the wait between the two turns does
@@ -117,6 +117,8 @@ pub struct Reactor {
     priv endpoints: Vec<nfspulse.endpoint.Endpoint>
     /// The handshake probe of each endpoint, in the order of `endpoints`.
     priv shakers: Vec<nfspulse.handshake.Shaker>
+    /// The search for source ports below 1024, one for all connections.
+    priv ports: nfspulse.connection.Ports
     /// What the last wait reported.
     priv ready: Vec<std.sys.PollEvent>
     /// Between the two halves of a turn: the moment until which the second half may wait.
@@ -142,6 +144,7 @@ pub fn Reactor.open() -> Reactor needs { std.sys.Poll } fails { Failure } {
         poller,
         endpoints: Vec.new_linear<nfspulse.endpoint.Endpoint>(),
         shakers: Vec.new_linear<nfspulse.handshake.Shaker>(),
+        ports: nfspulse.connection.Ports.new(),
         ready: [],
         wake_ns: .None,
         worked: false,
@@ -284,13 +287,14 @@ pub fn Reactor.connect_all(mut r: Reactor, mut out: Vec<nfspulse.endpoint.Event>
 pub fn Reactor.dial_all(mut r: Reactor, mut out: Vec<nfspulse.endpoint.Event>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
 {
-    for index in 0..r.endpoints.len() { r.endpoints[index].dial(mut r.poller, mut out) }
+    for index in 0..r.endpoints.len() { r.endpoints[index].dial(mut r.poller, mut r.ports, mut out) }
 }
 
-/// True while an attempt to open an RPC connection is under way.
+/// True while an attempt to bring an endpoint's connection up is under way, or is to be made in
+/// the next turn. With an export that includes the fetch of its file handle.
 pub fn Reactor.is_connecting(r: Reactor) -> bool {
     for index in 0..r.endpoints.len() {
-        if r.endpoints[index].state() == .Connecting { return true }
+        if r.endpoints[index].is_opening() { return true }
     }
     false
 }
@@ -330,7 +334,7 @@ pub fn Reactor.turn(mut r: Reactor, mut out: Vec<nfspulse.endpoint.Event>)
 /// to send, calls in flight, a handshake, or an attempt to connect that is under way.
 priv fn Reactor.has_something_ahead(r: Reactor) -> bool {
     for index in 0..r.endpoints.len() {
-        if r.endpoints[index].state() == .Connecting { return true }
+        if r.endpoints[index].is_opening() { return true }
         if r.endpoints[index].has_begun() && !r.endpoints[index].is_finished() { return true }
         if r.shakers[index].has_begun() && !r.shakers[index].is_finished() { return true }
     }
@@ -348,6 +352,7 @@ pub fn Reactor.work(mut r: Reactor, mut out: Vec<nfspulse.endpoint.Event>)
     r.wake_ns = .None
     r.worked = false
     r.reported_from = out.len()
+    r.ports.new_turn()
     let count = r.endpoints.len()
     if count == 0 { return }
     let first = r.stats.turns % count
@@ -357,11 +362,11 @@ pub fn Reactor.work(mut r: Reactor, mut out: Vec<nfspulse.endpoint.Event>)
     for step in 0..count {
         let at = (first + step) % count
         if !r.endpoints[at].is_retired() {
-            if r.endpoints[at].tend(mut r.poller, mut out) { worked = true }
+            if r.endpoints[at].tend(mut r.poller, mut r.ports, mut out) { worked = true }
             if r.endpoints[at].send_due(mut r.poller, mut r.lateness, mut out) { worked = true }
             if r.endpoints[at].settle(mut out) { worked = true }
             if r.endpoints[at].is_finished() {
-                r.endpoints[at].retire(mut r.poller)
+                r.endpoints[at].retire(mut r.poller, mut r.ports)
             } else if r.endpoints[at].wake_ns() is .Some(at_ns) {
                 if at_ns < wake_ns { wake_ns = at_ns }
             }
@@ -388,7 +393,7 @@ pub fn Reactor.work(mut r: Reactor, mut out: Vec<nfspulse.endpoint.Event>)
 /// nothing and waits for nothing: a loop that spins in silence costs a whole processor and
 /// reports nothing, which is worse than a loop that stops and says why.
 pub fn Reactor.attend(mut r: Reactor, mut out: Vec<nfspulse.endpoint.Event>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
     fails { Failure }
 {
     let worked = r.worked
@@ -439,7 +444,7 @@ pub fn Reactor.attend(mut r: Reactor, mut out: Vec<nfspulse.endpoint.Event>)
         }
         let generation = nfspulse.endpoint.generation_of(token)
         match nfspulse.endpoint.purpose_of(token) {
-            .Rpc => match r.endpoints[at].ready(mut r.poller, generation, mut out) {
+            .Rpc => match r.endpoints[at].ready(mut r.poller, mut r.ports, generation, mut out) {
                 .Stale => r.stats.stale_events += 1,
                 .Nothing => {},
                 .Something => heard = true,

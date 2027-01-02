@@ -15,13 +15,13 @@ The phases cover what M2 to M7 covered.
 | A0 | Readiness of M1 for review: the open correctness questions | Done. Accepted by the independent review for progression to A1, with four follow-ups |
 | A1 | A working multi-endpoint reactor | Done. Conditionally accepted by the independent review for progression to A2 |
 | A2 | The complete probe engine | Done. The architecture is accepted by the independent review; its corrections (A2.1) are in and wait for review. The performance qualification and the Ubuntu kernels are pending: see [validation-a2.md](validation-a2.md) |
-| B1 | NFS metadata: portmapper, MOUNT, AUTH_SYS, GETATTR, reserved ports | Not started |
+| B1 | NFS metadata: portmapper, MOUNT, AUTH_SYS, GETATTR, reserved ports | Done on loopback and on the simulated host, see [validation-b1.md](validation-b1.md). A server in the owner's lab has been probed as well, for some seconds at a time |
 | B2 | Statistics and aggregation in bounded memory | Not started |
 | B3 | JSON Lines and summaries | Not started |
 | C | The terminal UI, with Blood's own terminal packages | Not started |
 | D1 | Correctness qualification | Not started |
 | D2 | Performance qualification, on an idle machine | Not started |
-| D3 | Validation against real NFS servers | Not started; needs the owner's endpoints and authorization |
+| D3 | Validation against real NFS servers | Begun: short runs against one server in the owner's lab, with phase B1 ([validation-b1.md](validation-b1.md), section 3). Long runs and other servers are still to come |
 | D4 | Linux compatibility and packaging | Not started |
 | D5 | Demonstration and publication materials | Not started; nothing is published without approval |
 
@@ -225,19 +225,35 @@ and the results on the final sources.
 
 ## What phase A2 leaves
 
-For phase B1, the metadata path: see the next section.
+For phase B1, the metadata path, which has been built since: see the next section.
 
 Not tied to a phase:
 
 - **The performance qualification on a controlled host**, with four processors or more and the
-  servers on another machine. The decision for one reactor stays provisional until then.
+  servers on another machine. There is none ([decision 17](decisions/0012-owner-decisions-for-beta.md)),
+  so the decision for one reactor stays provisional.
 - **The kernels** of Ubuntu 22.04 and 24.04.
 - **Scoped IPv6 link-local addresses** as targets.
 
-## Proposed scope of phase B1
+## B1: the metadata path
 
-The proposal that went to the review with phase A2.1. The owner decided on 2027-01-01 that the
+The scope below went to the review with phase A2.1, and the owner decided on 2027-01-01 that the
 work goes on with it at once ([decision 15](decisions/0012-owner-decisions-for-beta.md)).
+[validation-b1.md](validation-b1.md) has the commands and results.
+
+| Step | Result | Where |
+| --- | --- | --- |
+| 1 The protocol | GETPORT, MNT, UMNT and GETATTR, compared byte for byte with the reference's own code | `portmap`, `mount`, `nfs3`; `export_vectors_tests` |
+| 2 Who is asking | AUTH_SYS with the effective ids; a source port below 1024 from one search for all endpoints | `identity`, `connection`; [0021](decisions/0021-source-ports.md) |
+| 3 Fetching the file handle | A state machine beside each endpoint, with a limit on every wait. An endpoint without its handle is down, and delays nobody | `root_handle`, `endpoint`; [0020](decisions/0020-export-handle.md) |
+| 4 The second timetable | Half an interval behind the first, on one connection, one XID sequence and one ledger | `endpoint`; `export_tests` |
+| 5 The planned new connection | From 2^31 calls on a connection is replaced in a moment without calls in flight | `endpoint`; [0022](decisions/0022-planned-reconnection.md) |
+| 6 The report | The `getattr` row and the metadata layer | `layers`, `summary` |
+| 7 The options | `--export`, `--mount-port` and `--reserved-port` are accepted | `options`, `headless` |
+
+The owner has named a server and an export that may be probed ([decision 16](decisions/0012-owner-decisions-for-beta.md)).
+
+### The scope as it was proposed
 
 **In scope**, in this order, each step with its tests before the next:
 

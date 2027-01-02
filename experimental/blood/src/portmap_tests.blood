@@ -1,0 +1,42 @@
+/// Tests of `nfspulse.portmap` against RFC 1833.
+namespace nfspulse.portmap
+
+test "GETPORT is procedure 3 of version 2 of program 100000, at port 111" {
+    assert GETPORT == nfspulse.rpc.Procedure { program: 100000, version: 2, number: 3 }
+    assert PORT == 111
+}
+
+test "the question for the TCP port of MOUNT version 3 is the mapping of RFC 1833" {
+    let out = std.bytes.Bytes.new()
+    put_getport_arguments(mut out, 100005, 3)
+    let expected: [u8; 16] = [
+        0x00, 0x01, 0x86, 0xa5, // prog = 100005, the MOUNT program
+        0x00, 0x00, 0x00, 0x03, // vers = 3
+        0x00, 0x00, 0x00, 0x06, // prot = IPPROTO_TCP
+        0x00, 0x00, 0x00, 0x00, // port: GETPORT ignores it
+    ]
+    assert out.into_vec() == expected
+}
+
+test "the result is a port, and port zero means that the program is not registered" {
+    assert getport_result(b"\x00\x00\x4e\x50")? == .Some(20048)
+    assert getport_result(b"\x00\x00\x00\x01")? == .Some(1)
+    assert getport_result(b"\x00\x00\xff\xff")? == .Some(65535)
+    assert getport_result(b"\x00\x00\x00\x00")?.is_none()
+}
+
+test "a number that is no port is refused" {
+    assert (try getport_result(b"\x00\x01\x00\x00")) == .Err(Malformed.NotAPort { value: 65536 })
+    assert (try getport_result(b"\xff\xff\xff\xff")) == .Err(Malformed.NotAPort { value: std.u32.MAX })
+}
+
+test "results that are cut short or too long are refused" {
+    assert (try getport_result(b"")) == .Err(Malformed.Xdr { cause: .Truncated { needed: 4, available: 0 } })
+    assert (try getport_result(b"\x00\x00\x4e")) == .Err(Malformed.Xdr { cause: .Truncated { needed: 4, available: 3 } })
+    assert (try getport_result(b"\x00\x00\x4e\x50\x00\x00\x00\x00")) == .Err(Malformed.Xdr { cause: .TrailingBytes { count: 4 } })
+}
+
+test "the errors are said in the words of the reference" {
+    assert Malformed.NotAPort { value: 65536 }.message() == "malformed port mapper reply: 65536 is not a TCP port"
+    assert Malformed.Xdr { cause: .TrailingBytes { count: 4 } }.message() == "malformed port mapper reply: the message has 4 unexpected bytes after its last field"
+}

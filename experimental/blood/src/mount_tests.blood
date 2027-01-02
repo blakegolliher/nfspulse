@@ -1,0 +1,112 @@
+/// Tests of `nfspulse.mount` against RFC 1813, appendix I.
+namespace nfspulse.mount
+
+/// The results of a successful MNT, written out by hand from RFC 1813 section 5.2.1.
+priv const GRANTED: [u8; 28] = [
+    0x00, 0x00, 0x00, 0x00, // fhs_status = MNT3_OK
+    0x00, 0x00, 0x00, 0x06, // fhandle: its length
+    0xf1, 0xf2, 0xf3, 0xf4, // fhandle: its bytes
+    0xf5, 0xf6, 0x00, 0x00, // fhandle: the last two, and padding
+    0x00, 0x00, 0x00, 0x02, // auth_flavors: two
+    0x00, 0x00, 0x00, 0x01, // auth_flavors[0] = AUTH_SYS
+    0x00, 0x05, 0xf3, 0x73, // auth_flavors[1] = 390003, Kerberos 5
+]
+
+priv fn path_of(bytes: u64) -> str {
+    let path = std.bytes.Bytes.new()
+    for _ in 0..bytes { path.push_str("a") }
+    path.into_str() ?? ""
+}
+
+test "MNT and UMNT are procedures 1 and 3 of version 3 of program 100005" {
+    assert MNT == nfspulse.rpc.Procedure { program: 100005, version: 3, number: 1 }
+    assert UMNT == nfspulse.rpc.Procedure { program: 100005, version: 3, number: 3 }
+}
+
+test "the path of an export has 1 to 1024 bytes" {
+    assert ExportPath.new("/data")?.text() == "/data"
+    assert ExportPath.new(path_of(1))?.text().len() == 1
+    assert ExportPath.new(path_of(1024))?.text().len() == 1024
+    assert (try ExportPath.new("")) == .Err(BadPath.Empty)
+    assert (try ExportPath.new(path_of(1025))) == .Err(BadPath.TooLong { length: 1025 })
+}
+
+test "the argument is the path as a padded string" {
+    let out = std.bytes.Bytes.new()
+    put_path_argument(mut out, ExportPath.new("/data")?)
+    let expected: [u8; 12] = [
+        0x00, 0x00, 0x00, 0x05, // dirpath: its length
+        0x2f, 0x64, 0x61, 0x74, // dirpath: "/dat"
+        0x61, 0x00, 0x00, 0x00, // dirpath: "a", and padding
+    ]
+    assert out.into_vec() == expected
+}
+
+test "a granted request has the file handle" {
+    match mnt_result(GRANTED)? {
+        .Refused { .. } => assert false,
+        .Handle { handle } => {
+            let out = std.bytes.Bytes.new()
+            nfspulse.nfs3.put_getattr_arguments(mut out, handle)
+            assert out.into_vec() == GRANTED[4..16].to_vec()
+        },
+    }
+}
+
+test "a refusal is a status alone" {
+    assert mnt_result(b"\x00\x00\x00\x0d")? == Granted.Refused { status: Status { raw: 13 } }
+    assert (try mnt_result(b"\x00\x00\x00\x0d\x00\x00\x00\x00")) == .Err(Malformed { cause: .TrailingBytes { count: 4 } })
+}
+
+test "results that are cut short at any length are refused" {
+    for length in 0..GRANTED.len() {
+        let read: Result<Granted, Malformed> = try mnt_result(GRANTED[0..length])
+        assert read is .Err(Malformed { cause: .Truncated { .. } })
+    }
+}
+
+test "a handle of more than 64 bytes is refused" {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0)
+    out.push_u32_be(68)
+    out.resize(8 + 68 + 4, 0)
+    assert (try mnt_result(out.view_of())) == .Err(Malformed { cause: .TooLong { length: 68, maximum: 64 } })
+}
+
+test "a list of flavors that promises four billion is refused when the reply ends" {
+    let changed: Vec<u8> = GRANTED.to_vec()
+    for at in 16u64..20 { changed[at] = 0xff }
+    assert (try mnt_result(changed)) == .Err(Malformed { cause: .Truncated { needed: 4, available: 0 } })
+}
+
+test "bytes after the results are refused, and UMNT returns none" {
+    let long: Vec<u8> = GRANTED.to_vec()
+    for _ in 0..4u64 { long.push(0) }
+    assert (try mnt_result(long)) == .Err(Malformed { cause: .TrailingBytes { count: 4 } })
+    check_umnt_result(b"")?
+    assert (try check_umnt_result(b"\x00\x00\x00\x00")) == .Err(Malformed { cause: .TrailingBytes { count: 4 } })
+}
+
+test "only the two statuses about permission are about who is asking" {
+    for raw in [1u32, 13] { assert Status { raw }.is_access_error() }
+    for raw in [2u32, 5, 20, 22, 63, 10004, 10006, 4242] { assert !Status { raw }.is_access_error() }
+}
+
+test "the statuses and the errors are said in the words of the reference" {
+    let cases: [(u32, str)] = [
+        (1, "not permitted (MNT3ERR_PERM)"),
+        (2, "no such export (MNT3ERR_NOENT)"),
+        (5, "I/O error on the server (MNT3ERR_IO)"),
+        (13, "permission denied (MNT3ERR_ACCES)"),
+        (20, "not a directory (MNT3ERR_NOTDIR)"),
+        (22, "invalid argument (MNT3ERR_INVAL)"),
+        (63, "path too long (MNT3ERR_NAMETOOLONG)"),
+        (10004, "operation not supported (MNT3ERR_NOTSUPP)"),
+        (10006, "failure on the server (MNT3ERR_SERVERFAULT)"),
+        (4242, "MOUNT status 4242"),
+    ]
+    for (raw, words) in cases { assert Status { raw }.message() == words }
+    assert Malformed { cause: .TrailingBytes { count: 4 } }.message() == "malformed MOUNT reply: the message has 4 unexpected bytes after its last field"
+    assert BadPath.Empty.message() == "the export path is empty; give a path such as /data"
+    assert BadPath.TooLong { length: 1025 }.message() == "the export path is 1025 bytes long, but the MOUNT protocol carries at most 1024"
+}

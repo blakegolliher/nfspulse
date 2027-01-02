@@ -1,0 +1,82 @@
+/// Who nfspulse says it is when a server asks.
+///
+/// MOUNT and GETATTR calls carry an AUTH_SYS credential, which states the Unix user and group of
+/// the caller and the name of its machine. The server takes the statement on trust and decides
+/// from it whether the caller may see the export.
+///
+/// Linux publishes all three as text under `/proc`, which is where they are read. That needs the
+/// file service and no foreign call, and a test can hand in any text.
+namespace nfspulse.identity
+
+/// The file in which Linux describes the calling process, one fact on a line.
+priv const STATUS_PATH: str = "/proc/self/status"
+
+/// The file with the machine's host name.
+priv const HOST_NAME_PATH: str = "/proc/sys/kernel/hostname"
+
+/// The lines of `STATUS_PATH` that list the user and the group ids.
+priv const USER_IDS_LABEL: str = "Uid:"
+priv const GROUP_IDS_LABEL: str = "Gid:"
+
+/// Where the effective id stands on those lines. Each has four ids: real, effective, saved, and
+/// file system. The effective id is the one the kernel checks permissions against, so it is the
+/// honest answer to who is calling.
+priv const EFFECTIVE_ID_COLUMN: u64 = 1
+
+/// Why the identity of this process is not known.
+@derive(Eq, Show)
+pub enum Unknown {
+    /// A file under `/proc` could not be read.
+    Unreadable { path: str, reason: str }
+    /// The process status has no usable line with this label.
+    NoId { label: str }
+    /// The host name does not fit into a credential.
+    HostName { why: nfspulse.rpc.MachineNameTooLong }
+}
+
+/// The failure in the words of the reference.
+pub fn Unknown.message(e: Unknown) -> str {
+    match e {
+        .Unreadable { path, reason } => "cannot read $path: $reason; nfspulse learns its user and group from /proc, so /proc must be mounted",
+        .NoId { label } => "$STATUS_PATH has no '$label' line with an effective id; nfspulse cannot tell which user it runs as",
+        .HostName { why } => why.message(),
+    }
+}
+
+/// The AUTH_SYS credential of this process. `stamp` is a number of the client's choosing that no
+/// server interprets; the program gives its process identifier.
+pub fn credential(stamp: u32) -> nfspulse.rpc.Credential needs { std.sys.Fs } fails { Unknown } {
+    let status = text_of(STATUS_PATH)?
+    let host_name = text_of(HOST_NAME_PATH)?
+    credential_from(stamp, status, host_name)?
+}
+
+/// The same from the texts of the two files.
+pub fn credential_from(stamp: u32, status: str, host_name: str) -> nfspulse.rpc.Credential fails { Unknown } {
+    let uid = effective_id(status, USER_IDS_LABEL)?
+    let gid = effective_id(status, GROUP_IDS_LABEL)?
+    let auth = nfspulse.rpc.AuthSys.new(stamp, std.text.trim(host_name), uid, gid) catch { why => fail Unknown.HostName { why } }
+    nfspulse.rpc.Credential.Sys { auth }
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } fails { Unknown } {
+    let bytes = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut bytes) catch { cause => fail Unknown.Unreadable { path: path.clone(), reason: cause.kind.message() } }
+    bytes.into_str() ?? fail Unknown.Unreadable { path: path.clone(), reason: "it is not text" }
+}
+
+/// The effective id from the first line of `status` that begins with `label`.
+priv fn effective_id(status: str, label: str) -> u32 fails { Unknown } {
+    for line in std.text.lines(status) {
+        let rest: Option<str> = try std.text.strip_prefix(line, label)
+        let .Some(ids) = rest else { continue }
+        let words = std.text.split_whitespace(ids)
+        if words.len() <= EFFECTIVE_ID_COLUMN { break }
+        let id: Option<u64> = try { .Some(std.text.parse_u64(words[EFFECTIVE_ID_COLUMN])?) } catch { _ => .None }
+        if id is .Some(number) {
+            if number <= std.u32.MAX.to_u64() { return number.to_u32() }
+        }
+        break
+    }
+    fail Unknown.NoId { label: label.clone() }
+}

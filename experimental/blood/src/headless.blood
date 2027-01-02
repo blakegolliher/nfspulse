@@ -25,8 +25,24 @@
 /// | The run could not be set up                          | no      | 1           |
 /// | One before the first probe was due                   | no      | 128 + signal|
 /// | The probing loop failed (`nfspulse.reactor.Failure`) | of what was measured | 3 |
-/// | The summary could not be written, or was not read within `nfspulse.outbox.GRACE_NS` | no | 1 |
-/// | Another one while the output is written              | what was written | 128 + signal |
+/// | The signals to stop could not be read any more       | of what was measured | 3 |
+/// | The summary could not be written, or was not read in the time there was | in part | 1 |
+/// | A second signal to stop, whenever it comes           | what was written | 128 + signal |
+///
+/// # How long the end of a run may take
+///
+/// By then every connection is closed, and what is left is output that somebody has to read.
+/// How long the program waits for that depends on why the run ended (`Shutdown`):
+///
+/// * After a run that ended by itself it waits for the reader of the summary for as long as
+///   that takes: a pager may be open for an hour. The wait ends with a signal.
+/// * A signal to stop, before or during that wait, starts `nfspulse.outbox.GRACE_NS`. That is
+///   one moment for everything that is left, not a time for each stream. A failure of the
+///   probing loop or of the signals starts it too, because then nobody may be there to stop a
+///   program that waits.
+/// * A second signal ends the program at once.
+/// * What standard error has still to take is no result. Once the summary is out of the way
+///   it gets that same time at the most, and the exit status does not depend on it.
 ///
 /// A probe without an outcome when the run ends is in no figure of the summary. In particular
 /// a failure of the probing loop is never told as lost probes: no server lost them.
@@ -410,6 +426,9 @@ pub enum Stop {
 pub struct Outcome {
     request: Request
     stop: Stop
+    /// When the run ended, on the monotonic clock: when its last outcome was there, or when it
+    /// was told to stop, or failed.
+    ended_ns: u64
     parts: Vec<nfspulse.summary.Part>
     stats: nfspulse.reactor.Stats
     lateness: nfspulse.reactor.Lateness
@@ -523,7 +542,9 @@ pub fn carry_out(request: Request, endpoints: [Endpoint], signals: std.sys.Signa
         continue
     }
 
-    let outcome = Outcome { request: request.clone(), stop, parts: [], stats: reactor.stats(), lateness: reactor.lateness(), counters: [], handshakes: [], most_in_flight: [], most_seats: [], statistics_bytes: reactor.lateness_bytes() }
+    let ended_ns = std.sys.Clock.now()
+
+    let outcome = Outcome { request: request.clone(), stop, ended_ns, parts: [], stats: reactor.stats(), lateness: reactor.lateness(), counters: [], handshakes: [], most_in_flight: [], most_seats: [], statistics_bytes: reactor.lateness_bytes() }
     for position in 0..endpoints.len() {
         outcome.counters.push(reactor.counters(position))
         outcome.handshakes.push(reactor.handshake_counters(position))
@@ -549,58 +570,123 @@ priv fn prepare(options: nfspulse.options.Options) -> (Request, Vec<Endpoint>)
     (request, endpoints)
 }
 
+/// How the end of a run goes on: when the program ends whatever its readers do, and what it has
+/// been told since.
+@derive(Copy, Eq, Show)
+priv struct Shutdown {
+    /// The moment by which everything is over, for both output streams together. `None` after
+    /// a run that ended by itself: the reader of its summary may take as long as it likes.
+    give_up_ns: Option<u64>
+    /// True once a signal has told the program to stop. The next one ends it at once.
+    told: bool
+    /// True once the signals could not be read. They are not asked for again, and there is a
+    /// moment in `give_up_ns`, because nobody can stop the program any more.
+    deaf: bool
+}
+
+/// Waiting for as long as it takes.
+priv const UNHURRIED: Shutdown = Shutdown { give_up_ns: .None, told: false, deaf: false }
+
+/// Starts the time in which everything is over, at `from_ns`. Time that is running already is
+/// not given again.
+priv fn Shutdown.hurry(mut s: Shutdown, from_ns: u64) {
+    if s.give_up_ns.is_none() { s.give_up_ns = .Some(from_ns + nfspulse.outbox.GRACE_NS) }
+}
+
 /// What the wait for a stream's writer came to.
 priv enum Waited {
     /// The writer has ended.
     Done
     /// The time was up, and the writer is still waiting for its reader.
     TimeUp
-    /// Another signal arrived: the user does not want to wait.
+    /// The signals could not be read. From now on there is a moment to give up at.
+    Deaf { cause: std.sys.IoError }
+    /// A second signal arrived: the program is to end now.
     Again { signal: std.sys.Signal }
 }
 
-/// Waits until the writer of the closed `stream` has ended, for `grace_ns` at the most, or
-/// until another signal arrives.
-priv fn wait_for(stream: nfspulse.outbox.Outbox, signals: std.sys.SignalWatcher, grace_ns: u64) -> Waited
+/// Time at the end of a shutdown in which standard output is not waited for any more, so that
+/// standard error can still say that the summary was not delivered.
+priv const TELL_NS: u64 = 250_000_000
+
+/// The first and the longest time between two looks at a writer. A signal ends a wait at once.
+/// Only the end of the writer is seen late by this, and the longest wait is for a reader that
+/// takes its time anyway.
+priv const FIRST_NAP_NS: u64 = 1_000_000
+priv const MOST_NAP_NS: u64 = 50_000_000
+
+/// Waits until the writer of the closed `stream` has ended, or until `keep_ns` before the
+/// moment at which the program gives up, if there is one. The first signal meanwhile starts
+/// that time, and the second ends the wait.
+priv fn wait_for(stream: nfspulse.outbox.Outbox, signals: std.sys.SignalWatcher, mut shutdown: Shutdown, keep_ns: u64) -> Waited
     needs { std.sys.Clock, std.sys.Signals }
 {
-    let give_up_ns = std.sys.Clock.now() + grace_ns
+    let nap_ns = FIRST_NAP_NS
     loop {
         if stream.is_done() { return .Done }
-        let now_ns = std.sys.Clock.now()
-        if now_ns >= give_up_ns { return .TimeUp }
-        // A millisecond at a time, and less at the end. A signal ends the wait at once.
-        let nap_ns = std.num.min(give_up_ns - now_ns, 1_000_000)
-        let arrived: Option<std.sys.Signal> = try { std.sys.Signals.wait(signals, .Some(nap_ns))? } catch { _ => .None }
-        if arrived is .Some(signal) { return .Again { signal } }
+        let left_ns = match shutdown.give_up_ns {
+            .Some(at_ns) => at_ns.saturating_sub(std.sys.Clock.now()).saturating_sub(keep_ns),
+            .None => MOST_NAP_NS,
+        }
+        if left_ns == 0 { return .TimeUp }
+        let this_ns = std.num.min(nap_ns, left_ns)
+        nap_ns = std.num.min(nap_ns * 2, MOST_NAP_NS)
+        if shutdown.deaf {
+            std.sys.Clock.sleep(std.time.nanos(this_ns))
+            continue
+        }
+        match try std.sys.Signals.wait(signals, .Some(this_ns)) {
+            .Ok(arrived) => if arrived is .Some(signal) {
+                if shutdown.told { return .Again { signal } }
+                shutdown.told = true
+                shutdown.hurry(std.sys.Clock.now())
+            },
+            .Err(cause) => {
+                shutdown.deaf = true
+                shutdown.hurry(std.sys.Clock.now())
+                return .Deaf { cause }
+            },
+        }
         continue
     }
 }
 
 /// The run between the start of the output streams and their end: probes, and offers the
-/// summary to `out` and what there is to say to `notes`. Returns the exit status.
-priv fn probe_and_tell(request: Request, endpoints: [Endpoint], signals: std.sys.SignalWatcher, mut out: nfspulse.outbox.Outbox, mut notes: nfspulse.outbox.Outbox, epilogue: Outcome -> Option<str>) -> u8
+/// summary to `out` and what there is to say to `notes`. Returns the exit status, and how the
+/// end of the program goes on from there.
+priv fn probe_and_tell(request: Request, endpoints: [Endpoint], signals: std.sys.SignalWatcher, mut out: nfspulse.outbox.Outbox, mut notes: nfspulse.outbox.Outbox, epilogue: Outcome -> Option<str>) -> (u8, Shutdown)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals, nfspulse.sockopt.UserTimeout }
 {
+    let shutdown = UNHURRIED
     let carried = try carry_out(request, endpoints, signals, mut notes)
     let outcome = match move carried {
         .Ok(outcome) => outcome,
         .Err(failure) => {
+            shutdown.told = failure is .Interrupted { .. }
+            shutdown.deaf = failure is .CannotWatchSignals { .. }
+            shutdown.hurry(std.sys.Clock.now())
             // A run that was stopped before it began says nothing, like a program that a
             // signal ended.
-            if !(failure is .Interrupted { .. }) { notes.note("nfspulse: ${failure.message()}") }
-            return failure.status()
+            if !shutdown.told { notes.note("nfspulse: ${failure.message()}") }
+            return (failure.status(), shutdown)
         },
     }
     let status = match outcome.stop {
         .Finished => STATUS_OK,
-        .Signal { .. } => STATUS_OK,
+        .Signal { .. } => {
+            shutdown.told = true
+            shutdown.hurry(outcome.ended_ns)
+            STATUS_OK
+        },
         .Engine { failure } => {
+            shutdown.hurry(outcome.ended_ns)
             notes.note("nfspulse: ${failure.message()}")
             notes.note("nfspulse: the run ended early. The summary covers the probes that had an outcome until then; the others were not measured and are not counted as lost")
             STATUS_ENGINE_FAILED
         },
         .Deaf { cause } => {
+            shutdown.deaf = true
+            shutdown.hurry(outcome.ended_ns)
             notes.note("nfspulse: cannot read the signals that would stop the run: ${cause.kind.message()}; the run ends here")
             STATUS_ENGINE_FAILED
         },
@@ -610,58 +696,90 @@ priv fn probe_and_tell(request: Request, endpoints: [Endpoint], signals: std.sys
     // The summary is the only text that standard output gets, so its queue is empty.
     if !out.results(text) {
         notes.note("nfspulse: cannot write the summary: its queue is full")
-        return if status == STATUS_OK { STATUS_FAILED } else { status }
+        return (if status == STATUS_OK { STATUS_FAILED } else { status }, shutdown)
     }
-    status
+    (status, shutdown)
 }
 
-/// Ends the two output streams within a bounded time, and returns the exit status: `status`,
-/// unless the summary did not get out. A writer that is stuck in a write when its time is up
-/// is left there, and the process ends without it.
-priv fn end_output(move out: nfspulse.outbox.Outbox, move notes: nfspulse.outbox.Outbox, signals: std.sys.SignalWatcher, status: u8) -> u8
+/// `status`, or `other` if `status` says that all is well: of several things that went wrong
+/// the exit status tells the first.
+priv fn unless_failed(status: u8, other: u8) -> u8 {
+    if status == STATUS_OK { other } else { status }
+}
+
+/// Ends the two output streams as `shutdown` says, and returns the exit status: `status`,
+/// unless the summary did not get out, the signals could not be read, or a second signal
+/// arrived. A writer that is stuck in a write when its time is up is left there, and the
+/// process ends without it.
+priv fn end_output(move out: nfspulse.outbox.Outbox, move notes: nfspulse.outbox.Outbox, signals: std.sys.SignalWatcher, status: u8, shutdown: Shutdown) -> u8
     needs { std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Process }
 {
     let final = status
+    let shutdown = shutdown
     out.close()
-    match wait_for(out, signals, nfspulse.outbox.GRACE_NS) {
-        .Done => {},
-        .TimeUp => {
-            notes.note("nfspulse: standard output did not take the whole summary within ${nfspulse.outbox.GRACE_NS / 1_000_000_000} s, so it was not delivered in full")
-            if final == STATUS_OK { final = STATUS_FAILED }
-        },
-        .Again { signal } => {
-            notes.abandon_with(move out, status_of_signal(signal))
-            return status_of_signal(signal)
-        },
+    let delivered = loop {
+        match wait_for(out, signals, mut shutdown, TELL_NS) {
+            .Done => break true,
+            .TimeUp => {
+                notes.note("nfspulse: standard output did not take the whole summary within the ${nfspulse.outbox.GRACE_NS / 1_000_000_000} s that the end of the program may take, so it was not delivered in full")
+                final = unless_failed(final, STATUS_FAILED)
+                break false
+            },
+            .Deaf { cause } => {
+                notes.note("nfspulse: cannot read the signals that would stop the program: ${cause.kind.message()}; it waits ${nfspulse.outbox.GRACE_NS / 1_000_000_000} s for its output to be read, and no longer")
+                final = unless_failed(final, STATUS_ENGINE_FAILED)
+            },
+            .Again { signal } => {
+                final = status_of_signal(signal)
+                notes.abandon_with(move out, final)
+                return final
+            },
+        }
+        continue
     }
-    if !out.is_done() {
-        // Standard error still gets its time to say so.
+    if !delivered {
         notes.close()
-        let _ = wait_for(notes, signals, nfspulse.outbox.GRACE_NS)
+        // What is left of the time is for standard error to say so.
+        if wait_for(notes, signals, mut shutdown, 0) is .Again { signal } { final = status_of_signal(signal) }
         notes.abandon_with(move out, final)
         return final
     }
     let told = out.finish()
     if told.end is .Failed { cause, .. } {
         notes.note("nfspulse: cannot write the summary: ${cause.kind.message()}")
-        if final == STATUS_OK { final = STATUS_FAILED }
+        final = unless_failed(final, STATUS_FAILED)
     }
     notes.close()
-    match wait_for(notes, signals, nfspulse.outbox.GRACE_NS) {
-        .Done => {
-            // A note that could not be written has nowhere to be told.
-            let _ = notes.finish()
-            final
-        },
-        .TimeUp => {
-            notes.abandon(final)
-            final
-        },
-        .Again { signal } => {
-            notes.abandon(status_of_signal(signal))
-            status_of_signal(signal)
-        },
+    end_notes(move notes, signals, final, shutdown)
+}
+
+/// Ends the stream `notes`, which is closed, and returns the exit status. What it has still to
+/// take is nothing that the program waits for without end.
+priv fn end_notes(move notes: nfspulse.outbox.Outbox, signals: std.sys.SignalWatcher, status: u8, shutdown: Shutdown) -> u8
+    needs { std.sys.Clock, std.sys.Signals, std.sys.Process }
+{
+    let final = status
+    let shutdown = shutdown
+    shutdown.hurry(std.sys.Clock.now())
+    loop {
+        match wait_for(notes, signals, mut shutdown, 0) {
+            .Done => {
+                // A note that could not be written has nowhere to be told.
+                let _ = notes.finish()
+                return final
+            },
+            .TimeUp => break,
+            // Nothing can be said any more: the stream is closed. The status says it.
+            .Deaf { .. } => final = unless_failed(final, STATUS_ENGINE_FAILED),
+            .Again { signal } => {
+                final = status_of_signal(signal)
+                break
+            },
+        }
+        continue
     }
+    notes.abandon(final)
+    final
 }
 
 /// Carries out a run, prints its summary to standard output, and returns the exit status.
@@ -708,19 +826,15 @@ pub fn run_and(options: nfspulse.options.Options, epilogue: Outcome -> Option<st
             .Err(why) => {
                 notes.note("nfspulse: ${why.message()}")
                 notes.close()
-                match wait_for(notes, signals, nfspulse.outbox.GRACE_NS) {
-                    .Done => { let _ = notes.finish() },
-                    _ => notes.abandon(STATUS_FAILED),
-                }
-                STATUS_FAILED
+                end_notes(move notes, signals, STATUS_FAILED, UNHURRIED)
             },
             .Ok(out) => {
-                let status = probe_and_tell(request, endpoints, signals, mut out, mut notes, epilogue)
-                end_output(move out, move notes, signals, status)
+                let (status, shutdown) = probe_and_tell(request, endpoints, signals, mut out, mut notes, epilogue)
+                end_output(move out, move notes, signals, status, shutdown)
             },
         },
     }
-    // Nothing is left that a signal could interrupt.
+    // Nothing is left that a signal could interrupt, or that a failure here could change.
     let _ = try std.sys.Signals.close(move signals)
     status
 }

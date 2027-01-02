@@ -189,7 +189,10 @@ Down ──────────► Connecting ──────────
 `handshake.Shaker` stands beside each endpoint and shares nothing with it but the address.
 Once a second it opens a connection of its own, takes the time until it is up, and closes it.
 One attempt is under way at a time, and it has the probe timeout or 900 ms, whichever is
-shorter. See [decisions/0017](decisions/0017-handshake-probe.md).
+shorter. What becomes known after that is a loss, however the attempt ended. In one turn an
+endpoint makes one attempt at the most, and accounts for up to 64 slots that are too old for
+one. The time it reports is the client's, from asking for the connection to seeing it, and not
+the round trip on the wire. See [decisions/0017](decisions/0017-handshake-probe.md).
 
 ### The reactor
 
@@ -241,6 +244,12 @@ to a connection to standard error, in the reference's words and, like the refere
 the same sentence twice in a row for one endpoint. At the end it prints a table for each
 endpoint. The table at the head of `src/headless.blood` has every way a run ends and its exit
 status.
+
+**The end of a run** closes every socket first and then deals with its output. After a run that
+ended by itself it waits for the reader of the summary without a limit. After a signal or a
+failure everything that is left, on both streams together, has until one moment five seconds
+later, and a second signal ends the program at once. Signals are heard all the while
+([decisions/0015](decisions/0015-output-isolation.md)).
 
 **A run without an end** holds nothing that grows with its length: latencies are counted in
 histograms of bounded size, events are taken in before the next turn, texts wait in queues of
@@ -346,10 +355,12 @@ and an experiment. The phases are in [milestones.md](milestones.md).
 
 ### Phase B1: the metadata path
 
-The port mapper, MOUNT and GETATTR are more of what `xdr.blood` and `rpc.blood` already do.
-The set-up client is blocking and untimed in the reference, and can be here. AUTH_SYS is
-already encoded and compared with the reference. A reserved source port needs `bind` before
-`connect`; whether `std.sys.Net` offers that is not yet checked.
+The port mapper, MOUNT and GETATTR are more of what `xdr.blood` and `rpc.blood` already do, and
+AUTH_SYS is already encoded and compared with the reference. What is new is where the file
+handle is fetched. In the reference each endpoint's thread blocks for it, as part of connecting.
+One reactor may not block for one server, so here it has to be one more state machine beside the
+endpoint, with a deadline that shows in its `wake_ns`. [milestones.md](milestones.md) has the
+proposed scope.
 
 ### Phases B2 and B3: statistics and output
 

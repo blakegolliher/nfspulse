@@ -78,6 +78,15 @@ The program never mounts a filesystem and never sends an NFS procedure that writ
 - The thread that probes writes to no stream and waits for no writer. Text goes to an
   `Outbox`. A note may be left out and is counted; a result may not, and its caller must
   handle `false`.
+- The end of a run has one moment at which it is over, or none (`Shutdown` in `headless.blood`,
+  [docs/decisions/0015](docs/decisions/0015-output-isolation.md)). Whatever waits for a stream
+  asks that moment how long it may. No wait gets a time of its own, and every wait hears the
+  signals. Which ends have such a moment is the owner's decision.
+- An endpoint makes at most one attempt to connect for its handshakes in a turn, also when
+  attempts end at once. What an attempt shows later than the time allowed is a loss, however
+  it ended.
+- A figure for memory says which of three it is: retained, transient peak, or resident
+  ([docs/capacity.md](docs/capacity.md)). The budget is held against the peak.
 - Nothing that a run keeps may grow with its length, and a sum of times must not be able to
   overflow.
 - A change to what an endpoint can hold in flight changes `capacity.blood` and
@@ -148,6 +157,7 @@ scripts/mutation-check.py [NAME]   # all planted defects, or those in files matc
 scripts/mutation-check.py --named TEXT   # the planted defects whose name contains TEXT
 scripts/validate.sh                # the correctness suite: everything above except the mutation check
 scripts/validate-performance.sh    # the strict timing suite, for a host with four processors that does nothing else
+scripts/qualification.py --check   # whether this host can decide a performance run: status 0, or 3 with the reasons
 scripts/soak.py --minutes 60       # an hour without an end: memory, open files, threads, every slot
 scripts/platform-check.sh          # build and test in containers of the three systems of the beta (podman)
 scripts/user-timeout-behaviour.py  # a server that vanishes behind a firewall rule on loopback (root)
@@ -157,9 +167,14 @@ scripts/measure-reactor.py --split K   # each program as K processes that share 
 ```
 
 There are two suites. The correctness suite must pass on any machine, however busy. The
-performance suite keeps the strict limits, such as 5 ms for a quick reply, and says PENDING on
-a host that cannot decide them: fewer than four processors, or other work. Pending is not
-passed, and a limit is not changed because a busy machine missed it.
+performance suite keeps the strict limits, such as 5 ms for a quick reply, and is PENDING on
+a host that cannot decide them: fewer than four processors for this process, or other work,
+before the run or during it. Pending is not passed, and a limit is not changed because a busy
+machine missed it. Its exit status is the result: 0 qualified, 1 failed or not measured, 3
+pending. Every script around it passes that on
+([docs/decisions/0019](docs/decisions/0019-performance-verdict.md)). A figure that is missing is
+`None` and a failure, and never 0. A change to a criterion, to the rules for a host or to how
+results are combined gets a case in the self-tests first.
 
 The measurements say something only on a machine that does nothing else, and the script
 marks the runs during which other programs took processor time. Do not run tests, builds
@@ -176,8 +191,13 @@ failed and what was not run. Bring `docs/compatibility.md`, `docs/risk-register.
 `docs/milestones.md` up to date. Read the whole diff for changes that do not belong, and
 check that nothing outside this directory changed. Commit, push the `experimental/blood`
 branch, and write the handoff report with the commit and a comparison link against the
-commit of the phase before. Then **stop**: the next phase begins when the independent review
-is done and the owner says so, not before.
+commit of the phase before.
+
+Until 2027-01-01 the rule was then to stop until the independent review was done. The owner has
+lifted it for phase B1 and the phases after it
+([decision 15](docs/decisions/0012-owner-decisions-for-beta.md)): the next phase begins once the
+one before is pushed and reported. A finding from a review that arrives meanwhile comes first,
+before new work is put on top of what it is about.
 
 No probe is sent to a real NFS server until the owner has named the endpoint and authorized
 it. No failure is injected into real storage without a separate approval.

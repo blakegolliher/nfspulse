@@ -700,7 +700,7 @@ test "256 endpoints make their handshakes side by side, two hundred at a time, a
     assert played.sockets_left == 0
 }
 
-test "the handshakes of a client that was stopped are lost and late, 64 to a turn, and the one that is still in time is made" {
+test "the handshakes of a client that was stopped are lost and late, 64 to a turn, and those still in time are made, one to a turn" {
     // A probe every 100 ms for 400 seconds, and so 400 handshakes, with two seconds to
     // answer. The client is stopped from 100 ms to 300.1 s. When it wakes, the handshakes of
     // 0 s to 300 s are due: 301 of them. Those up to 298 s are more than two seconds behind.
@@ -715,9 +715,10 @@ test "the handshakes of a client that was stopped are lost and late, 64 to a tur
         std.sim.Env.advance_ns(50 * MS + 300_100 * MS)
 
         // What the first turns take of the handshakes: 64, 64, 64, 64, and then the 43 that
-        // are left of the 299 that are too late, with the two that are made.
+        // are left of the 299 that are too late with the first of the two that are made. The
+        // other one has the turn after that.
         let taken: Vec<u64> = []
-        for _ in 0..5u64 {
+        for _ in 0..6u64 {
             let before = events.len()
             reactor.work(mut events)
             taken.push(handshakes_of(events, 0).len())
@@ -726,7 +727,7 @@ test "the handshakes of a client that was stopped are lost and late, 64 to a tur
             assert events.len() >= before
         }
         let shakes = handshakes_of(events, 0)
-        assert taken == [64, 128, 192, 256, 301]
+        assert taken == [64, 128, 192, 256, 300, 301]
         for slot in 0..299u64 { assert shakes[slot] == nfspulse.handshake.Sample { slot, scheduled_ns: 25 * MS + slot * 1_000 * MS, sent_late: true, outcome: .Lost } }
         // 299 s and 300 s are 1.075 s and 75 ms behind: late, and made.
         assert shakes[299] == nfspulse.handshake.Sample { slot: 299, scheduled_ns: 25 * MS + 299_000 * MS, sent_late: true, outcome: .Answered { latency_ns: 0 } }
@@ -980,6 +981,127 @@ test "a socket of the loop's own that is reported ready without end, with nothin
     assert link_events_of(spun.events, 0) == [nfspulse.endpoint.What.Connected]
     assert spun.stats.stale_events == 0
     assert spun.sockets_left == 0
+}
+
+/// A poller that adds to every wait that lasted until its moment a report for an endpoint that
+/// does not exist.
+priv layer LateAndNobodys: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
+        let ready = std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+        if ready > 0 { return ready }
+        out.push(std.sys.PollEvent { token: nfspulse.endpoint.token_of(7, .Rpc, 0), readable: true, writable: true, hangup: false, error: false })
+        1
+    }
+    ..
+}
+
+test "a turn whose wait lasted until its moment is no idle turn, also when the wait brought a report that is nobody's" {
+    let played = provide { World } {
+        provide { LateAndNobodys } { play([.Prompt { latency_ns: 3 * MS }], setup(100, 2_000, 30))? }
+    }
+    assert played.failure.is_none()
+    assert count_of(played.events, 0) == Count { answered: 30, answered_late: 0, lost: 0, lost_late: 0, errors: 0 }
+    // One such report for the wait to each slot but the last call's.
+    assert played.stats.stale_events >= 29
+    assert played.stats.most_idle_turns == 0
+}
+
+test "turns that find their moment in the past and do nothing are idle turns, with reports that are nobody's or with none" {
+    // No state of an endpoint leads to this. So the test sets the moment itself between the
+    // two halves of each turn, as a defect would: due now, and then there is nothing to do.
+    for nagging in [false, true] {
+        provide { World } {
+            let farm = farm_of([.Prompt { latency_ns: 3 * MS }], 0)?
+            defer close_farm(move farm)
+            std.sim.Env.advance_ns(1_000 * MS)
+            let events: Vec<nfspulse.endpoint.Event> = []
+            let reactor = reactor_for(mut farm, setup(100, 2_000, 5), mut events)?
+            defer reactor.close()
+            let from_ns = if nagging { 0 } else { std.u64.MAX }
+            let failure: Option<Failure> = .None
+            let turns = 0u64
+            for _ in 0..3_000u64 {
+                turns += 1
+                reactor.work(mut events)
+                reactor.wake_ns = .Some(std.sys.Clock.now())
+                let attended = provide { Nagging(from_ns, nfspulse.endpoint.token_of(7, .Rpc, 0).raw) } { try reactor.attend(mut events) }
+                if attended is .Err(why) {
+                    failure = .Some(why.clone())
+                    break
+                }
+            }
+            assert failure == .Some(Failure.NoProgress { turns: 1_024 })
+            assert turns == 1_024
+            assert reactor.stats().stale_events == (if nagging { 1_024 } else { 0 })
+        }
+    }
+}
+
+test "a descriptor of the caller's that becomes ready ends the wait, and the caller is told so once" {
+    provide { World } {
+        let farm = farm_of([.Prompt { latency_ns: 3 * MS }], 0)?
+        defer close_farm(move farm)
+        std.sim.Env.advance_ns(1_000 * MS)
+        let events: Vec<nfspulse.endpoint.Event> = []
+        let reactor = reactor_for(mut farm, setup(100, 2_000, 5), mut events)?
+        defer reactor.close()
+        // A listening socket of the test's own, which is readable once somebody connects.
+        let mine = std.sys.Net.listen(address(9), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move mine)
+        reactor.watch(mine.borrow())?
+        assert !reactor.take_nudge()
+        let caller = std.sys.Net.connect(address(9), .None)?
+        defer std.sys.Net.close_quiet(move caller)
+        let began_ns = std.sys.Clock.now()
+        reactor.turn(mut events)?
+        // The first probe is due in 50 ms, and the wait for it ended before that.
+        assert std.sys.Clock.now() < began_ns + 50 * MS
+        assert reactor.take_nudge()
+        assert !reactor.take_nudge()
+        assert reactor.stats().stale_events == 0
+        assert reactor.stats().most_idle_turns == 0
+    }
+}
+
+test "an attempt to connect and a handshake are work ahead: without a moment to wait for, each is a failure that says so" {
+    provide { World } {
+        // An endpoint that has not begun, with its connection under way.
+        let farm = farm_of([.Prompt { latency_ns: 3 * MS }], 0)?
+        defer close_farm(move farm)
+        std.sim.Env.advance_ns(1_000 * MS)
+        let events: Vec<nfspulse.endpoint.Event> = []
+        let reactor = Reactor.open()?
+        defer reactor.close()
+        reactor.add(nfspulse.endpoint.Endpoint.new(0, .Some(address(0)), 2_000 * MS, FIRST_XID))
+        provide { SlowDial(0, 5 * MS) } { reactor.dial_all(mut events) }
+        assert reactor.is_connecting()
+        reactor.work(mut events)
+        reactor.wake_ns = .None
+        let attended = try reactor.attend(mut events)
+        assert attended == .Err(Failure.NothingToWaitFor)
+    }
+    provide { World } {
+        // One probe, answered after 3 ms, and a handshake from 25 ms to 525 ms.
+        let farm = farm_of([.Prompt { latency_ns: 3 * MS }], 0)?
+        defer close_farm(move farm)
+        std.sim.Env.advance_ns(1_000 * MS)
+        let events: Vec<nfspulse.endpoint.Event> = []
+        provide { SlowHandshakes(500 * MS) } {
+            let reactor = reactor_for(mut farm, shaking(100, 2_000, 1), mut events)?
+            defer reactor.close()
+            // Up to the turn whose first half starts the handshake.
+            for _ in 0..50u64 {
+                reactor.work(mut events)
+                if reactor.shakers[0].is_pending() { break }
+                serve(mut farm)
+                reactor.attend(mut events)?
+            }
+            assert reactor.shakers[0].is_pending() && reactor.endpoints[0].is_finished()
+            reactor.wake_ns = .None
+            let attended = try reactor.attend(mut events)
+            assert attended == .Err(Failure.NothingToWaitFor)
+        }
+    }
 }
 
 test "work ahead and no moment to wait for is a failure that says so, and not a wait without end" {

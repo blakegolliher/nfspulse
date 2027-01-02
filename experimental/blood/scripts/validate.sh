@@ -8,7 +8,7 @@
 # the machine, and is judged by scripts/validate-performance.sh, on a host that is fit for it.
 # Two steps do use real time. The Rust reference's own tests do, as their authors wrote them.
 # And scripts/output-and-signals.py has time limits, which are the program's own rules (five
-# seconds for a writer, a second to end) with seconds to spare.
+# seconds for everything that is left after a signal, a second to end) with seconds to spare.
 #
 # Three things are not part of this and are run separately: the mutation check
 # (scripts/mutation-check.py), which takes long; the soak (scripts/soak.py), an hour or more;
@@ -46,6 +46,11 @@ step ring-bound-wrong   scripts/ring-bound-search.py --weaker-check
 step compare-cli        scripts/compare-cli.py
 # The comparison's own timetable checks, on made-up arrival times with known defects.
 step compare-self-test  scripts/compare-probe.py --self-test
+# What the performance suite makes of good, bad, pending and missing measurements, on made-up
+# ones. This judges the judges, not the program, so it belongs here and not in that suite.
+step qualification-self-test scripts/qualification.py --self-test
+step measure-self-test  scripts/measure-reactor.py --self-test
+step performance-self-test scripts/validate-performance.sh --self-test
 # The exact checks count; the timing checks are run as notes.
 step compare-probe      scripts/compare-probe.py --accounting --runs 3
 step output-and-signals scripts/output-and-signals.py

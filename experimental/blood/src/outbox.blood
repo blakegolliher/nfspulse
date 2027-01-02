@@ -18,10 +18,11 @@
 ///   fail for; see `Outbox.results`. In this phase the only result is the summary at the end
 ///   of the run, which is offered to an empty queue.
 ///
-/// At the end of a run the writers get a limited time, `GRACE_NS`, to write what is queued. A
-/// writer that is still waiting for its reader then is left where it is
-/// (`abandon`), and the program ends with a status that says so: a run ends when it is told
-/// to, whatever its readers do.
+/// At the end of a run the writers write what is queued. How long the program waits for them is
+/// not decided here but in `nfspulse.headless`: for as long as it takes when a run ended by
+/// itself and its summary is being read, and for `GRACE_NS` when the program was told to stop
+/// or failed. A writer that is still waiting for its reader then is left where it is
+/// (`abandon`), and the program ends with a status that says so.
 ///
 /// # Why a thread, and not the reactor
 ///
@@ -38,8 +39,8 @@ namespace nfspulse.outbox
 /// queue of a stream holds some tens of kilobytes at the most.
 pub const QUEUE_LENGTH: u64 = 256
 
-/// How long the end of a run waits for a stream's writer: five seconds. A reader that has not
-/// taken the output by then is not reading.
+/// How long the end of the program may take once it was told to stop, or has failed: five
+/// seconds for everything that is left, both streams together.
 pub const GRACE_NS: u64 = 5_000_000_000
 
 /// Which of the two streams an outbox writes to.
@@ -292,12 +293,13 @@ pub fn Outbox.close(mut o: Outbox) needs { std.sys.Stdio } {
 }
 
 /// True once the writer has ended: everything queued is written, or a write has failed and
-/// the rest is dropped. Only after `close`.
+/// the rest is dropped. Only after `close`. A `held` outbox has no writer but the caller, which
+/// is done when it has taken everything.
 pub fn Outbox.is_done(o: Outbox) -> bool {
     match o.carrier {
         .Direct => true,
         .Queued { writer, .. } => writer.is_finished(),
-        .Held { .. } => true,
+        .Held { lines } => lines.len() == 0,
     }
 }
 

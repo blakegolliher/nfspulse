@@ -51,7 +51,9 @@ test "a ledger that has held the most calls of a setting took no more than the m
         // one; and it counts eight bytes for each piece.
         let pieces = std.perf.heap_allocs() - pieces_before
         let table = nfspulse.flights.table_places_for(nfspulse.flights.chunks_for(calls)) * 24
-        assert std.perf.heap_bytes() - before <= nfspulse.flights.bytes_for(calls) + table + 8 * pieces
+        assert std.perf.heap_bytes() - before <= nfspulse.flights.retained_bytes_for(calls) + table + 8 * pieces
+        // At no moment was there more than the budget is held against.
+        assert ledger.most_bytes() <= nfspulse.flights.peak_bytes_for(calls)
         // No call is copied to make room: the pieces are chunks and tables, and nothing else.
         assert pieces <= nfspulse.flights.chunks_for(calls) + 12
         for number in 0..calls { assert ledger.settle(1_000_000) == .GivenUp { flight: flight(number) } }
@@ -88,31 +90,31 @@ test "a need that no number can say does not fit, and no arithmetic wraps on the
 }
 
 test "the budget lets through every count of endpoints at the default timeout, and says how many the longest timeout allows" {
-    // The shortest interval with the default timeout: 4,006 calls in 65 chunks, 198 KiB for
-    // an endpoint with the table.
+    // The shortest interval with the default timeout: 4,006 calls in 65 chunks, 200 KiB for
+    // an endpoint with a table of 128 places and the one of 64 that it replaced.
     for endpoints in [1u64, 8, 32, 100, 256] {
         let need = Need.of(endpoints, 1 * MS, 2_000 * MS, 1)
         assert need.calls == 4_006
-        assert need.bytes_each == 65 * 3 * KIB + 128 * 24
+        assert need.bytes_each == 65 * 3 * KIB + (128 + 64) * 24
         assert need.fits()
         // And with the GETATTR probes of a later phase: 8,008 calls in 128 chunks.
         let later = Need.of(endpoints, 1 * MS, 2_000 * MS, 2)
-        assert later.bytes_each == 128 * 3 * KIB + 128 * 24
+        assert later.bytes_each == 128 * 3 * KIB + (128 + 64) * 24
         assert later.fits()
     }
     // The shortest interval with the longest timeout: 120,006 calls in 1,878 chunks, 5.5 MiB
-    // for an endpoint, so 184 endpoints.
+    // for an endpoint, so 183 endpoints. Without the table that is replaced it would be 184.
     let extreme = Need.of(1, 1 * MS, 60_000 * MS, 1)
-    assert extreme.bytes_each == 1_878 * 3 * KIB + 2_048 * 24
+    assert extreme.bytes_each == 1_878 * 3 * KIB + (2_048 + 1_024) * 24
     assert extreme.bytes_each < 6 * MIB
-    assert extreme.most_endpoints() == 184
+    assert extreme.most_endpoints() == 183
     assert Need.of(8, 1 * MS, 60_000 * MS, 1).fits()
     assert Need.of(100, 1 * MS, 60_000 * MS, 1).fits()
-    assert Need.of(184, 1 * MS, 60_000 * MS, 1).fits()
-    assert !Need.of(185, 1 * MS, 60_000 * MS, 1).fits()
+    assert Need.of(183, 1 * MS, 60_000 * MS, 1).fits()
+    assert !Need.of(184, 1 * MS, 60_000 * MS, 1).fits()
     assert !Need.of(256, 1 * MS, 60_000 * MS, 1).fits()
-    // With the GETATTR probes it is 11 MiB and 92 endpoints.
-    assert Need.of(1, 1 * MS, 60_000 * MS, 2).most_endpoints() == 92
+    // With the GETATTR probes it is 11 MiB and 91 endpoints.
+    assert Need.of(1, 1 * MS, 60_000 * MS, 2).most_endpoints() == 91
     // The longest timeout with an interval of 2 ms or more fits 256 endpoints.
     assert Need.of(256, 2 * MS, 60_000 * MS, 1).fits()
     assert Need.of(256, 10 * MS, 60_000 * MS, 1).fits()

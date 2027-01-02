@@ -1,0 +1,372 @@
+/// Tests of `nfspulse.handshake`, on one `Shaker` that the test turns itself.
+///
+/// The tests in `reactor_a2_tests.blood` have the handshakes of whole runs. Here the test says
+/// when the poller's wait returned and when the shaker has its turn, which the reactor does
+/// there, so that each limit can be tried to the nanosecond: a handshake that ends just within
+/// the time allowed and just after it, whether the system says so at once or later, and a
+/// client that was stopped and finds many handshakes due together.
+namespace nfspulse.handshake
+
+priv const MS: u64 = 1_000_000
+priv const SECOND: u64 = 1_000_000_000
+
+/// A simulated clock, network and poller.
+priv layer World = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+}
+
+/// How the attempts to connect of a test end.
+@derive(Copy, Eq, Show)
+priv enum Manner {
+    /// The connection is there when `connect` returns.
+    AtOnce
+    /// `connect` returns with a refusal.
+    Refused
+    /// The attempt is under way when `connect` returns. The connection comes about much later
+    /// than any test here waits, and a test says itself when the poller reported it.
+    UnderWay
+}
+
+priv struct Seen {
+    attempts: u64
+    /// Attempts that were under way and are asked how they ended.
+    finished: u64
+}
+
+/// A network on which every attempt to connect ends in the given manner. `connect` itself takes
+/// `takes_ns`, and an attempt under way ends with the error `code`, or well if that is 0.
+priv layer Ending(manner: Manner, takes_ns: u64, code: i32, seen: std.sync.Shared<std.sync.Mutex<Seen>>): std.sys.Net needs { std.sys.Net, std.sim.ClockCtrl, std.sim.NetCtrl } {
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Seen, ()>(seen, |mut s: Seen| { s.attempts += 1 })
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: if manner == .UnderWay { 1_000 * SECOND } else { 0 } })
+        let started = try std.sys.Net.connect_start(addr)
+        std.sim.Env.set_net_faults(std.sim.NetFaults.none())
+        std.sim.Env.advance_ns(takes_ns)
+        match move started {
+            .Ok(start) => {
+                if manner == .Refused {
+                    match move start {
+                        .Connected { fd } => std.sys.Net.close_quiet(move fd),
+                        .InProgress { fd } => std.sys.Net.close_quiet(move fd),
+                    }
+                    fail std.sys.io_of(std.os.ECONNREFUSED, "")
+                }
+                start
+            },
+            .Err(cause) => fail cause,
+        }
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<Seen, ()>(seen, |mut s: Seen| { s.finished += 1 })
+        if code != 0 { fail std.sys.io_of(code, "") }
+    }
+    ..
+}
+
+priv fn nothing_seen() -> std.sync.Shared<std.sync.Mutex<Seen>> {
+    std.sync.Shared.new_mutex<Seen>(Seen { attempts: 0, finished: 0 })
+}
+
+priv fn attempts_of(seen: std.sync.Shared<std.sync.Mutex<Seen>>) -> u64 {
+    std.sync.Shared.with_mutex<Seen, u64>(seen, |mut s: Seen| -> u64 { s.attempts })
+}
+
+/// The address of a server that listens, whose socket stays open for the whole test.
+priv fn listening() -> std.sys.SocketAddr needs { std.sys.Net } fails { std.sys.IoError } {
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("192.0.2.1") ?? std.sys.Ipv4Addr.UNSPECIFIED, 2049)
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+    let _ = std.os.into_raw(move listener)
+    address
+}
+
+/// The samples in `events`, in their order.
+priv fn samples(events: [nfspulse.endpoint.Event]) -> Vec<Sample> {
+    let found: Vec<Sample> = []
+    for event in events {
+        if event.what is .Handshake { sample } { found.push(sample) }
+    }
+    found
+}
+
+/// A timetable of one handshake a second.
+priv fn every_second(count: u64) -> nfspulse.schedule.Timetable {
+    nfspulse.schedule.Timetable { first_offset_ns: 0, interval_ns: INTERVAL_NS, limit: .Some(count) }
+}
+
+priv fn sample(slot: u64, sent_late: bool, outcome: Outcome) -> Sample {
+    Sample { slot, scheduled_ns: slot * INTERVAL_NS, sent_late, outcome }
+}
+
+/// One attempt, and what it must come to.
+@derive(Copy, Eq, Show)
+priv struct Case {
+    manner: Manner
+    timeout_ns: u64
+    /// How long `connect` takes.
+    takes_ns: u64
+    /// For an attempt that is under way then: when the poller's wait returned, from the start.
+    woke_ns: u64 = 0
+    /// How the attempt under way ended: a system error number, or 0 for a connection.
+    code: i32 = 0
+    expected: Outcome
+}
+
+/// Makes one handshake that is due now, as `case` says, and checks what it came to.
+priv fn check_case(case: Case, seen: std.sync.Shared<std.sync.Mutex<Seen>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.ClockCtrl, std.test.Asserts }
+    fails { std.sys.IoError }
+{
+    std.sim.Env.advance_ns(SECOND)
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let shaker = Shaker.new(0, .Some(listening()?), case.timeout_ns)
+    defer shaker.close()
+    let events: Vec<nfspulse.endpoint.Event> = []
+    let start_ns = std.sys.Clock.now()
+    shaker.begin(every_second(1), start_ns)
+    assert shaker.step(mut poller, mut events)
+    assert attempts_of(seen) == 1
+    if case.manner == .UnderWay {
+        assert samples(events).len() == 0
+        assert shaker.is_pending()
+        // The shaker has its turn 3 ms after the wait has returned.
+        std.sim.Env.advance_ns(case.woke_ns - case.takes_ns + 3 * MS)
+        let generation = shaker.generation()
+        assert shaker.ready(mut poller, generation, start_ns + case.woke_ns, mut events) == .Ended
+    }
+    // However it ended, the slot has its one outcome, and nothing is left to do.
+    assert samples(events) == [sample(0, false, case.expected)]
+    assert shaker.is_finished()
+    assert shaker.wake_ns() == .None
+}
+
+test "a connection that is there at once counts if it took no longer than the time allowed, and a nanosecond more is a loss" {
+    // The reference counts it however long connect() took.
+    for timeout_ns in [300 * MS, 900 * MS, 60 * SECOND] {
+        let allowed_ns = time_allowed(timeout_ns)
+        for takes_ns in [0u64, 1, allowed_ns - 1, allowed_ns, allowed_ns + 1, 5 * allowed_ns] {
+            let expected = if takes_ns <= allowed_ns { Outcome.Answered { latency_ns: takes_ns } } else { Outcome.Lost }
+            let seen = nothing_seen()
+            defer std.sync.Shared.release_mutex(move seen)
+            provide { World } { provide { Ending(.AtOnce, takes_ns, 0, seen) } { check_case(Case { manner: .AtOnce, timeout_ns, takes_ns, expected }, seen)? } }
+        }
+    }
+}
+
+test "a refusal at once counts as one within the time allowed, and is a loss after it" {
+    for timeout_ns in [300 * MS, 60 * SECOND] {
+        let allowed_ns = time_allowed(timeout_ns)
+        for takes_ns in [0u64, allowed_ns, allowed_ns + 1] {
+            let expected = if takes_ns <= allowed_ns { Outcome.Refused } else { Outcome.Lost }
+            let seen = nothing_seen()
+            defer std.sync.Shared.release_mutex(move seen)
+            provide { World } { provide { Ending(.Refused, takes_ns, 0, seen) } { check_case(Case { manner: .Refused, timeout_ns, takes_ns, expected }, seen)? } }
+        }
+    }
+}
+
+test "an attempt under way ends when the wait returned, and what the wait brings after the time allowed is a loss" {
+    let cases: Vec<Case> = []
+    for timeout_ns in [300 * MS, 60 * SECOND] {
+        let allowed_ns = time_allowed(timeout_ns)
+        for woke_ns in [1u64, 7 * MS, allowed_ns - 1, allowed_ns, allowed_ns + 1, 5 * allowed_ns] {
+            let in_time = woke_ns <= allowed_ns
+            cases.push(Case { manner: .UnderWay, timeout_ns, takes_ns: 0, woke_ns, expected: if in_time { .Answered { latency_ns: woke_ns } } else { .Lost } })
+            cases.push(Case { manner: .UnderWay, timeout_ns, takes_ns: 0, woke_ns, code: std.os.ECONNREFUSED, expected: if in_time { .Refused } else { .Lost } })
+            cases.push(Case { manner: .UnderWay, timeout_ns, takes_ns: 0, woke_ns, code: std.os.ECONNRESET, expected: .Lost })
+        }
+        // The time that connect() itself took belongs to the handshake.
+        cases.push(Case { manner: .UnderWay, timeout_ns, takes_ns: 2 * MS, woke_ns: 7 * MS, expected: .Answered { latency_ns: 7 * MS } })
+    }
+    for case in cases {
+        let seen = nothing_seen()
+        defer std.sync.Shared.release_mutex(move seen)
+        provide { World } { provide { Ending(case.manner, case.takes_ns, case.code, seen) } { check_case(case, seen)? } }
+    }
+}
+
+test "the time allowed and the latency count from the start of the attempt, also when it starts behind its slot" {
+    provide { World } {
+        std.sim.Env.advance_ns(SECOND)
+        let seen = nothing_seen()
+        defer std.sync.Shared.release_mutex(move seen)
+        provide { Ending(.UnderWay, 0, 0, seen) } {
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            let shaker = Shaker.new(0, .Some(listening()?), 2 * SECOND)
+            defer shaker.close()
+            let events: Vec<nfspulse.endpoint.Event> = []
+            let due_ns = std.sys.Clock.now()
+            shaker.begin(every_second(2), due_ns)
+            // The shaker has its turn 150 ms late.
+            std.sim.Env.advance_ns(150 * MS)
+            let started_ns = due_ns + 150 * MS
+            assert shaker.step(mut poller, mut events)
+            assert shaker.wake_ns() == .Some(started_ns + 900 * MS)
+            let generation = shaker.generation()
+            assert shaker.ready(mut poller, generation, started_ns + 20 * MS, mut events) == .Ended
+            assert samples(events) == [sample(0, true, .Answered { latency_ns: 20 * MS })]
+
+            // The next one is given up 900 ms after its start, and not a nanosecond before. A
+            // report that comes after that is for a socket that is gone, and changes nothing.
+            events.clear()
+            assert shaker.wake_ns() == .Some(due_ns + SECOND)
+            std.sim.Env.advance_ns(due_ns + SECOND - std.sys.Clock.now())
+            assert shaker.step(mut poller, mut events)
+            let second = shaker.generation()
+            assert second != generation
+            std.sim.Env.advance_ns(900 * MS - 1)
+            assert !shaker.step(mut poller, mut events)
+            assert samples(events).len() == 0
+            // A report for the first handshake's socket is not one for this.
+            assert shaker.ready(mut poller, generation, std.sys.Clock.now(), mut events) == .Stale
+            assert shaker.is_pending()
+            std.sim.Env.advance_ns(1)
+            assert shaker.step(mut poller, mut events)
+            assert samples(events) == [sample(1, false, .Lost)]
+            assert shaker.ready(mut poller, second, std.sys.Clock.now(), mut events) == .Stale
+            assert samples(events).len() == 1
+            assert shaker.is_finished()
+        }
+    }
+}
+
+test "of a backlog of handshakes that are still in time one is attempted in a turn, whether the attempts succeed or are refused at once" {
+    for manner in [Manner.AtOnce, .Refused] {
+        provide { World } {
+            std.sim.Env.advance_ns(SECOND)
+            let seen = nothing_seen()
+            defer std.sync.Shared.release_mutex(move seen)
+            provide { Ending(manner, 0, 0, seen) } {
+                let poller = std.sys.Poll.open()?
+                defer { let _ = try std.sys.Poll.close(mut poller) }
+                // A minute to answer, and the client is stopped for 50 s: all 51 are in time.
+                let shaker = Shaker.new(0, .Some(listening()?), 60 * SECOND)
+                defer shaker.close()
+                let events: Vec<nfspulse.endpoint.Event> = []
+                let start_ns = std.sys.Clock.now()
+                shaker.begin(every_second(52), start_ns)
+                std.sim.Env.advance_ns(50 * SECOND)
+                let outcome = if manner == .Refused { Outcome.Refused } else { Outcome.Answered { latency_ns: 0 } }
+                for slot in 0..51u64 {
+                    // Each is due now: the reactor does not wait before the next turn.
+                    assert (shaker.wake_ns() ?? NEVER) <= std.sys.Clock.now()
+                    assert shaker.step(mut poller, mut events)
+                    assert attempts_of(seen) == slot + 1
+                    let found = samples(events)
+                    assert found.len() == slot + 1
+                    assert found[slot] == sample(slot, slot < 50, outcome)
+                }
+                // Then the timetable goes on.
+                assert shaker.wake_ns() == .Some(start_ns + 51 * SECOND)
+                assert !shaker.step(mut poller, mut events)
+                assert attempts_of(seen) == 51
+                assert shaker.counters().started == 51
+                // The limit on slots was never reached.
+                assert shaker.counters().slots_cut == 0
+            }
+        }
+    }
+}
+
+test "a turn accounts for 64 handshakes that are too old, and makes one attempt beside them" {
+    provide { World } {
+        std.sim.Env.advance_ns(SECOND)
+        let seen = nothing_seen()
+        defer std.sync.Shared.release_mutex(move seen)
+        provide { Ending(.AtOnce, 0, 0, seen) } {
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            let shaker = Shaker.new(0, .Some(listening()?), 2 * SECOND)
+            defer shaker.close()
+            let events: Vec<nfspulse.endpoint.Event> = []
+            shaker.begin(every_second(1_000), std.sys.Clock.now())
+            // Due are the slots 0 to 105. Those up to 102 are more than two seconds behind.
+            std.sim.Env.advance_ns(105 * SECOND)
+            let taken: Vec<u64> = []
+            let attempted: Vec<u64> = []
+            for _ in 0..5u64 {
+                let _ = shaker.step(mut poller, mut events)
+                taken.push(samples(events).len())
+                attempted.push(attempts_of(seen))
+            }
+            // 64, then the 39 that are left of them and the first that is in time, then one in
+            // each turn.
+            assert taken == [64, 104, 105, 106, 106]
+            assert attempted == [0, 1, 2, 3, 3]
+            let found = samples(events)
+            for slot in 0..103u64 { assert found[slot] == sample(slot, true, .Lost) }
+            for slot in 103..106u64 { assert found[slot].outcome == .Answered { latency_ns: 0 } }
+            assert shaker.counters().slots_cut == 1
+        }
+    }
+}
+
+test "a handshake that was in time when its batch began and is too old at its turn is lost without an attempt" {
+    provide { World } {
+        std.sim.Env.advance_ns(SECOND)
+        let seen = nothing_seen()
+        defer std.sync.Shared.release_mutex(move seen)
+        provide { Ending(.AtOnce, 0, 0, seen) } {
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            let shaker = Shaker.new(0, .Some(listening()?), 2 * SECOND)
+            defer shaker.close()
+            let events: Vec<nfspulse.endpoint.Event> = []
+            shaker.begin(every_second(66), std.sys.Clock.now())
+            // 64 are too old, and two are in time: slot 64 by half a second, slot 65 by more.
+            std.sim.Env.advance_ns(65 * SECOND + 500 * MS)
+            assert shaker.step(mut poller, mut events)
+            assert samples(events).len() == 64
+            assert shaker.wake_ns() == .Some(0)
+            // Before its next turn the client is held up for a second.
+            std.sim.Env.advance_ns(SECOND)
+            assert shaker.step(mut poller, mut events)
+            let found = samples(events)
+            assert found.len() == 66
+            assert found[64] == sample(64, true, .Lost)
+            assert found[65] == sample(65, true, .Answered { latency_ns: 0 })
+            assert attempts_of(seen) == 1
+            assert shaker.is_finished()
+        }
+    }
+}
+
+test "the slots after an attempt that is under way wait for its end" {
+    provide { World } {
+        std.sim.Env.advance_ns(SECOND)
+        let seen = nothing_seen()
+        defer std.sync.Shared.release_mutex(move seen)
+        provide { Ending(.UnderWay, 0, 0, seen) } {
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            let shaker = Shaker.new(0, .Some(listening()?), 60 * SECOND)
+            defer shaker.close()
+            let events: Vec<nfspulse.endpoint.Event> = []
+            shaker.begin(every_second(4), std.sys.Clock.now())
+            std.sim.Env.advance_ns(3 * SECOND)
+            for slot in 0..4u64 {
+                assert shaker.step(mut poller, mut events)
+                assert attempts_of(seen) == slot + 1
+                // Turns meanwhile start nothing.
+                for _ in 0..3u64 { assert !shaker.step(mut poller, mut events) }
+                assert attempts_of(seen) == slot + 1
+                let generation = shaker.generation()
+                assert shaker.ready(mut poller, generation, std.sys.Clock.now(), mut events) == .Ended
+                assert samples(events).len() == slot + 1
+            }
+            assert shaker.is_finished()
+        }
+    }
+}
+
+priv const NEVER: u64 = 1_000_000_000_000_000_000
+
+test "a run of more than 2^32 - 1 probes has the handshakes of that many" {
+    // As the reference counts them.
+    let most = (0xffff_ffffu64 * 1_000 + 999) / 1_000
+    assert count_for(SECOND, 0xffff_ffff) == most
+    assert count_for(SECOND, 0x1_0000_0000) == most
+    assert count_for(SECOND, std.u64.MAX) == most
+    assert count_for(SECOND, 0xffff_fffe) == most - 1
+}

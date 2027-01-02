@@ -164,11 +164,11 @@ test "a run of any length is taken: nothing that a run keeps grows with it" {
 
 test "a run whose calls in flight could take more than the budget is refused with what to change" {
     // The shortest interval with the longest timeout: 120,006 calls, in 1,878 chunks of 3 KiB
-    // and a table of 2,048 places, 5,818,368 bytes for an endpoint. 184 endpoints are
-    // 1,021 MiB and 185 are 1,027 MiB.
-    assert refusal(request(1, 60_000, .Some(10)), 184, .None) == "accepted"
-    assert refusal(request(1, 60_000, .Some(10)), 185, .None) == "a probe every 1 ms with 60000 ms to be answered can leave 120006 calls unanswered at an endpoint, and keeping track of them for 185 endpoints could take 1027 MiB, above the limit of 1024 MiB; give a longer --interval or a shorter --timeout, or at most 184 endpoints"
-    assert refusal(request(1, 60_000, .None), 256, .None).contains("for 256 endpoints could take 1421 MiB")
+    // and a table of 2,048 places, and for a moment the one of 1,024 before it, 5,842,944 bytes for an endpoint. 183 endpoints are
+    // 1,020 MiB and 184 are 1,026 MiB.
+    assert refusal(request(1, 60_000, .Some(10)), 183, .None) == "accepted"
+    assert refusal(request(1, 60_000, .Some(10)), 184, .None) == "a probe every 1 ms with 60000 ms to be answered can leave 120006 calls unanswered at an endpoint, and keeping track of them for 184 endpoints could take 1026 MiB, above the limit of 1024 MiB; give a longer --interval or a shorter --timeout, or at most 183 endpoints"
+    assert refusal(request(1, 60_000, .None), 256, .None).contains("for 256 endpoints could take 1427 MiB")
     // Nothing the command line takes is refused for one endpoint, or for 256 at the defaults.
     assert refusal(request(1, 60_000, .Some(10)), 1, .None) == "accepted"
     assert refusal(request(100, 2_000, .Some(10)), 256, .None) == "accepted"
@@ -368,6 +368,9 @@ priv struct Once {
 priv layer WokenAt(at_ns: u64): std.sys.Poll needs { std.sys.Poll, std.sim.ClockCtrl } {
     fn wait(mut p: std.sys.Poller, mut out: std.Vec<std.sys.PollEvent>, timeout_ns: std.Option<u64>) -> u64 fails { std.sys.IoError } {
         let now_ns = std.sim.ClockCtrl.peek_ns()
+        // A run that has not heard the signal a second later would go on for ever. This ends it
+        // as a run whose poller failed, which no test here expects.
+        if now_ns >= at_ns + 1_000 * MS { fail std.sys.io(.Invalid, "") }
         if now_ns >= at_ns { return std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
         let shortened = match timeout_ns {
             .Some(ns) => std.num.min(ns, at_ns - now_ns),
@@ -485,8 +488,8 @@ priv fn run_here(arguments: Vec<str>) -> u8
     let signals = watch_signals()?
     let out = nfspulse.outbox.Outbox.direct(.Out)
     let notes = nfspulse.outbox.Outbox.direct(.Err)
-    let status = probe_and_tell(request, endpoints, signals, mut out, mut notes, nothing_more)
-    let ended = end_output(move out, move notes, signals, status)
+    let (status, shutdown) = probe_and_tell(request, endpoints, signals, mut out, mut notes, nothing_more)
+    let ended = end_output(move out, move notes, signals, status, shutdown)
     std.sys.Signals.close(move signals)?
     ended
 }
@@ -666,7 +669,7 @@ test "a run that is refused for what it could need sends nothing and says why" {
         let endpoints = resolve(request.targets, request.port)?
         let outcome = refusal(request, endpoints.len(), .Some(1_024))
         assert outcome.starts_with("a probe every 1 ms with 60000 ms to be answered can leave 120006 calls unanswered at an endpoint")
-        assert outcome.ends_with("or at most 184 endpoints")
+        assert outcome.ends_with("or at most 183 endpoints")
         assert std.sim.NetCtrl.open_socket_count() == 0
     }
 }
@@ -799,6 +802,26 @@ nfspulse: the run ended early. The summary covers the probes that had an outcome
     }
 }
 
+test "what the turn that fails did before it failed is in the summary" {
+    // A probe every 100 ms that nobody answers, with 200 ms to be answered. Every wait that
+    // begins 150 ms into the run or later fails. The first of those is in the turn at 200 ms,
+    // which has given up the first probe before it waits.
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let before = std.sys.Clock.now()
+        let status = provide { Servers(1, 0, 100 * MS) } {
+            provide { BrokenPoller(before + 50 * MS + 150 * MS) } {
+                run_here(["--count", "20", "--interval", "100", "--timeout", "200", "192.0.2.100"])?
+            }
+        }
+
+        assert status == 3
+        let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
+        assert lines[5] == "  null             1       1       0       0       n/a       n/a       n/a       n/a       n/a       n/a"
+        assert std.sys.Clock.now() - before == 50 * MS + 200 * MS
+    }
+}
+
 test "a run that can no longer read its signals ends, with the summary of what it has measured and the monitor's status" {
     // As above, but it is the signals that fail from 35 ms on: the run could not be stopped
     // any more. The turn that ends at 40 ms finds that out.
@@ -882,7 +905,7 @@ test "a reader of standard error that has stopped reading does not hold up the p
         let signals = watch_signals()?
         let out = nfspulse.outbox.Outbox.held(.Out, 1)
         let notes = nfspulse.outbox.Outbox.held(.Err, 2)
-        let unread = provide { Servers(2, 40, 10 * MS) } {
+        let (unread, shutdown) = provide { Servers(2, 40, 10 * MS) } {
             probe_and_tell(request, endpoints, signals, mut out, mut notes, nothing_more)
         }
         let _ = try std.sys.Signals.close(move signals)
@@ -891,6 +914,8 @@ test "a reader of standard error that has stopped reading does not hold up the p
         // the last answer 3 ms after the last probe, which is due at 390 ms. The summary is the
         // same to the letter.
         assert unread == 0
+        // The run ended by itself, so its summary is waited for as long as it takes.
+        assert shutdown == UNHURRIED
         assert std.sys.Clock.now() - began == 50 * MS + 393 * MS
         assert out.take() == .Some(read)
         // The third note found no room. It is counted, and nothing else was lost.
@@ -917,7 +942,7 @@ test "a summary that finds no room is not dropped in silence: the run fails and 
         let out = nfspulse.outbox.Outbox.held(.Out, 1)
         let notes = nfspulse.outbox.Outbox.held(.Err, 8)
         assert out.results("something that was never read")
-        let status = provide { Servers(1, 5, 10 * MS) } {
+        let (status, _) = provide { Servers(1, 5, 10 * MS) } {
             probe_and_tell(request, endpoints, signals, mut out, mut notes, nothing_more)
         }
         let _ = try std.sys.Signals.close(move signals)
@@ -948,4 +973,269 @@ test "a summary whose reader has gone is a failed run, which says why on standar
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         assert std.sys.Stdio.Capture.stderr_text()? == "nfspulse: cannot write the summary: Broken pipe\n"
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// How long the end of a run waits for its readers
+// ---------------------------------------------------------------------------------------------
+
+/// Signals that arrive while the program waits for a reader: `first` at `first_ns` and `second`
+/// at `second_ns`. A wait takes its time on the simulated clock. From `deaf_ns` on the signals
+/// cannot be read.
+priv layer Told(first_ns: u64, second_ns: u64, deaf_ns: u64): std.sys.Signals needs { std.sys.Signals, std.sys.Clock } {
+    let taken: std.sync.Shared<std.sync.Mutex<Dials>> = std.sync.Shared.new_mutex<Dials>(Dials { count: 0 })
+
+    fn wait(w: std.sys.SignalWatcher, timeout_ns: std.Option<u64>) -> std.Option<std.sys.Signal> fails { std.sys.IoError } {
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deaf_ns { fail std.sys.io(.Invalid, "") }
+        let number = std.sync.Shared.with_mutex<Dials, u64>(taken, |mut d: Dials| -> u64 { d.count })
+        let due_ns = match number {
+            0 => first_ns,
+            1 => second_ns,
+            _ => NEVER,
+        }
+        let end_ns = now_ns + (timeout_ns ?? 0)
+        let until_ns = std.num.min(std.num.min(end_ns, due_ns), deaf_ns)
+        if until_ns > now_ns { std.sys.Clock.sleep(std.time.nanos((until_ns - now_ns))) }
+        if due_ns > end_ns { return .None }
+        std.sync.Shared.with_mutex<Dials, ()>(taken, |mut d: Dials| { d.count += 1 })
+        .Some(if number == 0 { std.sys.Signal.Int } else { std.sys.Signal.Term })
+    }
+    ..
+}
+
+priv const NEVER: u64 = 1_000_000_000_000_000
+
+/// The clock, for a program that is to end. A wait for a reader that goes past `NEVER`, which is
+/// later than every moment in these tests, would go on for ever. This ends its test instead.
+priv layer EndsSomeTime: std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(d: std.time.Duration) {
+        std.sys.Clock.sleep(d)
+        the_end_has_come(std.sys.Clock.now())
+    }
+    ..
+}
+
+/// A trap and not an assertion, for the reason given in `watch_tests.blood`.
+priv fn the_end_has_come(now_ns: u64) requires now_ns < NEVER {}
+
+/// A process whose end is written to standard error, after what the program said there. The
+/// simulated process goes on after its end, and says nothing of it.
+priv layer SaysItsEnd: std.sys.Process needs { std.sys.Process, std.sys.Stdio } {
+    fn exit(code: u8) {
+        std.sys.Stdio.eprintln("(ended with $code, and a writer left behind)")
+    }
+    ..
+}
+
+/// What the end of a run came to.
+@derive(Eq, Show)
+priv struct Ended {
+    status: u8
+    /// From the moment the output was closed to the end.
+    took_ns: u64
+    /// What was said on standard error at the end, and with which status the program left a
+    /// writer behind, if it did.
+    notes: Vec<str>
+}
+
+/// Ends a run whose two streams are as the test says: a stream with a text that nobody takes
+/// is one whose reader does not read.
+priv fn end_of(status: u8, shutdown: Shutdown, out_stuck: bool, notes_stuck: bool) -> Ended
+    needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Signals }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let signals = watch_signals()?
+    let out = if out_stuck { nfspulse.outbox.Outbox.held(.Out, 1) } else { nfspulse.outbox.Outbox.direct(.Out) }
+    let notes = if notes_stuck { nfspulse.outbox.Outbox.held(.Err, 8) } else { nfspulse.outbox.Outbox.direct(.Err) }
+    let _ = out.results("the summary\n")
+    if notes_stuck { notes.note("a note") }
+    let began_ns = std.sys.Clock.now()
+    let ended = provide { SaysItsEnd, EndsSomeTime } { end_output(move out, move notes, signals, status, shutdown) }
+    let took_ns = std.sys.Clock.now() - began_ns
+    std.sys.Signals.close(move signals)?
+    let said: Vec<str> = []
+    for line in std.sys.Stdio.Capture.stderr_text()?.lines() { said.push("$line") }
+    Ended { status: ended, took_ns, notes: said }
+}
+
+priv const NOT_WHOLE: str = "nfspulse: standard output did not take the whole summary within the 5 s that the end of the program may take, so it was not delivered in full"
+priv const LEFT_1: str = "(ended with 1, and a writer left behind)"
+priv const LEFT_3: str = "(ended with 3, and a writer left behind)"
+priv const LEFT_143: str = "(ended with 143, and a writer left behind)"
+
+/// A run that failed or was told to stop at `at_ns`, and was not told anything since.
+priv fn since(at_ns: u64, told: bool) -> Shutdown {
+    Shutdown { give_up_ns: .Some(at_ns + 5_000 * MS), told, deaf: false }
+}
+
+test "after a run that ended by itself the summary is waited for without a limit, and a signal then starts five seconds" {
+    provide { World } {
+        let now_ns = std.sys.Clock.now()
+        // An hour passes, and nobody gives up. Then the program is told to stop. The five
+        // seconds end with a quarter of one in which standard error can say what happened.
+        let told_ns = now_ns + 3_600_000 * MS
+        let ended = provide { Told(told_ns, NEVER, NEVER) } { end_of(0, UNHURRIED, true, false)? }
+        assert ended == Ended { status: 1, took_ns: 3_600_000 * MS + 4_750 * MS, notes: [NOT_WHOLE, LEFT_1] }
+    }
+}
+
+test "a second signal ends the wait for a reader at once, with its own status" {
+    provide { World } {
+        let now_ns = std.sys.Clock.now()
+        // 7 s after the end of the run, and 1,234 ms after that.
+        let ended = provide { Told(now_ns + 7_000 * MS, now_ns + 8_234 * MS, NEVER) } { end_of(0, UNHURRIED, true, false)? }
+        assert ended == Ended { status: 143, took_ns: 8_234 * MS, notes: [LEFT_143] }
+    }
+    provide { World } {
+        // The run itself was ended by the first. So the next one is the second.
+        let now_ns = std.sys.Clock.now()
+        let ended = provide { Told(now_ns + 100 * MS, NEVER, NEVER) } { end_of(0, since(now_ns, true), true, false)? }
+        assert ended == Ended { status: 130, took_ns: 100 * MS, notes: ["(ended with 130, and a writer left behind)"] }
+    }
+}
+
+test "after a signal or a failure the five seconds count from that moment, whatever has passed since" {
+    provide { World } {
+        std.sim.Env.advance_ns(10_000 * MS)
+        let now_ns = std.sys.Clock.now()
+        // Two of the five seconds had gone when the output was closed.
+        let ended = provide { Told(NEVER, NEVER, NEVER) } { end_of(0, since(now_ns - 2_000 * MS, true), true, false)? }
+        assert ended == Ended { status: 1, took_ns: 2_750 * MS, notes: [NOT_WHOLE, LEFT_1] }
+    }
+    provide { World } {
+        // The status of a probing loop that failed is not hidden by the summary's.
+        let now_ns = std.sys.Clock.now()
+        let ended = provide { Told(NEVER, NEVER, NEVER) } { end_of(3, since(now_ns, false), true, false)? }
+        assert ended == Ended { status: 3, took_ns: 4_750 * MS, notes: [NOT_WHOLE, LEFT_3] }
+    }
+    provide { World } {
+        // A first signal in a shutdown that a failure began does not start the time again.
+        let now_ns = std.sys.Clock.now()
+        let ended = provide { Told(now_ns + 4_000 * MS, NEVER, NEVER) } { end_of(3, since(now_ns, false), true, false)? }
+        assert ended == Ended { status: 3, took_ns: 4_750 * MS, notes: [NOT_WHOLE, LEFT_3] }
+    }
+}
+
+test "with nobody reading either stream the two share five seconds" {
+    provide { World } {
+        let now_ns = std.sys.Clock.now()
+        let ended = provide { Told(NEVER, NEVER, NEVER) } { end_of(0, since(now_ns, true), true, true)? }
+        assert ended == Ended { status: 1, took_ns: 5_000 * MS, notes: [LEFT_1] }
+    }
+    provide { World } {
+        // The same when the run had ended by itself and the signal came a minute later.
+        let now_ns = std.sys.Clock.now()
+        let ended = provide { Told(now_ns + 60_000 * MS, NEVER, NEVER) } { end_of(0, UNHURRIED, true, true)? }
+        assert ended == Ended { status: 1, took_ns: 65_000 * MS, notes: [LEFT_1] }
+    }
+    provide { World } {
+        // A second signal counts to the very end, when only standard error is waited for.
+        let now_ns = std.sys.Clock.now()
+        let ended = provide { Told(now_ns + 1_000 * MS, now_ns + 5_900 * MS, NEVER) } { end_of(0, UNHURRIED, true, true)? }
+        assert ended == Ended { status: 143, took_ns: 5_900 * MS, notes: [LEFT_143] }
+    }
+}
+
+test "once the summary is delivered standard error is waited for five seconds at the most, and changes no status" {
+    provide { World } {
+        let ended = provide { Told(NEVER, NEVER, NEVER) } { end_of(0, UNHURRIED, false, true)? }
+        assert ended == Ended { status: 0, took_ns: 5_000 * MS, notes: ["(ended with 0, and a writer left behind)"] }
+    }
+    provide { World } {
+        // The first signal does not add to that time. The second ends it.
+        let now_ns = std.sys.Clock.now()
+        let ended = provide { Told(now_ns + 3_000 * MS, NEVER, NEVER) } { end_of(0, UNHURRIED, false, true)? }
+        assert ended == Ended { status: 0, took_ns: 5_000 * MS, notes: ["(ended with 0, and a writer left behind)"] }
+    }
+    provide { World } {
+        let now_ns = std.sys.Clock.now()
+        let ended = provide { Told(now_ns + 1_000 * MS, now_ns + 2_000 * MS, NEVER) } { end_of(0, UNHURRIED, false, true)? }
+        assert ended == Ended { status: 143, took_ns: 2_000 * MS, notes: [LEFT_143] }
+    }
+}
+
+test "signals that cannot be read while a reader is waited for are a failure that is told, and the wait is limited from then on" {
+    let deaf = "nfspulse: cannot read the signals that would stop the program: Invalid argument; it waits 5 s for its output to be read, and no longer"
+    provide { World } {
+        let now_ns = std.sys.Clock.now()
+        let ended = provide { Told(NEVER, NEVER, now_ns + 20_000 * MS) } { end_of(0, UNHURRIED, true, false)? }
+        assert ended == Ended { status: 3, took_ns: 24_750 * MS, notes: [deaf, NOT_WHOLE, LEFT_3] }
+    }
+    provide { World } {
+        // While only standard error is left there is nowhere to tell it. The status does.
+        let now_ns = std.sys.Clock.now()
+        let ended = provide { Told(NEVER, NEVER, now_ns + 1_000 * MS) } { end_of(0, UNHURRIED, false, true)? }
+        assert ended == Ended { status: 3, took_ns: 5_000 * MS, notes: [LEFT_3] }
+    }
+    provide { World } {
+        // A run that ended because its signals could not be read has said so, and they are not
+        // asked for again.
+        let now_ns = std.sys.Clock.now()
+        let shutdown = Shutdown { deaf: true, ..since(now_ns, false) }
+        let ended = provide { Told(NEVER, NEVER, 0) } { end_of(3, shutdown, true, false)? }
+        assert ended == Ended { status: 3, took_ns: 4_750 * MS, notes: [NOT_WHOLE, LEFT_3] }
+    }
+}
+
+test "how long the end may take follows from why the run ended, and counts from when it did" {
+    // (when a signal comes or the loop fails or the signals fail, from the start of the run)
+    let arguments: Vec<str> = ["--count", "100", "--interval", "10", "192.0.2.3"]
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let began_ns = std.sys.Clock.now()
+        // A signal half a second into the run.
+        let at_ns = began_ns + 550 * MS
+        let (status, shutdown) = provide { Servers(1, 100, 10 * MS) } { provide { WokenAt(at_ns), SignalAt(at_ns, .Int) } { told_of(arguments.clone())? } }
+        assert status == 0
+        assert shutdown == Shutdown { give_up_ns: .Some(at_ns + 5_000 * MS), told: true, deaf: false }
+    }
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let at_ns = std.sys.Clock.now() + 550 * MS
+        let (status, shutdown) = provide { Servers(1, 100, 10 * MS) } { provide { BrokenPoller(at_ns) } { told_of(arguments.clone())? } }
+        assert status == 3
+        assert !shutdown.told && !shutdown.deaf
+        // `None` would be a failed run that may take as long as it likes to end.
+        let give_up_ns = shutdown.give_up_ns ?? 0
+        // The failure shows at the first wait from then on, which is within an interval.
+        assert give_up_ns >= at_ns + 5_000 * MS && give_up_ns <= at_ns + 5_010 * MS
+    }
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let at_ns = std.sys.Clock.now() + 550 * MS
+        let (status, shutdown) = provide { Servers(1, 100, 10 * MS) } { provide { DeafFrom(at_ns) } { told_of(arguments.clone())? } }
+        assert status == 3
+        assert !shutdown.told && shutdown.deaf && shutdown.give_up_ns.is_some()
+    }
+    provide { World } {
+        // A signal while the connection is being opened, which takes a second here.
+        std.sim.Env.advance_ns(1_000 * MS)
+        let at_ns = std.sys.Clock.now() + 20 * MS
+        let (status, shutdown) = provide { SlowDials(1_000 * MS) } { provide { WokenAt(at_ns), SignalAt(at_ns, .Term) } { told_of(arguments.clone())? } }
+        assert status == 143
+        assert shutdown == Shutdown { give_up_ns: .Some(at_ns + 5_000 * MS), told: true, deaf: false }
+    }
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let (status, shutdown) = provide { NoPoller } { told_of(arguments.clone())? }
+        assert status == 3
+        assert shutdown == since(std.sys.Clock.now(), false)
+    }
+}
+
+/// The status and the shutdown of the run that `arguments` ask for.
+priv fn told_of(arguments: Vec<str>) -> (u8, Shutdown)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Stdio, std.sys.Signals, nfspulse.sockopt.UserTimeout }
+    fails { cli.Usage, NotYet, Failure, std.sys.IoError }
+{
+    let (request, endpoints) = asked(arguments)?
+    let signals = watch_signals()?
+    let out = nfspulse.outbox.Outbox.direct(.Out)
+    let notes = nfspulse.outbox.Outbox.direct(.Err)
+    let told = probe_and_tell(request, endpoints, signals, mut out, mut notes, nothing_more)
+    let _ = out.finish()
+    let _ = notes.finish()
+    std.sys.Signals.close(move signals)?
+    told
 }

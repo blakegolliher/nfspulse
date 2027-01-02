@@ -571,6 +571,22 @@ Each of these cost a failed build or a failed test.
   2 MiB of resident memory.
 - Blood compiles its output with Clang, and needs version 16 or newer. Ubuntu 22.04 ends at 15.
 
+**Testing the end of a program (phase A2.1)**
+
+- Service layers can be provided in a `test` or in `main`, and not in a helper function. A helper
+  states what it `needs`, and each test provides it.
+- `Signals.Test.wait` returns at once and does not move the simulated clock. A loop that waits
+  for a signal with a limit then never gets there. The layer `Told` in `headless_tests.blood`
+  sleeps on the simulated clock first.
+- `Process.Test.exit` returns and leaves no trace. The layer `SaysItsEnd` prints the status to the
+  captured output, so that a test can see which exit was taken.
+- `std.sys.Clock.sleep` takes a `Duration`. `std.time.nanos(n)` makes one of a `u64`.
+- A private method (`priv fn Type.method`) is for its file alone, also when the test file shares
+  the namespace. A private function is visible there.
+- `std.Tape` has `pick(n)` for a number below `n`.
+- `std.sys.Net.write` sends with `MSG_NOSIGNAL`, so a write to a connection that the peer has closed
+  is an error and no SIGPIPE. For standard output there is `write_out_no_sigpipe`.
+
 ## Part 3: what we chose not to use
 
 - **A service of our own for events or samples.** One caller and one consumer do not need an

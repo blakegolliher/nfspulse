@@ -41,7 +41,13 @@ set -u
 failed=0
 step() {
     local name="$1"; shift
-    if "$@" > /tmp/step.log 2>&1; then echo "PASSED  $name"; else echo "FAILED  $name (status $?)"; failed=1; fi
+    if "$@" > /tmp/step.log 2>&1; then
+        echo "PASSED  $name"
+    else
+        echo "FAILED  $name (status $?)"; failed=1
+        # Which tests, and where: the last lines say only how many.
+        grep -B 1 -A 4 -E "^  (fail|timeout) " /tmp/step.log | head -n 80 | cut -c1-300 | sed "s/^/   ! /"
+    fi
     tail -n "${KEEP:-3}" /tmp/step.log | cut -c1-300 | sed "s/^/   | /"
 }
 . /etc/os-release

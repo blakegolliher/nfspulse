@@ -1,9 +1,9 @@
 # 0014. What a run may need in memory: a limit from the settings, checked before the start
 
 State: accepted by the implementer in phase A1; the figures are those of phase A2, which
-lowered them and added the limit on open files. The budget of 1 GiB is provisional by the
-brief of phase A2. It refuses a few settings that the reference
-takes, so it is the project owner's to confirm; see "Conditions to revisit".
+lowered them and added the limit on open files. The review of phase A2 accepted the budget of
+1 GiB and the sixteen spare descriptors as provisional policies of the beta, and found that
+the figures left out the second table of a growing ledger. They count it since phase A2.1.
 
 ## Problem
 
@@ -65,8 +65,10 @@ slot, one before its write and one after, and the slots of two timeouts are `2q 
 
 **The memory.** A seat is 48 bytes, and seats come in chunks of 64. A ledger that holds `n`
 calls has at most `ceil(n / 64) + 2` chunks, one of them kept for the next time, and a table
-of 24 bytes for each chunk whose length is a power of two. Growing moves no call, so there is
-no moment at which an old and a new ledger exist together, and the figure is the peak.
+of 24 bytes for each chunk whose length is a power of two. Growing moves no call. But the table
+is replaced by one of double the size when it is full, and for that moment there are two. The
+budget is held against that peak (`flights.peak_bytes_for`), for every endpoint. What a ledger
+retains after the moment is less, by the smaller table.
 
 **The budget.** The ledgers of all endpoints together may need one gibibyte in the worst
 case (`LEDGER_BUDGET_BYTES`). `Need.of(endpoints, interval, timeout, timetables)` works out
@@ -74,13 +76,13 @@ the figure, and a run above it ends before it starts:
 
 ```text
 nfspulse: a probe every 1 ms with 60000 ms to be answered can leave 120006 calls unanswered
-at an endpoint, and keeping track of them for 185 endpoints could take 1027 MiB, above the
-limit of 1024 MiB; give a longer --interval or a shorter --timeout, or at most 184 endpoints
+at an endpoint, and keeping track of them for 184 endpoints could take 1026 MiB, above the
+limit of 1024 MiB; give a longer --interval or a shorter --timeout, or at most 183 endpoints
 ```
 
 (One line in the program; wrapped here.) [capacity.md](../capacity.md) has the figures for
-1, 8, 32, 100 and 256 endpoints. In short: every setting fits for up to 184 endpoints; the
-default timeout of two seconds fits 256 endpoints at any interval, and 5,295 at the
+1, 8, 32, 100 and 256 endpoints. In short: every setting fits for up to 183 endpoints; the
+default timeout of two seconds fits 256 endpoints at any interval, and 5,256 at the
 shortest; and the longest timeout fits 256 endpoints at an interval of 10 ms or more. Only
 the shortest intervals together with the longest timeouts and many endpoints are refused.
 
@@ -134,9 +136,11 @@ that the timeout fixes.
   the reactor on the simulated host. The ledger holds 16 calls at its fullest, which is
   `2q + 2 + B` exactly, and every slot gets its one sample.
 - `capacity_tests.blood`: a ledger filled to the worst case of a setting has the seats the
-  model says and gives them back when it is empty; what it allocates is its seats at 48
-  bytes each, in pieces no larger than a chunk or the table (counted by the allocator,
-  `std.perf.heap_bytes`);
+  model says and gives them back when it is empty; what the allocator counted for it
+  (`std.perf.heap_bytes`) is no more than the retained figure and the one smaller table, in
+  pieces no larger than a chunk or the table;
+  `flights_tests.blood`: the ledger's own peak is the model's to the byte when its table
+  doubles from 256 to 512 places, and never above it in random play;
   and the budget lets through and refuses the counts of endpoints stated above.
 - Resident memory of whole runs is in [capacity.md](../capacity.md), measured with silent
   servers.
@@ -156,10 +160,10 @@ that the timeout fixes.
 
 ## Conditions to revisit
 
-- **The project owner's decision.** The brief of phase A2 retains the budget provisionally and
-  the refusal before the start. Refusing settings that the reference takes is a change
-  of behaviour. If the owner prefers the reference's behaviour, alternative 4 is a change of
-  one line: print the sentence and go on. The budget's size is the owner's to set as well.
+- **Before the first release that is not a beta.** The budget, the refusal before the start and
+  the sixteen spare descriptors are accepted for the beta and provisional. Refusing settings
+  that the reference takes is a change of behaviour. Alternative 4 would be a change of one
+  line: print the sentence and go on.
 - If a seat is made smaller. It holds four 64-bit numbers of which two can be worked out
   from the others (the slot's time from its number, the deadline from the time of sending),
   so 24 bytes would do, and every figure above would halve.

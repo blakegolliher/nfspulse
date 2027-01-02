@@ -6,10 +6,16 @@ The decision behind it is [decisions/0014](decisions/0014-resource-policy.md). T
 the model are functions in `src/capacity.blood`, held to this page by
 `src/capacity_tests.blood`.
 
-Two figures are kept apart on this page. **Ledger memory** is what the calls in flight take.
-It is the one part that depends on what the servers do, and the 1 GiB budget is for it alone.
-**Process memory** is everything the kernel counts for the program: the ledgers, the
-statistics, the buffers, the program and the C library. The budget is not a limit on that.
+Three figures for memory are kept apart on this page.
+
+| Figure | What it is | Where it comes from |
+| --- | --- | --- |
+| **Retained** | What a ledger keeps between two operations while it holds its most calls: its chunks and the table that names them | `flights.retained_bytes_for`; the ledger's own `bytes()` |
+| **Transient peak** | The most a ledger has at any moment, in the middle of an operation too: the retained memory, and a second table while the table doubles | `flights.peak_bytes_for`; the ledger's own `most_bytes()`. The 1 GiB budget is held against this one |
+| **Resident memory of the process** | Everything the kernel counts for the program (`VmRSS`, and `VmHWM` for the most): the ledgers, the statistics, the buffers, the program, the C library and what its allocator keeps | measured; the budget is not a limit on it |
+
+The ledgers are the one part that depends on what the servers do, and the budget is for them
+alone.
 
 ## The parts of a run
 
@@ -29,12 +35,23 @@ None of them grows with the length of the run.
 ## Ledgers: the model
 
 Every endpoint has a ledger of the calls it has sent and not yet seen answered or given up.
-A call takes one seat of 48 bytes. Seats come in chunks of 64, 3 KiB each. A ledger that
-needs more room gets one more chunk, and nothing it holds is moved: no call is copied and
-there is no moment at which an old and a new array exist together, so the figures below are
-the peak and not what is left after it. A chunk is given back when it is empty, except one
-that is kept for the next time. So a ledger that has held `n` calls at once had at most
-`ceil(n / 64) + 2` chunks, and a table that names them.
+A call takes one seat of 48 bytes. Seats come in chunks of 64, 3 KiB each, and a table names
+the chunks, 24 bytes for each place. A ledger that needs more room gets one more chunk, and
+no call is ever copied. A chunk is given back when it is empty, except one that is kept for
+the next time. So a ledger that has held `n` calls at once had at most `ceil(n / 64) + 2`
+chunks, and a table whose length is the next power of two, from 4 on.
+
+**Growing.** When the chunks no longer fit, the table is replaced by one of double the size.
+For that moment there are two tables, and the model counts both: the peak is the retained
+memory and a table of half the final size. That is between nothing and 0.8 % more in the
+tables below. Until the review of phase A2 this page said that no old and new array ever
+exist together. That was true of the calls and wrong for the table.
+
+**Shrinking.** When the last call of a grown ledger has gone, its table is replaced by one of
+the first size, 96 bytes. The ledger has two chunks at the most by then, so this moment is
+far below the peak.
+
+**Ending.** Letting go of a ledger allocates nothing.
 
 With `q = timeout / interval` in whole numbers:
 
@@ -60,32 +77,34 @@ over all its endpoints, and refuses a run that could need more than 1 GiB for it
 
 ### One timetable (NULL probes, phase A2)
 
-"In step" is the second row above, "worst case" the third. The chunks and bytes are those of
-the worst case.
+"In step" is the second row above, "worst case" the third. The chunks and the memory are those
+of the worst case, in bytes for one endpoint. The columns for several endpoints are the
+peak times their number. That is more than one reactor can need, which has only one ledger at
+a time in the moment of doubling.
 
-| Interval | Timeout | In step | Worst case | Chunks | 1 endpoint | 8 | 32 | 100 | 256 | Most endpoints in 1 GiB |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1000 ms | 2 s | 3 | 10 | 3 | 9.1 KiB | 73 KiB | 291 KiB | 909 KiB | 2.3 MiB | 115,307 |
-| 100 ms | 2 s | 21 | 46 | 3 | 9.1 KiB | 73 KiB | 291 KiB | 909 KiB | 2.3 MiB | 115,307 |
-| 10 ms | 2 s | 201 | 406 | 9 | 27 KiB | 219 KiB | 876 KiB | 2.7 MiB | 6.8 MiB | 38,304 |
-| 1 ms | 2 s | 2,001 | 4,006 | 65 | 198 KiB | 1.5 MiB | 6.2 MiB | 19 MiB | 50 MiB | 5,295 |
-| 1000 ms | 60 s | 61 | 126 | 4 | 12 KiB | 97 KiB | 387 KiB | 1.2 MiB | 3.0 MiB | 86,703 |
-| 100 ms | 60 s | 601 | 1,206 | 21 | 64 KiB | 510 KiB | 2.0 MiB | 6.2 MiB | 16 MiB | 16,448 |
-| 10 ms | 60 s | 6,001 | 12,006 | 190 | 576 KiB | 4.5 MiB | 18 MiB | 56 MiB | 144 MiB | 1,820 |
-| 1 ms | 60 s | 60,001 | 120,006 | 1,878 | 5.5 MiB | 44 MiB | 178 MiB | 555 MiB | 1.4 GiB (refused) | 184 |
+| Interval | Timeout | In step | Worst case | Chunks | Retained, 1 endpoint | Peak, 1 endpoint | Peak, 8 | 32 | 100 | 256 | Most endpoints in 1 GiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1000 ms | 2 s | 3 | 10 | 3 | 9,312 | 9,312 | 73 KiB | 291 KiB | 909 KiB | 2.3 MiB | 115,307 |
+| 100 ms | 2 s | 21 | 46 | 3 | 9,312 | 9,312 | 73 KiB | 291 KiB | 909 KiB | 2.3 MiB | 115,307 |
+| 10 ms | 2 s | 201 | 406 | 9 | 28,032 | 28,224 | 220 KiB | 882 KiB | 2.7 MiB | 6.9 MiB | 38,043 |
+| 1 ms | 2 s | 2,001 | 4,006 | 65 | 202,752 | 204,288 | 1.6 MiB | 6.2 MiB | 19 MiB | 50 MiB | 5,256 |
+| 1000 ms | 60 s | 61 | 126 | 4 | 12,384 | 12,384 | 97 KiB | 387 KiB | 1.2 MiB | 3.0 MiB | 86,703 |
+| 100 ms | 60 s | 601 | 1,206 | 21 | 65,280 | 65,664 | 513 KiB | 2.0 MiB | 6.3 MiB | 16 MiB | 16,352 |
+| 10 ms | 60 s | 6,001 | 12,006 | 190 | 589,824 | 592,896 | 4.5 MiB | 18 MiB | 57 MiB | 145 MiB | 1,811 |
+| 1 ms | 60 s | 60,001 | 120,006 | 1,878 | 5,818,368 | 5,842,944 | 45 MiB | 178 MiB | 557 MiB | 1.4 GiB (refused) | 183 |
 
 ### Two timetables (NULL and GETATTR probes, from phase B1)
 
-| Interval | Timeout | In step | Worst case | Chunks | 1 endpoint | 8 | 32 | 100 | 256 | Most endpoints in 1 GiB |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1000 ms | 2 s | 6 | 16 | 3 | 9.1 KiB | 73 KiB | 291 KiB | 909 KiB | 2.3 MiB | 115,307 |
-| 100 ms | 2 s | 42 | 88 | 4 | 12 KiB | 97 KiB | 387 KiB | 1.2 MiB | 3.0 MiB | 86,703 |
-| 10 ms | 2 s | 402 | 808 | 15 | 45 KiB | 363 KiB | 1.4 MiB | 4.4 MiB | 11 MiB | 23,109 |
-| 1 ms | 2 s | 4,002 | 8,008 | 128 | 387 KiB | 3.0 MiB | 12 MiB | 38 MiB | 97 MiB | 2,709 |
-| 1000 ms | 60 s | 122 | 248 | 6 | 18 KiB | 146 KiB | 582 KiB | 1.8 MiB | 4.5 MiB | 57,653 |
-| 100 ms | 60 s | 1,202 | 2,408 | 40 | 122 KiB | 972 KiB | 3.8 MiB | 12 MiB | 30 MiB | 8,630 |
-| 10 ms | 60 s | 12,002 | 24,008 | 378 | 1.1 MiB | 9.0 MiB | 36 MiB | 112 MiB | 286 MiB | 914 |
-| 1 ms | 60 s | 120,002 | 240,008 | 3,753 | 11 MiB | 89 MiB | 355 MiB | 1.1 GiB (refused) | 2.8 GiB (refused) | 92 |
+| Interval | Timeout | In step | Worst case | Chunks | Retained, 1 endpoint | Peak, 1 endpoint | Peak, 8 | 32 | 100 | 256 | Most endpoints in 1 GiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1000 ms | 2 s | 6 | 16 | 3 | 9,312 | 9,312 | 73 KiB | 291 KiB | 909 KiB | 2.3 MiB | 115,307 |
+| 100 ms | 2 s | 42 | 88 | 4 | 12,384 | 12,384 | 97 KiB | 387 KiB | 1.2 MiB | 3.0 MiB | 86,703 |
+| 10 ms | 2 s | 402 | 808 | 15 | 46,464 | 46,656 | 364 KiB | 1.4 MiB | 4.4 MiB | 11 MiB | 23,014 |
+| 1 ms | 2 s | 4,002 | 8,008 | 128 | 396,288 | 397,824 | 3.0 MiB | 12 MiB | 38 MiB | 97 MiB | 2,699 |
+| 1000 ms | 60 s | 122 | 248 | 6 | 18,624 | 18,720 | 146 KiB | 585 KiB | 1.8 MiB | 4.6 MiB | 57,358 |
+| 100 ms | 60 s | 1,202 | 2,408 | 40 | 124,416 | 125,184 | 978 KiB | 3.8 MiB | 12 MiB | 31 MiB | 8,577 |
+| 10 ms | 60 s | 12,002 | 24,008 | 378 | 1,173,504 | 1,179,648 | 9.0 MiB | 36 MiB | 112 MiB | 288 MiB | 910 |
+| 1 ms | 60 s | 120,002 | 240,008 | 3,753 | 11,627,520 | 11,676,672 | 89 MiB | 356 MiB | 1.1 GiB (refused) | 2.8 GiB (refused) | 91 |
 
 The default settings (100 ms and 2 s) need 9 KiB for an endpoint, 12 KiB with the second
 timetable. The default timeout fits 256 endpoints at every interval. The budget is reached
@@ -146,55 +165,46 @@ The usual limit of 1024 is enough for 504 endpoints.
 
 ## The run that is refused
 
-A probe every millisecond with 60 seconds to be answered, for 185 endpoints, is the first
+A probe every millisecond with 60 seconds to be answered, for 184 endpoints, is the first
 that does not fit. The program prints this and ends with status 1, before it has opened a
 connection:
 
 ```text
-nfspulse: a probe every 1 ms with 60000 ms to be answered can leave 120006 calls unanswered at an endpoint, and keeping track of them for 185 endpoints could take 1027 MiB, above the limit of 1024 MiB; give a longer --interval or a shorter --timeout, or at most 184 endpoints
+nfspulse: a probe every 1 ms with 60000 ms to be answered can leave 120006 calls unanswered at an endpoint, and keeping track of them for 184 endpoints could take 1026 MiB, above the limit of 1024 MiB; give a longer --interval or a shorter --timeout, or at most 183 endpoints
 ```
 
-With 184 endpoints the same settings run. The reference has no such limit: it would start the
-run and grow with it. This is a difference from the reference that the owner has not yet been
-asked about; [decisions/0014](decisions/0014-resource-policy.md) gives the reasons and
-[compatibility.md](compatibility.md) lists it.
+With 183 endpoints the same settings run. The reference has no such limit: it would start the
+run and grow with it. The review of phase A2 accepted the limit and the sixteen spare
+descriptors as provisional policies of the beta; [decisions/0014](decisions/0014-resource-policy.md)
+gives the reasons and [compatibility.md](compatibility.md) lists the difference.
 
 ## What was measured
 
-**These are the figures of phase A1**, whose ledger was a ring that doubled. The ledger of phase
-A2 is made of chunks, and its runs are outstanding. They will replace this section.
+Runs on real sockets against silent servers, which answer nothing, so that every call stays in its
+ledger until its timeout. Timeout 60 s, 65 s of probes, then the wait for the last calls.
+`scripts/measure-reactor.py --timeout 60000 --seconds 65 --only NAME` on the final sources of phase
+A2.1. The ledger's and the statistics' figures come from the instrumented build
+`build/nfspulse-bench`, the resident memory from the kernel (`VmHWM`, the most the process has had).
+One run of each.
 
-Runs on real sockets against silent servers, which answer nothing, so that every call
-stays in its ledger until its timeout. Timeout 60 s, 65 s of probes, then the wait for the
-last calls. `scripts/measure-reactor.py --timeout 60000 --seconds 65 --only NAME`; the
-ledger's figures come from the instrumented build `build/nfspulse-bench`, the resident
-memory from the kernel (`VmHWM`, the most the process has had).
+| Endpoints | Interval | Most calls in one ledger (model, in step) | Ledgers by the model | Statistics | Most resident memory | What is left for everything else | Allocated in the whole run | Reference, most resident memory |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | ---: |
+| 1 | 1 ms | 60,006 (60,001) | 2,841 kB | 155 kB | 5,504 kB | 2,508 kB | 1,068 allocations, 3,147,286 bytes | 7,680 kB |
+| 8 | 1 ms | 60,041 (60,001) | 22,728 kB | 566 kB | 26,112 kB | 2,818 kB | 8,076 allocations, 24,241,942 bytes | 38,784 kB |
+| 100 | 10 ms | 6,008 (6,001) | 28,800 kB | 6,658 kB | 38,656 kB | 3,198 kB | 15,427 allocations, 37,789,710 bytes | 118,416 kB |
 
-| Endpoints | Interval | Most calls in one ledger (model, in step) | Allocated in the whole run | Most resident memory | For the ledgers by the model | Reference, most resident memory |
-| ---: | ---: | --- | --- | ---: | ---: | ---: |
-| 1 | 1 ms | 60,008 (60,001) | 27 allocations, 6,306,304 bytes | 5,776 kB | 3,072 kB | 10,052 kB |
-| 8 | 1 ms | 60,016 (60,001) | 143 allocations, 50,394,728 bytes | 27,672 kB | 24,576 kB | 40,776 kB |
-| 100 | 10 ms | 6,005 (6,001) | 1,251 allocations, 78,922,568 bytes | 36,692 kB | 38,400 kB | 123,908 kB |
-
-- The ledgers held a few calls more than the model's figure for a client in step, as they
-  must when a wake-up is a little late, and far fewer than the worst case (180,007 and
-  18,007), which needs stalls at the worst moments. The worst case is reached in a test on
-  the simulated host and not in these runs.
-- "For the ledgers by the model" is the seats of the last ring at 48 bytes: 65,536 seats
-  for an endpoint in the first two rows, 8,192 in the third. With a timeout of 500 ms,
-  where the ledgers stay small, the same build had 2.5 MiB resident with one endpoint at
-  1 ms, about 3 MiB with 8, and 2.8 to 3.5 MiB with 100 at 10 ms. In the first two rows the
-  resident memory is the model's figure and that, within 150 kB. In the third it is less
-  than the two together, because the last ring was not filled.
-- What was allocated in the whole run is about twice the last ring, since each ring is
-  copied into one of double the size and then given back. For one endpoint the rings
-  account for 6,290,016 of the 6,306,304 bytes, and for 12 of the 27 allocations.
-- The reference keeps the same calls in a map and used 1.5 to 3.4 times the memory in these
-  runs. That is an observation about these three runs and not a claim about the programs.
-- A fourth run, 32 endpoints at 1 ms, says nothing about memory: the fake servers used up
-  both processors, the Blood build fell far behind its timetables, and its ledgers never
-  held more than 23,505 calls. [decisions/0008](decisions/0008-concurrency-model.md) has
-  that run under its limitations.
+- The ledgers held a few calls more than the model's figure for a client in step, as they must
+  when a wake-up is a little late, and far fewer than the worst case (180,007 and 18,007), which
+  needs stalls at the worst moments. The worst case is reached in a test on the simulated host and
+  not in these runs.
+- "Ledgers by the model" is the chunks that the most seats need, at 3 KiB, and the table that names
+  them: 939 chunks and 1,024 places for an endpoint in the first two rows, 95 and 128 in the third.
+- "What is left" is the resident memory less those two. It is the program, the C library, three
+  threads and the buffers, and it agrees with the 2.5 to 4 MiB that the next section gives for them.
+- A ledger that grows copies no call, so the whole run allocates little more than the ledgers and
+  the statistics hold at once. With the ring of phase A1 it was twice that.
+- The reference keeps the same calls in a map and used 1.4 to 3.1 times the memory in these runs.
+  That is an observation about these three runs and not a claim about the programs.
 
 ## What this does not cover
 

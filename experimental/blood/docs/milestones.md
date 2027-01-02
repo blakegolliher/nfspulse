@@ -1,7 +1,8 @@
 # Milestones and phases
 
-The plan of the experiment, and the record of each step. Work stops at the end of every step
-for an independent review; the next one begins when the project owner says so.
+The plan of the experiment, and the record of each step. Every step is committed and pushed for an
+independent review. Up to phase A2.1 work then stopped until the project owner said so. The owner
+decided on 2027-01-01 that the later phases follow one another without waiting.
 
 The first brief planned eight milestones, M0 to M7, and M0 and M1 were done under it. The
 second brief, "Road to Beta", plans the rest as four phases towards a beta, 0.1.0-beta.1.
@@ -13,7 +14,7 @@ The phases cover what M2 to M7 covered.
 | M1 | Protocol and single-endpoint spike | Done. Not yet approved by the independent review |
 | A0 | Readiness of M1 for review: the open correctness questions | Done. Accepted by the independent review for progression to A1, with four follow-ups |
 | A1 | A working multi-endpoint reactor | Done. Conditionally accepted by the independent review for progression to A2 |
-| A2 | The complete probe engine | Built and in review. The final validation is outstanding: see [validation-a2.md](validation-a2.md) |
+| A2 | The complete probe engine | Done. The architecture is accepted by the independent review; its corrections (A2.1) are in and wait for review. The performance qualification and the Ubuntu kernels are pending: see [validation-a2.md](validation-a2.md) |
 | B1 | NFS metadata: portmapper, MOUNT, AUTH_SYS, GETATTR, reserved ports | Not started |
 | B2 | Statistics and aggregation in bounded memory | Not started |
 | B3 | JSON Lines and summaries | Not started |
@@ -79,7 +80,7 @@ are open (risks R4 and R5).
 | NFSv3 NULL procedure | Done | `src/nfs3.blood` |
 | TCP connection to a single endpoint | Done | `src/headless.blood` |
 | A measured NULL probe | Done | `src/prober.blood` |
-| Deterministic protocol tests | Done | `*_tests.blood`; 160 tests (186 since phase A0, 259 since phase A1, 372 since phase A2) |
+| Deterministic protocol tests | Done | `*_tests.blood`; 160 tests (186 since phase A0, 259 since phase A1, 372 since phase A2, 398 since phase A2.1) |
 | A comparison against the Rust reference | Done | `scripts/compare-cli.py`, `scripts/compare-probe.py`, `src/reference_vectors_tests.blood` |
 
 Beyond what was required, because the spike needed it to be comparable with the reference:
@@ -207,16 +208,24 @@ Found on the way, each with a test that failed first:
 - the sum of the client's latenesses could overflow within days on a machine far behind, and
   would have ended the monitor.
 
+## A2.1: the corrections of the review
+
+The independent review accepted the architecture of phase A2 and asked for corrections before
+its final validation. [validation-a2.md](validation-a2.md) has each finding with what was done
+and the results on the final sources.
+
+| Item of the brief | Result | Where |
+| --- | --- | --- |
+| 1 The performance harness | Exit statuses 0, 1 and 3 from one place, passed on by every script; a missing figure fails; an endpoint without latencies keeps its losses; affinity, quota and what happened during the run decide whether the host was fit | [0019](decisions/0019-performance-verdict.md) |
+| 2 The output policy | The owner's: no limit after a natural end, one moment five seconds away after a signal or a failure, the second signal ends it, a watcher that fails is said | [0015](decisions/0015-output-isolation.md); `headless_tests`; `output-and-signals.py` |
+| 3 Peak memory | Retained memory, transient peak and resident memory told apart; the budget is held against the peak; 183 endpoints at the extreme settings where it said 184 | [0014](decisions/0014-resource-policy.md); [capacity.md](capacity.md) |
+| 4 Handshakes | One attempt for an endpoint in a turn; one rule for the end of the time allowed, with its differences from the reference written down | [0017](decisions/0017-handshake-probe.md); `handshake_tests` |
+| 5 The XIDs of a long run | Reuse after 2^32 calls is an open risk with a proposed mitigation and a test that needs no such number of calls. SIGPIPE cannot end the program | [0007](decisions/0007-flight-ledger.md); [risk-register.md](risk-register.md), R19 |
+| 6 Final validation | On frozen sources. **The performance qualification and the Ubuntu kernels are pending** | [validation-a2.md](validation-a2.md) |
+
 ## What phase A2 leaves
 
-For phase B1, the metadata path:
-
-- **The port mapper, MOUNT and GETATTR with AUTH_SYS**, and the reserved source port.
-- **The second timetable on a connection.** `capacity.most_calls` takes the number of
-  timetables already and has been searched for two; `check_limits` must pass 2, and a test
-  must drive the worst case of two through the reactor.
-- **The metadata layer** of the summary.
-- **Endpoints and an export of the owner's** for the first probes of a real server.
+For phase B1, the metadata path: see the next section.
 
 Not tied to a phase:
 
@@ -224,3 +233,40 @@ Not tied to a phase:
   servers on another machine. The decision for one reactor stays provisional until then.
 - **The kernels** of Ubuntu 22.04 and 24.04.
 - **Scoped IPv6 link-local addresses** as targets.
+
+## Proposed scope of phase B1
+
+The proposal that went to the review with phase A2.1. The owner decided on 2027-01-01 that the
+work goes on with it at once ([decision 15](decisions/0012-owner-decisions-for-beta.md)).
+
+**In scope**, in this order, each step with its tests before the next:
+
+1. **The protocol.** Port mapper v2 GETPORT, MOUNT v3 MNT and UMNT, NFSv3 GETATTR: encoding and
+   decoding, with every status and every truncated or oversized reply. Vectors come from the
+   reference's own code, as for NULL.
+2. **Who is asking.** AUTH_SYS with the effective uid and gid and the host name; the reserved
+   source port (`bind` before `connect`), and the sentence when that is not permitted.
+3. **Fetching the file handle** as a state machine in the reactor: ask the port mapper unless
+   `--mount-port` is given, MNT, UMNT, each over a connection of its own with a deadline. A
+   server that is silent there delays nobody else. Its own endpoint counts as not connected
+   until the handle is there, and the handle is fetched once and kept over reconnections, both
+   as in the reference.
+4. **The second timetable** on the RPC connection, half an interval behind the first. One XID
+   sequence, one ledger, one budget of writes for both. `check_limits` passes 2, and the worst
+   case of two timetables is driven through the reactor and held against the search.
+5. **The planned new connection** before a connection's XIDs run out (R19), since step 4 changes
+   the same code and halves the time until it matters.
+6. **The report.** The `getattr` row and the metadata layer of the summary.
+7. **The options** `--export`, `--mount-port` and `--reserved-port` are accepted.
+
+**How it is shown to be right:** the reference's fake server extended by the harness for the
+three programs; `compare-probe.py` with exports; faulty set-up servers beside healthy
+neighbours; the mutation check; the memory and descriptor figures for the third kind of
+connection, which the sixteen spare descriptors do not cover.
+
+**Out of scope:** JSON lines, statistics over time, the terminal display, packaging.
+
+**Needed from the owner** before the phase can end: an NFS server and an export that may be
+probed, and the word to do so. MNT mounts nothing, but the server notes the client in the list
+that `showmount -a` prints until UMNT takes it off again. Everything up to that point can be
+built and tested on loopback.

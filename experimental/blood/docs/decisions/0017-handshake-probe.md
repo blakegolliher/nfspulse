@@ -1,6 +1,8 @@
 # 0017. Handshakes are made in the same reactor, by a state machine of their own
 
-State: accepted by the implementer in phase A2.
+State: accepted by the implementer in phase A2. The review of phase A2 kept the design and
+asked for at most one attempt in a turn and for a second look at the end of the time allowed;
+both are in since phase A2.1.
 
 ## Problem
 
@@ -28,8 +30,15 @@ made, and is lost and late. The socket is closed at once.
 Alternative 3, `nfspulse.handshake.Shaker`. It has its own timetable, its own socket and its
 own counters, and shares nothing with the endpoint but the address. An attempt is
 `connect_start`; the socket is registered for writing, and its end is read by `connect_finish`
-when the poller reports it. At most one attempt is under way for an endpoint. A turn takes at
-most 64 handshake slots of one endpoint.
+when the poller reports it. At most one attempt is under way for an endpoint.
+
+**Two budgets for a turn.** In one turn of the reactor an endpoint may account for 64 handshake
+slots that have grown too old to be made, and it may make **one** attempt. The first costs a
+comparison and an event. The second costs three system calls or more, and on a loopback or a
+refusing network it can be over before it returns. Until phase A2.1 the 64 was the limit of
+both, so after a stall one endpoint could open and close 64 connections while the others
+waited. An attempt that ends at once now ends the endpoint's turn as well. The next slot, which
+is already due, makes the next turn begin without a wait.
 
 **Whose event is it.** Both kinds of sockets are in one poller. A token is the endpoint's
 index, one bit for the purpose, and a generation of 31 bits that goes up when that socket is
@@ -38,8 +47,28 @@ descriptor number that the kernel gives out again cannot carry an old event to a
 and an RPC event can never end a handshake.
 
 **Latency** runs from just before `connect_start` to the clock reading taken right after the
-wait that reported the socket. A handshake finished exactly at the time allowed counts; a
-nanosecond later it is lost.
+wait that reported the socket, or right after the call when that connected at once. It is
+the time this client needed to establish a connection, as the client saw it: the network's
+round trip, the two systems' work, and the client's own delay in noticing. It is not a
+measurement of the round trip on the wire, and nothing in the output calls it one.
+
+**The end of the time allowed** is one rule for every way in which an attempt can end: what
+became known after no more than the time allowed counts, exactly at the limit included, and
+what became known later is lost.
+
+| How it ends | Reference (`socket2` 0.6.7, `connect_timeout`) | Here |
+| --- | --- | --- |
+| Connected within the call | Counts, however long the call took | Counts up to the time allowed, and is lost after it |
+| Refused within the call | An error reply, however long the call took | An error reply up to the time allowed, and lost after it |
+| Connected or refused while waiting | Counts if the kernel reported it, also when the thread woke late | Counts if the wait that reported it returned in time |
+| No end | Given up at the limit, or up to 1 ms before, since `poll` takes whole milliseconds rounded down | Given up at the limit, to the nanosecond of the timer |
+| The time allowed begins | after `connect` has returned | just before `connect` is called |
+
+These are deliberate deviations. The reference's rule lets an answer count that took longer
+than the limit, when the client was slow to look. Then one and the same late answer is an
+answer or a loss by chance. The RPC probes of both programs have the strict rule already. The
+cases differ only when the client itself is held up around the limit, or the call takes that
+long; on an ordinary run there is no difference to see.
 
 **What the socket is not.** It carries no data, so it gets no `TCP_USER_TIMEOUT`, and a failed
 handshake says nothing to the RPC connection and nothing on standard error: it is in the
@@ -59,6 +88,12 @@ take the time of their own delay into the figure.
 
 ## Evidence
 
+`src/handshake_tests.blood` (phase A2.1) takes the state machine alone, with a network whose
+attempts take as long as the test says: connected at once, refused at once, and both while
+waiting, each one nanosecond before, at and after the limit; a backlog of 51 slots whose
+attempts all succeed or all fail at once, one to a turn; and 64 slots that are too old
+together with one attempt. Five of its nine tests fail on the code of phase A2.
+
 16 tests in `src/reactor_a2_tests.blood`, among them the cadence and the latency to the
 nanosecond, refused, silent and slow servers, the boundary at the time allowed, events for
 handshakes that are gone and not yet begun, events of the one purpose under the other's state,
@@ -72,6 +107,8 @@ of handshakes and what each server saw.
   Linux does not report a connecting socket as writable before it is connected or has failed.
 - On loopback a connection is often made within the call itself. Its latency is then the
   call's.
+- After a stall the overdue handshakes are made one a turn. With a server whose connections
+  take long, they wait for each other as they always did.
 
 ## Conditions to revisit
 

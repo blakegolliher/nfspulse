@@ -304,17 +304,70 @@ test "what a ledger takes at the most is what capacity says for its calls" {
         assert f.seats() <= chunks_for(calls) * CHUNK_SEATS
         assert f.chunks.len() <= table_places_for(chunks_for(calls))
         // What it allocated on the way, old tables included, is no more than twice the figure.
-        assert std.perf.heap_bytes() - bytes_before <= 2 * bytes_for(calls)
+        assert std.perf.heap_bytes() - bytes_before <= 2 * retained_bytes_for(calls)
+        assert f.bytes() <= retained_bytes_for(calls)
+        assert f.most_bytes() <= peak_bytes_for(calls)
     }
     // The 21 calls of the default settings: two chunks when they lie across the end of one,
     // and the spare one.
-    assert bytes_for(21) == 3 * chunk_bytes() + 4 * std.mem.size_of<Vec<Seat>>()
+    assert retained_bytes_for(21) == 3 * chunk_bytes() + 4 * std.mem.size_of<Vec<Seat>>()
+    // A table of the first size has replaced none.
+    assert peak_bytes_for(21) == retained_bytes_for(21)
+    // 130 calls: five chunks, a table of eight places, and the one of four before it.
+    assert retained_bytes_for(130) == 5 * 3_072 + 8 * 24
+    assert peak_bytes_for(130) == 5 * 3_072 + 8 * 24 + 4 * 24
     assert chunks_for(1) == 3
     assert chunks_for(64) == 3
     assert chunks_for(65) == 4
     assert table_places_for(3) == 4
     assert table_places_for(5) == 8
     assert table_places_for(96) == 128
+}
+
+test "while the table of chunks is replaced there are two, and the peak of a ledger counts both" {
+    // 256 chunks fill a table of 256 places. The next call needs one of 512.
+    let f = Flights.starting_at(0)
+    for slot in 0..(256 * CHUNK_SEATS) { f.launch(call(slot, slot)) }
+    assert f.chunks.len() == 256
+    assert f.bytes() == 256 * 3_072 + 256 * 24
+    assert f.most_bytes() == f.bytes()
+    let before = std.perf.heap_bytes()
+    f.launch(call(256 * CHUNK_SEATS, 0))
+    // That call allocated the new table and a chunk. The allocator counts eight bytes more for
+    // each piece.
+    assert std.perf.heap_bytes() - before == 512 * 24 + 3_072 + 2 * 8
+    assert f.chunks.len() == 512
+    // What is left is a chunk more and the new table. In between there were both tables, and
+    // at this size that was more.
+    assert f.bytes() == 257 * 3_072 + 512 * 24
+    assert f.most_bytes() == 256 * 3_072 + (256 + 512) * 24
+    assert f.most_bytes() > f.bytes()
+    assert f.most_bytes() <= peak_bytes_for(f.most_in_use())
+
+    // Emptied, the ledger goes back to a small table, which is there beside the large one for
+    // a moment. By then the chunks are gone, so that is no new peak.
+    let peak = f.most_bytes()
+    for _ in 0..(256 * CHUNK_SEATS + 1) { assert f.settle(1_000_000) is .GivenUp { .. } }
+    assert f.chunks.len() == FIRST_TABLE
+    assert f.bytes() == 2 * 3_072 + 4 * 24
+    assert f.most_bytes() == peak
+}
+
+test "no ledger takes more at any moment than the model says for the most calls it held, wherever they lie" (seed: u64, mut random: std.Tape) {
+    let f = Flights.starting_at(random.pick(1 << 32).to_u32())
+    let sent = 0u64
+    for _ in 0..6u64 {
+        // Up by some hundreds of calls, and down by some hundreds or to nothing, so that the
+        // table grows and shrinks with the oldest call anywhere in its chunk.
+        for _ in 0..random.pick(1_500) {
+            f.launch(call(sent, sent))
+            sent += 1
+            assert f.bytes() <= retained_bytes_for(f.most_in_use())
+        }
+        let down = if random.pick(3) == 0 { f.count } else { random.pick(f.count + 1) }
+        for _ in 0..down { assert f.settle(std.u64.MAX) is .GivenUp { .. } }
+        assert f.most_bytes() <= peak_bytes_for(f.most_in_use())
+    }
 }
 
 test "giving back the seats behind an old call is done a chunk's worth at a time" {
@@ -743,4 +796,71 @@ priv fn answer_some(mut f: Flights, mut random: std.Tape) {
             let _ = f.land(nfspulse.rpc.Xid { raw: f.oldest_xid.wrapping_add(random.pick(f.count).to_u32()) })
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// All 2^32 identifiers used up
+//
+// That the numbers wrap is one thing, and the tests above have it: the XID after 0xffffffff is
+// 0, and the ledger finds its calls across that. Another is that after 2^32 calls on one
+// connection every XID has been used, and each further one is used again. At a probe every
+// millisecond that is 49.7 days, at the default interval 13.6 years. docs/risk-register.md has
+// the risk and what is proposed about it.
+// ---------------------------------------------------------------------------------------------
+
+/// A ledger as it is after `calls` calls that began with the XID `first_xid` and are all over.
+/// Of the identifiers it has used it keeps the next one and how many there were, and nothing
+/// else, so this is the ledger that has really made them.
+priv fn after(first_xid: u32, calls: u64) -> Flights {
+    let f = Flights.starting_at(first_xid)
+    f.oldest_seq = calls
+    f.oldest_xid = first_xid.wrapping_add((calls & 0xffff_ffff).to_u32())
+    f
+}
+
+test "the short way to a ledger that has made many calls leads to the same ledger" {
+    // Against one that has really made them: 1,000 calls, across the wrap of the identifiers.
+    let walked = Flights.starting_at(0xffff_ff00)
+    for slot in 0..1_000u64 {
+        walked.launch(call(slot, slot))
+        assert walked.settle(1_000_000) is .GivenUp { .. }
+    }
+    let jumped = after(0xffff_ff00, 1_000)
+    assert walked.next_xid() == jumped.next_xid()
+    assert walked.oldest_seq == jumped.oldest_seq
+    for slot in 1_000..1_200u64 {
+        assert walked.next_xid() == jumped.next_xid()
+        walked.launch(call(slot, slot))
+        jumped.launch(call(slot, slot))
+    }
+    for slot in 1_000..1_200u64 {
+        let reply = xid(0xffff_ff00u32.wrapping_add(slot.to_u32()))
+        assert walked.land(reply) == .Some(call(slot, slot))
+        assert jumped.land(reply) == .Some(call(slot, slot))
+    }
+}
+
+test "a ledger goes on through its 2^32nd call and finds every call by its identifier" {
+    let all = 1u64 << 32
+    let f = after(7, all - 100)
+    for slot in (all - 100)..(all + 300) { f.launch(call(slot, slot)) }
+    for slot in (all - 100)..(all + 300) {
+        assert f.land(xid(7u32.wrapping_add((slot & 0xffff_ffff).to_u32()))) == .Some(call(slot, slot))
+    }
+    assert f.open() == 0
+}
+
+test "KNOWN LIMIT: a reply that comes a whole cycle of identifiers late is taken for the reply to another call" {
+    // This is what the ledger does today and not what it should do. The call of slot 0 is given
+    // up, and its reply is still on its way when the same connection has made 2^32 calls more.
+    let first = Flights.starting_at(7)
+    first.launch(call(0, 0))
+    assert first.settle(100) == .GivenUp { flight: call(0, 0) }
+    let f = after(7, 1 << 32)
+    f.launch(call(1 << 32, 0))
+    assert f.land(xid(7)) == .Some(call(1 << 32, 0))
+    // One call before that, the same reply is a stranger's.
+    let before = after(7, (1 << 32) - 1)
+    before.launch(call((1 << 32) - 1, 0))
+    assert before.land(xid(7)) == .None
 }

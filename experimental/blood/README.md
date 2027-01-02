@@ -35,9 +35,10 @@ What the program built here does today:
 - runs **without an end** when `--count` is not given and its output is not a terminal, in
   memory that does not grow with the run, until SIGINT, SIGTERM or SIGHUP;
 - prints a summary in the reference's layout, a table for each endpoint, when a run ends;
-- goes on probing whatever the readers of its output do: a pipe that nobody reads holds up
-  neither the probes nor the end of the run. The summary has five seconds to get out, so with
-  more than some 180 endpoints write it to a file and not into a pager;
+- goes on probing whatever the readers of its output do: a pipe that nobody reads holds up no
+  probe. After a counted run it waits for the reader of its summary for as long as that takes,
+  so a pager is fine. Ctrl-C gives the reader five seconds more, and a second one ends the
+  program at once;
 - refuses, before it sends anything, a run whose calls in flight could need more than a
   gibibyte in the worst case, or that needs more open files than it may have
   ([docs/capacity.md](docs/capacity.md));
@@ -96,7 +97,8 @@ scripts/output-and-signals.py        # the program with readers that stop, are s
 scripts/mutation-check.py            # every planted defect is caught by a failing test (over an hour)
 scripts/validate.sh                  # the correctness suite: all of the above except the mutation check,
                                      # with logs in build/validation/. It must pass on any machine
-scripts/validate-performance.sh      # the strict timing suite; says PENDING on a host that cannot decide it
+scripts/validate-performance.sh      # the strict timing suite. Exit status 0: qualified; 1: failed or not
+                                     # measured; 3: pending, because this host cannot decide it
 scripts/soak.py                      # an hour of probing 140 endpoints: memory, open files, threads, every slot
 scripts/platform-check.sh            # build and test in containers of Rocky Linux 9, Ubuntu 22.04 and 24.04
 scripts/user-timeout-behaviour.py    # a server that vanishes behind a firewall rule on loopback (root)
@@ -183,5 +185,6 @@ build/           build output (ignored by git)
 ## Rules of the experiment
 
 This branch is not merged into `main`, nothing is released from it, and nothing is submitted
-to a package index, without the project owner's approval. Work stops at the end of each
-phase for an independent review, and the next phase begins when the owner says so.
+to a package index, without the project owner's approval. Every phase is committed and
+pushed for an independent review. Since 2027-01-01 the next phase begins without waiting for it,
+by the owner's decision; what a review finds is corrected in the phase that is then under way.

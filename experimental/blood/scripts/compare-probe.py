@@ -19,7 +19,10 @@ were, and shows only in which slots the calls arrived.
     scripts/compare-probe.py [--runs N] [--accounting | --strict] [REFERENCE [BLOOD [FAKENFS]]]
     scripts/compare-probe.py --self-test
 
-Exit status 0 if every check that counts passed, 1 if not.
+Exit status 0 if every check that counts passed, 1 if an exact check failed, 4 if every exact
+check passed and a timing check that counts did not. Only the exact ones hold on any machine:
+whoever runs this on a machine that is not controlled can tell the two apart by the status
+(scripts/qualification.py does).
 
 There are three kinds of checks, and the options say which of them count:
 
@@ -48,6 +51,8 @@ checks are known not to see, a slot left out within the last three calls of a ru
 limit is on record.
 """
 
+import contextlib
+import io
 import json
 import os
 import statistics
@@ -55,6 +60,9 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+# The exit status when only timing checks failed. scripts/qualification.py has the same.
+ONLY_TIMING = 4
 
 INTERVAL_MS = 10
 NFS_PROGRAM = 100003
@@ -286,6 +294,8 @@ class Report:
     def __init__(self, mode):
         self.mode = mode
         self.failures = 0
+        # Those of the failures that are timing checks.
+        self.timing_failures = 0
         self.checks = 0
         # Checks that were run as notes, and how many of them did not hold, by kind and program.
         self.notes = {kind: {"reference": 0, "Blood": 0, "both": 0} for kind in ("timing", "strict")}
@@ -310,13 +320,21 @@ class Report:
             self.note("timing", passed, text, who)
         else:
             self.check(passed, text)
+            self.timing_failures += not passed
 
     def strict_check(self, passed, text, who):
         """A check on a single measurement: counted with --strict, shown as a note without."""
         if self.mode == "strict":
             self.check(passed, f"{who} {text} (strict)")
+            self.timing_failures += not passed
         else:
             self.note("strict", passed, f"{who} {text}", who)
+
+    def status(self):
+        """0 if all that counts passed, 1 if an exact check failed, 4 if only timing checks did."""
+        if not self.failures:
+            return 0
+        return ONLY_TIMING if self.failures == self.timing_failures else 1
 
     def same(self, what, reference, blood):
         self.check(reference == blood, f"{what}: reference {reference}, Blood {blood}")
@@ -582,6 +600,24 @@ def self_test():
         for passed, text in ordinary + strict:
             if not passed:
                 print(f"          not held: {text}")
+    # What the whole comparison comes to, by the kinds of checks that failed.
+    for name, mode, exact, timed, strict, wanted in [
+        ("everything passed", "strict", True, True, True, 0),
+        ("only a strict check failed", "strict", True, True, False, ONLY_TIMING),
+        ("only a timing check failed", "strict", True, False, True, ONLY_TIMING),
+        ("an exact check failed", "strict", False, True, True, 1),
+        ("an exact and a strict check failed", "strict", False, True, False, 1),
+        ("a strict check failed that does not count", "ordinary", True, True, False, 0),
+        ("timing checks failed that do not count", "accounting", True, False, False, 0),
+        ("an exact check failed where timing does not count", "accounting", False, True, True, 1),
+    ]:
+        report = Report(mode)
+        with contextlib.redirect_stdout(io.StringIO()):
+            report.check(exact, "made up")
+            report.timed(timed, "made up")
+            report.strict_check(strict, "made up", "Blood")
+        right = right and report.status() == wanted
+        print(f"{'ok  ' if report.status() == wanted else 'WRONG'}  {name} ({mode}): status {report.status()} (expected {wanted})")
     return right
 
 
@@ -624,12 +660,13 @@ def main():
             check(report, results)
 
     counted = {"accounting": "the exact checks", "ordinary": "the exact checks and the timing checks", "strict": "every check"}[mode]
-    print(f"\n{counted} counted: {report.checks} checks, {report.failures} failed")
+    print(f"\n{counted} counted: {report.checks} checks, {report.failures} failed"
+          + (f", {report.timing_failures} of them timing checks" if report.failures else ""))
     for kind in ("timing", "strict"):
         if sum(report.notes[kind].values()):
             print(f"{kind} checks, run as notes: "
                   + "; ".join(f"{who}: {report.notes_not_held[kind][who]} of {report.notes[kind][who]} did not hold" for who in ("reference", "Blood", "both") if report.notes[kind][who]))
-    return 1 if report.failures else 0
+    return report.status()
 
 
 if __name__ == "__main__":

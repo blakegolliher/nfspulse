@@ -14,14 +14,22 @@
 /// that says so and names what to change. Within the budget the ledgers may grow as far as
 /// the limit above, a chunk at a time, and each gives its chunks back as it empties.
 ///
-/// The budget is for the ledgers, which are the one part of a run whose size depends on what
-/// the servers do. It is not the memory of the whole process: `docs/capacity.md` has the other
-/// parts, the figures for 1 to 256 endpoints and what was measured.
+/// Three figures for memory are kept apart here and in `docs/capacity.md`:
+///
+/// * what a ledger retains: its chunks and the table that names them;
+/// * its transient peak: the same, and for the moment in which the table doubles the table
+///   that is being replaced. The budget is held against this one (`Need.bytes_each`), for
+///   every endpoint, though one reactor has one ledger at a time in that moment;
+/// * the resident memory of the process, which is more than all the ledgers: the program, its
+///   libraries, the statistics, the buffers of the connections, and what the allocator keeps.
+///   The budget says nothing about it.
+///
+/// The ledgers are the one part of a run whose size depends on what the servers do.
 namespace nfspulse.capacity
 
 /// The most memory that the ledgers of a run may need in the worst case, over all endpoints:
 /// one gibibyte. The default settings need 9 KiB for an endpoint, and the shortest interval
-/// with the default timeout 198 KiB. Only a run that combines the shortest intervals with the
+/// with the default timeout 200 KiB. Only a run that combines the shortest intervals with the
 /// longest timeouts and many endpoints comes near the budget.
 pub const LEDGER_BUDGET_BYTES: u64 = 1_073_741_824
 
@@ -49,7 +57,8 @@ pub struct Need {
     endpoints: u64
     /// The most calls in one endpoint's ledger.
     calls: u64
-    /// The most bytes of one ledger while it holds that many: its chunks and their table.
+    /// The most bytes of one ledger at any moment while it holds no more than that: its chunks,
+    /// their table, and the table that this one replaced.
     bytes_each: u64
     /// Bytes of all the ledgers together. `u64.MAX` stands for more than a `u64` can say.
     bytes: u64
@@ -60,7 +69,7 @@ pub fn Need.of(endpoints: u64, interval_ns: u64, timeout_ns: u64, timetables: u6
     requires timetables == 1 || timetables == 2
 {
     let calls = most_calls(interval_ns, timeout_ns, timetables)
-    let bytes_each = nfspulse.flights.bytes_for(calls)
+    let bytes_each = nfspulse.flights.peak_bytes_for(calls)
     Need { endpoints, calls, bytes_each, bytes: endpoints.saturating_mul(bytes_each) }
 }
 

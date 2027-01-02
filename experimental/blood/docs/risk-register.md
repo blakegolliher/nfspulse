@@ -245,6 +245,48 @@ kernel. Ubuntu 22.04 and 24.04 ship 5.15 and 6.8.
 - **Needed:** the same script's steps on a machine or virtual machine with each system. It
   stays outstanding for the beta until then.
 
+### R19. Every XID of a connection has been used, and one comes again
+
+After 2^32 calls on one TCP connection the XIDs of its first calls are used again: after 49.7
+days at one probe a millisecond, 13.6 years at the default interval, and half of that with the
+GETATTR timetable. A reply that is a whole turn of 2^32 late would be taken for the answer to
+the new call. This is not the numerical wraparound from `0xffffffff` to 0, which is harmless
+and tested.
+
+- Likelihood very low: it needs a connection that lasts that long and a server that holds one
+  reply back for all of it. Impact low for one sample, high for trust in a run of months.
+- **Open for the beta.** The mitigation that is proposed, a planned new connection long before
+  the 2^32nd call, and a test for it that needs no billions of calls, are in
+  [decisions/0007](decisions/0007-flight-ledger.md).
+- **Done about it:** `flights_tests.blood` drives a ledger over the 2^32nd call and has one test
+  that is named a known limit, so the day the mitigation is built that test has to change.
+- **Would show as:** one answered probe with a latency that is too short, at a server that had
+  left a call unanswered 2^32 calls before.
+
+### R20. A counted run waits for a reader that never comes
+
+Since phase A2.1 a run that ended by itself waits without a limit for the reader of its
+summary. A script whose pipe is never read hangs until it sends a signal.
+
+- Likelihood low, impact low. **Accepted by the project owner** as the price of never cutting
+  off results ([decisions/0015](decisions/0015-output-isolation.md)).
+- **Done about it:** every socket is closed before the wait, so no server is probed or kept
+  busy; the first signal limits the rest to five seconds, and the second ends it.
+
+### R21. Whether the program meets its performance targets is not known
+
+No host that can decide it was available in phase A2 or A2.1. The targets are 100 and 256
+endpoints at the default interval, and a client lateness of at most 1 ms at the 99th
+percentile.
+
+- The preliminary runs do not show that the targets can be met. On the development machine the p99
+  lateness was above 1 ms in every run, also with 100 endpoints at the default interval, and the
+  reference, which shares the machine's two processors with the same servers, was late as well. How
+  much of it is the machine is exactly what is not known. Impact high.
+- **Needed:** `scripts/validate-performance.sh` with exit status 0 on a host with at least four
+  processors of its own ([decisions/0019](decisions/0019-performance-verdict.md)). Until then
+  the script answers 3, pending, and every figure from the development machine is preliminary.
+
 ## Closed in milestone 0 or 1
 
 | Risk | How it was closed |
@@ -274,3 +316,12 @@ kernel. Ubuntu 22.04 and 24.04 ship 5.15 and 6.8.
 | R7. The summary's percentiles cannot match to the last digit | The reference's histogram was written in Blood. It gives the same percentiles, by vectors made with the reference's own ([decisions/0018](decisions/0018-continuous-runs.md)) |
 | R15. The single reactor's output can hold up every endpoint | Each stream has a writer thread and a bounded queue ([decisions/0015](decisions/0015-output-isolation.md)) |
 | R16. A contract failure ends a long run | It is a typed failure now, with a summary, a sentence and a status ([decisions/0016](decisions/0016-engine-failure.md)). What is left of it is R17 |
+
+## Closed in phase A2.1
+
+| Risk | How it was closed |
+| --- | --- |
+| A performance script reports success without having qualified anything | It did. The scripts answer 0 only for a run that measured and met every mandatory target on a suitable host, 1 for a failure or a missing measurement, and 3 when the host cannot decide. Their self-tests plant the mistakes that the review found ([decisions/0019](decisions/0019-performance-verdict.md)) |
+| A server that closes its connection ends the whole program by SIGPIPE | It cannot. `std.sys.Net.write` sends with `MSG_NOSIGNAL`. The case `server-resets` of `scripts/output-and-signals.py` has a server that resets its connections while requests are written: some 160 to 220 writes fail with a broken pipe in a run, SIGPIPE is at its default action in that process, and the run goes on to its end with the other endpoint untouched |
+| A table that grows needs more memory than the budget counted | The peak counts both tables, and the limit went from 184 endpoints to 183 at the extreme settings ([decisions/0014](decisions/0014-resource-policy.md)) |
+| One endpoint's overdue handshakes hold up the others | One attempt for an endpoint in a turn ([decisions/0017](decisions/0017-handshake-probe.md)) |

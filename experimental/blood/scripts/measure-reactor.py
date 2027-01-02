@@ -24,29 +24,46 @@ The two kinds of lateness are different measurements and are never mixed: "arriv
 slot" is the server's, "written behind slot" is the client's. Only the second is a figure of
 the client alone.
 
-Then the slots are checked one by one, so that a missed slot cannot hide in a statistic:
+Then the slots are checked one by one, so that a missed slot cannot hide in a statistic. Some
+of these checks are exact: they hold on any machine, however busy.
 
   * every endpoint's table shows exactly the probes that were scheduled, and answered, lost
     and refused add up to them;
-  * a server that was reachable for the whole run saw exactly one call for each slot, and
-    from the Blood build exactly one connection for the calls and one for each handshake
-    that was answered;
-  * both programs made the same number of handshakes;
-  * the calls of an endpoint arrived in the order of their slots, none earlier than the
-    timetable says and none more than half the timeout late.
+  * no server saw more calls than there were slots, nor fewer than were answered, nor more
+    connections than one for the calls, one for each handshake, and one for each time that the
+    system gave up the connection for the calls, which the program has to have said;
+  * both programs made the same number of handshakes, and no server that listens refused one;
+  * the calls of an endpoint arrived in the order of their slots.
+
+The others a busy machine can break for a correct program, so they are timing checks:
+
+  * a server that was reachable for the whole run saw one call for each slot, none of them
+    more than half the timeout behind the timetable, its connection lasted the whole run, and
+    no handshake with it was lost.
 
     scripts/measure-reactor.py [--quick | --suite a2] [--only NAME] [--pin] [--split K] [--seconds N] [--timeout MS] [--json FILE]
+    scripts/measure-reactor.py --self-test
 
 --quick runs the settings with 1 and 8 endpoints only. --only NAME runs the settings whose
-name contains NAME. Exit status 0 if every slot check passed for the Blood build, 1 if not.
-The reference's slot checks are shown beside them and do not change the exit status.
+name contains NAME. Exit status without --suite: 0 if every slot check held for the Blood
+build, 1 if an exact one failed, 4 if only timing checks did. The reference's slot checks are
+shown beside them and do not change the exit status.
 
 --suite a2 runs the settings that phase A2 asks about and no others, and judges each run of
-the Blood build against the phase's proposed targets: 100 and 256 endpoints at the default
-interval, 10,000 probes a second, and, to be characterised and not met, 32,000 a second. A
-run counts as a qualification only on a controlled host: four processors or more, and no
-other program that used more than a twentieth of one during the run. Anywhere else the
-verdicts are printed as PENDING, whatever the figures say.
+the Blood build. Exact accounting is mandatory in every setting, on any host. The targets, 100
+and 256 endpoints at the default interval, are mandatory too, and can be met or missed only on
+a controlled host (scripts/qualification.py says what that is; it is judged for every run from
+what was seen before, during and after it). 10,000 probes a second is a stretch target: a miss
+is shown and does not fail the suite. 32,000 a second is characterised only. Exit status:
+
+    0  every mandatory criterion was measured on a controlled host, and met
+    1  an exact check failed on any host, a mandatory limit was missed on a controlled one, or
+       a figure that a criterion needs is missing
+    3  pending: nothing failed, and this host, or a run of only a part of the suite, cannot
+       decide the rest
+
+--self-test judges made-up runs, good ones and bad ones, and says whether each came to the
+status it should. It needs none of the programs.
 
 --timeout MS sets the probes' timeout, which is 500 ms otherwise. With silent servers, a
 long timeout and a run that is longer still, a run shows what the calls in flight cost in
@@ -82,43 +99,41 @@ together: there the figures show what the machine cannot do, not what a program 
 import json
 import os
 import random
+import re
 import statistics
 import subprocess
 import sys
 import time
+
+# The module beside this script, also when Python was told not to look there (-I).
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qualification  # noqa: E402
+from qualification import BUSY_SHARE, FAILED, ONLY_TIMING, PENDING, QUALIFIED  # noqa: E402
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REFERENCE = os.path.join(HERE, "build", "reference", "release", "nfspulse")
 BLOOD = os.path.join(HERE, "build", "nfspulse-bench")
 FAKEFARM = os.path.join(HERE, "harness", "target", "release", "fakefarm")
 
-TIMEOUT_MS = 500
+SUITE_TIMEOUT_MS = 500
+TIMEOUT_MS = SUITE_TIMEOUT_MS
 DELAY_US = 2000
 LATE_SEND_MS = 1.0
-# A run during which other programs used more than this share of one processor is marked as
-# made on a busy machine.
-BUSY_SHARE = 0.05
-# A controlled host for the qualification of a phase has at least this many processors.
-CONTROLLED_PROCESSORS = 4
+# The seconds of probes that a run of the suite needs to qualify anything.
+QUALIFYING_SECONDS = 20
 # The proposed target for how far behind its slot the client writes a request: the 99th
 # percentile of a run, in milliseconds.
 TARGET_BEHIND_P99_MS = 1.0
 # How often the client's resident memory is read while it runs.
 RSS_POLL_S = 0.05
-# With --pin: the client has this processor to itself and the servers have all the others.
-CLIENT_PROCESSOR = 0
+# With --pin: the client has this processor to itself and the servers have all the others. It
+# is one that this process may use, which the first of the machine need not be.
+CLIENT_PROCESSOR = min(os.sched_getaffinity(0))
 PINNED = False
 # How many processes of a program share out the endpoints of a run.
 SPLIT = 1
 TICK = os.sysconf("SC_CLK_TCK")
-
-
-def machine_cpu():
-    """Seconds the whole machine has spent in user and system code, and seconds its host took from it."""
-    with open("/proc/stat") as f:
-        fields = f.readline().split()
-    user, nice, system, _idle, _iowait, _irq, _softirq, steal = (int(x) for x in fields[1:9])
-    return (user + nice + system) / TICK, steal / TICK
 
 
 def process_cpu(pid):
@@ -412,97 +427,180 @@ def handshakes_for(setting, count):
     return -(-count * setting.interval_ms // 1000)
 
 
-def slot_checks(setting, count, rows, handshakes, servers, exact_connections):
-    """The checks of single slots. Returns the sentences of those that failed.
+# What the program says when the system has given up a connection because what was sent on it
+# stayed unacknowledged for the whole timeout (TCP_USER_TIMEOUT).
+GIVEN_UP = re.compile(r"(?:the connection failed|cannot send a request): (?:Operation|Connection) timed out\b")
+
+
+def given_up_by_the_system(err):
+    """For each address, how many of its connections the system gave up, by the program's notes."""
+    found = {}
+    for line in err.split("\n"):
+        address, _, said = line.partition(": ")
+        if GIVEN_UP.match(said):
+            found[address] = found.get(address, 0) + 1
+    return found
+
+
+def slot_checks(setting, count, rows, handshakes, servers, exact_connections, given_up):
+    """The checks of single slots. Returns the sentences of those that failed, as two lists:
+    the exact checks, which hold on any machine, and the timing checks, which a busy machine
+    can break for a correct program.
 
     `exact_connections` says whether the connections that a server saw are checked against
     the summary: one for the calls, which lasts the run, and one for each handshake that was
     answered. That is how the Blood build is made. The reference is not held to it here.
+
+    `given_up` says for each address how many connections the system gave up
+    (`given_up_by_the_system`). On a machine so busy that a server acknowledges nothing for the
+    whole timeout, the kernel ends the connection, whatever the program does, and the program
+    has to make another. Such a connection is a timing check. One that is lost for any other
+    reason, or for none that the program gives, is not excused on any machine.
     """
-    failed = []
+    exact, timed = [], []
     kinds = setting.kinds()
     if len(rows) != len(kinds):
-        return [f"the summary has {len(rows)} tables for {len(kinds)} endpoints"]
+        return [f"the summary has {len(rows)} tables for {len(kinds)} endpoints"], []
     if len(handshakes) != len(kinds):
-        return [f"the summary has {len(handshakes)} handshake rows for {len(kinds)} endpoints"]
+        return [f"the summary has {len(handshakes)} handshake rows for {len(kinds)} endpoints"], []
+    if len(servers) != len(kinds) - setting.unreachable:
+        return [f"{len(servers)} servers reported what they saw, of {len(kinds) - setting.unreachable}"], []
     for number, (kind, row) in enumerate(zip(kinds, rows)):
         who = f"endpoint {number} ({kind})"
         shaken = handshakes[number]
+        shaken_answered = shaken["probes"] - shaken["lost"] - shaken["errors"]
         if shaken["probes"] != handshakes_for(setting, count):
-            failed.append(f"{who}: {shaken['probes']} handshakes in the summary, where a run of {count} probes every {setting.interval_ms} ms has {handshakes_for(setting, count)}")
-        if kind != "unreachable" and (shaken["lost"] or shaken["errors"]):
-            failed.append(f"{who}: {shaken['lost']} handshakes lost and {shaken['errors']} refused by a server that listens")
-        if kind == "unreachable" and shaken["errors"] != shaken["probes"]:
-            failed.append(f"{who}: {shaken['errors']} of {shaken['probes']} handshakes refused, where nothing listens")
+            exact.append(f"{who}: {shaken['probes']} handshakes in the summary, where a run of {count} probes every {setting.interval_ms} ms has {handshakes_for(setting, count)}")
+        if shaken_answered < 0:
+            exact.append(f"{who}: more handshakes lost and refused than there were")
+        if kind == "unreachable":
+            if shaken_answered > 0:
+                exact.append(f"{who}: {shaken_answered} handshakes answered, where nothing listens")
+            if shaken["errors"] != shaken["probes"]:
+                timed.append(f"{who}: {shaken['errors']} of {shaken['probes']} handshakes refused, where nothing listens")
+        else:
+            if shaken["errors"]:
+                exact.append(f"{who}: {shaken['errors']} handshakes refused by a server that listens")
+            if shaken["lost"]:
+                timed.append(f"{who}: {shaken['lost']} handshakes lost by a server that listens")
         if row["probes"] != count:
-            failed.append(f"{who}: {row['probes']} probes in the summary for {count} slots")
+            exact.append(f"{who}: {row['probes']} probes in the summary for {count} slots")
         answered = row["probes"] - row["lost"] - row["errors"]
         if answered < 0:
-            failed.append(f"{who}: more probes lost and refused than there were")
+            exact.append(f"{who}: more probes lost and refused than there were")
         if kind in ("silent", "unreachable") and row["lost"] != count:
-            failed.append(f"{who}: {row['lost']} of {count} probes lost, where none can be answered")
+            exact.append(f"{who}: {row['lost']} of {count} probes lost, where none can be answered")
         if kind == "unreachable":
             continue
         seen = servers[number]["at_us"]
+        if len(seen) > count:
+            exact.append(f"{who}: the server saw {len(seen)} calls, more than the {count} slots")
+        if len(seen) < answered:
+            exact.append(f"{who}: the server saw {len(seen)} calls, and {answered} were answered")
         if kind in ("healthy", "delayed", "silent"):
-            # The connection lasts the whole run, so every slot's call is written.
-            if len(seen) != count:
-                failed.append(f"{who}: the server saw {len(seen)} calls for {count} slots")
-            expected = 1 + shaken["probes"] - shaken["lost"] - shaken["errors"]
-            if exact_connections and servers[number]["connections"] != expected:
-                failed.append(f"{who}: the server saw {servers[number]['connections']} connections, where one lasts the run and {expected - 1} handshakes were answered")
-        else:
-            if len(seen) > count:
-                failed.append(f"{who}: the server saw {len(seen)} calls, more than the {count} slots")
+            # The connection lasts the whole run, so every slot's call is written, unless the
+            # client was held up for so long that the slot was too old.
+            if len(seen) < count:
+                timed.append(f"{who}: the server saw {len(seen)} calls for {count} slots")
+            connections = servers[number]["connections"]
+            replaced = given_up.get(address_of(number), 0)
+            if exact_connections and connections > 1 + replaced + shaken["probes"]:
+                exact.append(f"{who}: the server saw {connections} connections, where one lasts the run, the system gave up {replaced} and {shaken['probes']} handshakes were made")
+            elif exact_connections and connections != 1 + shaken_answered:
+                timed.append(f"{who}: the server saw {connections} connections, where one lasts the run and {shaken_answered} handshakes were answered; the system gave up {replaced}")
         arrivals = arrivals_of(seen, setting.interval_ms)
         if arrivals is None:
             continue
         if not arrivals["in_order"]:
-            failed.append(f"{who}: calls arrived out of the order of their slots")
+            exact.append(f"{who}: calls arrived out of the order of their slots")
         if kind in ("healthy", "delayed", "silent") and arrivals["late_max_ms"] > TIMEOUT_MS / 2:
-            failed.append(f"{who}: a call arrived {arrivals['late_max_ms']:.1f} ms behind its slot")
-    return failed
+            timed.append(f"{who}: a call arrived {arrivals['late_max_ms']:.1f} ms behind its slot")
+    return exact, timed
+
+
+def healthy_figures(per_endpoint):
+    """What became of the probes of the healthy endpoints, ALL of them: one that answered
+    nothing has no latency to show, and its losses count like any other's. Empty if one of
+    them has no row in the summary, because then the losses are not known."""
+    healthy = [entry for entry in per_endpoint if entry["kind"] == "healthy"]
+    if not healthy or any(entry["row"] is None for entry in healthy):
+        return {}
+    found = {
+        "healthy_lost": sum(entry["row"]["lost"] for entry in healthy),
+        "healthy_refused": sum(entry["row"]["errors"] for entry in healthy),
+        "healthy_late": sum(entry["row"]["late"] for entry in healthy),
+        "healthy_without_latency": sum(1 for entry in healthy if entry["row"]["p50_ms"] is None),
+    }
+    timed = [entry["row"] for entry in healthy if entry["row"]["p50_ms"] is not None]
+    if timed:
+        found["healthy_p50_ms"] = statistics.median(row["p50_ms"] for row in timed)
+        found["healthy_p99_ms"] = max(row["p99_ms"] for row in timed)
+    arrived = [entry["arrivals"]["late_p99_ms"] for entry in healthy if entry["arrivals"]]
+    if arrived:
+        found["healthy_late_p99_ms"] = max(arrived)
+    return found
 
 
 def one_run(program, setting, seconds):
     count = setting.count(seconds)
     farm, port = start_farm(setting)
     try:
+        host_before = qualification.Host.now()
         began = time.monotonic()
-        machine_before, stolen_before = machine_cpu()
+        machine_before, stolen_before = qualification.machine_times()
         everyone_before = everyone_cpu()
         farm_before, mine_before = process_cpu(farm.pid), sum(os.times()[:2])
         out, err, wall, status, usage, held = run_measured(program, setting, port, count)
-        machine_after, stolen_after = machine_cpu()
+        machine_after, stolen_after = qualification.machine_times()
         others_by_name = busiest_others(everyone_before, everyone_cpu(), {farm.pid, os.getpid()})
         farm_cpu = process_cpu(farm.pid) - farm_before
         mine = sum(os.times()[:2]) - mine_before
         elapsed = time.monotonic() - began
+        host_after = qualification.Host.now()
         servers = calls_of(farm)
     finally:
         stop_farm(farm)
     # The machine's figure is counted in ticks and the programs' more finely, so a few
     # hundredths of a second either way mean nothing.
     others = max(0.0, machine_after - machine_before - (usage.ru_utime + usage.ru_stime) - farm_cpu - mine)
+    stolen = stolen_after - stolen_before
+    uncontrolled = qualification.unfit_during(host_before, host_after, elapsed, others, stolen)
+    # What the servers can have: with --pin everything but the client's processor.
+    for_servers = host_before.processors() - 1
+    if for_servers > 0 and farm_cpu / elapsed > qualification.SERVERS_SHARE * for_servers:
+        uncontrolled.append(f"the fake servers used {100 * farm_cpu / elapsed / for_servers:.0f} % of the processors beside the client's")
+    result = {
+        "wall_s": wall, "cpu_s": usage.ru_utime + usage.ru_stime, "user_s": usage.ru_utime, "system_s": usage.ru_stime,
+        "peak_rss_kb": held["peak_rss_kb"], "steady_rss_kb": held["steady_rss_kb"], "open_files": held["open_files"],
+        "pinned": PINNED, "processes": min(SPLIT, setting.endpoints()),
+        "servers_cpu_s": farm_cpu, "others_cpu_s": others, "others_share": others / elapsed, "others_by_name": others_by_name,
+        "stolen_s": stolen, "busy": others / elapsed > BUSY_SHARE,
+        "controlled": not uncontrolled, "uncontrolled": uncontrolled,
+    }
+    result.update(outcome_of(setting, count, status, out, err, servers, program == BLOOD))
+    return result
+
+
+def outcome_of(setting, count, status, out, err, servers, exact_connections):
+    """What a run came to, from what the program printed and what the servers saw. A figure
+    that is not there is left out or None, and never a zero."""
     rows = rows_of(out)
     handshakes = rows_of(out, "handshake")
     kinds = setting.kinds()
     result = {
-        "count": count, "scheduled": count * len(kinds), "status": status, "wall_s": wall,
-        "cpu_s": usage.ru_utime + usage.ru_stime, "user_s": usage.ru_utime, "system_s": usage.ru_stime,
-        "peak_rss_kb": held["peak_rss_kb"], "steady_rss_kb": held["steady_rss_kb"], "open_files": held["open_files"],
-        "pinned": PINNED, "processes": min(SPLIT, len(kinds)),
-        "servers_cpu_s": farm_cpu, "others_cpu_s": others, "others_share": others / elapsed, "others_by_name": others_by_name,
-        "stolen_s": stolen_after - stolen_before, "busy": others / elapsed > BUSY_SHARE,
+        "count": count, "scheduled": count * len(kinds), "status": status,
         "rows": rows, "handshake_rows": handshakes,
         "notes": sum(1 for line in err.split("\n") if line and not line.startswith("nfspulse-bench:")),
+        "first_notes": [line for line in err.split("\n") if line and not line.startswith("nfspulse-bench:")][:20],
         "scheduled_per_s": len(kinds) * 1000 / setting.interval_ms,
         "handshakes": sum(row["probes"] for row in handshakes),
         "handshakes_lost": sum(row["lost"] for row in handshakes),
         "handshakes_refused": sum(row["errors"] for row in handshakes),
-        "controlled": os.cpu_count() >= CONTROLLED_PROCESSORS and others / elapsed <= BUSY_SHARE,
     }
-    result["failed_checks"] = slot_checks(setting, count, rows, handshakes, servers, program == BLOOD) if status == 0 else [f"exit status {status}: {err.strip()[:200]}"]
+    if status == 0:
+        result["failed_checks"], result["timing_checks"] = slot_checks(setting, count, rows, handshakes, servers, exact_connections, given_up_by_the_system(err))
+    else:
+        result["failed_checks"], result["timing_checks"] = [f"exit status {status}: {err.strip()[:200]}"], []
     result["probes"] = sum(row["probes"] for row in rows)
     result["lost"] = sum(row["lost"] for row in rows)
     result["errors"] = sum(row["errors"] for row in rows)
@@ -528,13 +626,7 @@ def one_run(program, setting, seconds):
         part_us = setting.interval_ms * 1000 / 2 / len(kinds)
         first, first_origin = whole[0]
         result["stagger_off_ms"] = max(abs((origin - first_origin) - part_us * (number - first)) for number, origin in whole) / 1000
-    healthy = [entry for entry in per_endpoint if entry["kind"] == "healthy" and entry["row"] and entry["row"]["p50_ms"] is not None]
-    if healthy:
-        result["healthy_p50_ms"] = statistics.median(entry["row"]["p50_ms"] for entry in healthy)
-        result["healthy_p99_ms"] = max(entry["row"]["p99_ms"] for entry in healthy)
-        result["healthy_lost"] = sum(entry["row"]["lost"] for entry in healthy)
-        result["healthy_late"] = sum(entry["row"]["late"] for entry in healthy)
-        result["healthy_late_p99_ms"] = max(entry["arrivals"]["late_p99_ms"] for entry in healthy if entry["arrivals"])
+    result.update(healthy_figures(per_endpoint))
     # One line of figures from each process of the Blood build.
     lines = [json.loads(line[len("nfspulse-bench: "):]) for line in err.split("\n") if line.startswith("nfspulse-bench: ")]
     if lines:
@@ -545,11 +637,17 @@ def one_run(program, setting, seconds):
             return sum(figures[name] for figures in lines)
 
         def over_endpoints(name):
-            return sum(endpoint.get(name, 0) for endpoint in endpoints)
+            found = [endpoint.get(name) for endpoint in endpoints]
+            return None if None in found else sum(found)
 
         def worst(name):
-            found = [figures[name] for figures in lines if figures.get(name) is not None]
-            return max(found) / 1000 if found else None
+            # One process that did not say makes the worst of them unknown.
+            found = [figures.get(name) for figures in lines]
+            return None if None in found else max(found) / 1000
+
+        def most(name):
+            found = [endpoint.get(name) for endpoint in endpoints]
+            return None if None in found else max(found)
 
         result["reactor"] = {
             "turns": total("turns"), "waits": total("waits"), "waits_without_sleep": total("waits_without_sleep"),
@@ -567,8 +665,8 @@ def one_run(program, setting, seconds):
             "reads_cut": over_endpoints("reads_cut"), "handshake_slots_cut": over_endpoints("handshake_slots_cut"),
             "repeated_events": over_endpoints("repeated_events"),
             "handshakes_started": over_endpoints("handshakes_started"), "handshakes_without_socket": over_endpoints("handshakes_without_socket"),
-            "handshake_behind_most_us": max(endpoint.get("handshake_behind_most_ns", 0) for endpoint in endpoints) / 1000,
-            "most_seats": max(endpoint.get("most_seats", 0) for endpoint in endpoints),
+            "handshake_behind_most_us": None if most("handshake_behind_most_ns") is None else most("handshake_behind_most_ns") / 1000,
+            "most_seats": most("most_seats"),
             "lost_links": over_endpoints("lost_links"), "failed_attempts": over_endpoints("failed_attempts"),
             "behind_mean_us": (sum(endpoint["behind_total_ns"] for endpoint in endpoints) / sent / 1000) if sent else None,
             "behind_most_us": max(endpoint["behind_most_ns"] for endpoint in endpoints) / 1000,
@@ -595,9 +693,10 @@ def show(setting, who, r):
         print(f"            arrival at the server behind slot: p50 {number(r['arrival_late_p50_ms'])}  p99 {number(r['arrival_late_p99_ms'])}  max {number(r['arrival_late_max_ms'])} ms;"
               f" over 1 ms {100 * r['arrival_late_share']:5.2f}%; jitter p99 {number(r['jitter_p99_median_ms'])} (middle endpoint) {number(r['jitter_p99_worst_ms'])} (worst) ms"
               + (f"; timetables off their stagger by at most {number(r['stagger_off_ms'])} ms" if "stagger_off_ms" in r else ""))
-    if "healthy_p50_ms" in r:
-        print(f"            healthy endpoints: latency p50 {number(r['healthy_p50_ms'])}  p99 {number(r['healthy_p99_ms'])} ms; lost {r['healthy_lost']}; late {r['healthy_late']};"
-              f" arrival behind slot p99 {number(r['healthy_late_p99_ms'])} ms")
+    if "healthy_lost" in r:
+        silent = r["healthy_without_latency"]
+        print(f"            healthy endpoints: latency p50 {number(r.get('healthy_p50_ms'))}  p99 {number(r.get('healthy_p99_ms'))} ms; lost {r['healthy_lost']}, refused {r['healthy_refused']}; late {r['healthy_late']};"
+              f" arrival behind slot p99 {number(r.get('healthy_late_p99_ms'))} ms" + (f"; {silent} of them answered NOTHING" if silent else ""))
     if "reactor" in r:
         x = r["reactor"]
         print(f"            reactor: {x['turns']} turns, {x['waits']} waits ({x['waits_without_sleep']} without sleep, {x['waits_interrupted']} interrupted, {x['waits_early']} early),"
@@ -607,10 +706,11 @@ def show(setting, who, r):
               f" handshakes started {x['handshakes_started']} (most {number(x['handshake_behind_most_us'], 1)} us behind, {x['handshakes_without_socket']} without a socket)")
         print(f"            budgets that ran out in a turn: writes {x['sends_cut']}, slots {x['slots_cut']}, calls given up {x['settles_cut']}, reads {x['reads_cut']}, handshake slots {x['handshake_slots_cut']};"
               f" most in flight {x['most_in_flight']} in {x['most_seats']} seats; statistics {x['statistics_bytes']} bytes; {x['heap_allocations']} allocations, {x['heap_bytes']} bytes")
-    for sentence in r["failed_checks"][:12]:
-        print(f"            SLOT CHECK FAILED: {sentence}")
-    if len(r["failed_checks"]) > 12:
-        print(f"            SLOT CHECK FAILED: and {len(r['failed_checks']) - 12} more")
+    for word, sentences in (("SLOT CHECK FAILED", r["failed_checks"]), ("timing check of the slots not held", r["timing_checks"])):
+        for sentence in sentences[:12]:
+            print(f"            {word}: {sentence}")
+        if len(sentences) > 12:
+            print(f"            {word}: and {len(sentences) - 12} more")
     if r["busy"]:
         who = ", ".join(f"{name} {seconds:.2f} s" for name, seconds in r["others_by_name"]) or "none that lasted the run"
         print(f"            others used {100 * r['others_share']:.0f} % of a processor during this run ({r['others_cpu_s']:.2f} s; most: {who}): provisional")
@@ -618,25 +718,207 @@ def show(setting, who, r):
         print(f"            the host took {r['stolen_s']:.2f} s of processor time from this machine during this run")
 
 
-def verdicts(kind, r):
-    """What a run of the Blood build comes to against the proposed targets of phase A2, as
-    (what, met or not, sentence). A setting that is only characterised has no target for its
-    lateness or its losses: its figures are shown, and only the accounting is judged."""
-    found = [("exact accounting of every slot", not r["failed_checks"],
-              "every slot has one outcome and every reachable server saw one call for each" if not r["failed_checks"] else f"{len(r['failed_checks'])} slot checks failed")]
+def criteria(kind, r):
+    """What a run of the Blood build is judged by in a setting of this kind. `exact` criteria
+    hold on any host, the others on a controlled one. `held` is None when the run did not say:
+    a criterion is never left out because its figure is missing."""
+    def criterion(what, exact, held, measured):
+        return {"what": what, "exact": exact, "mandatory": exact or kind == "target", "held": held, "measured": measured}
+
+    failed, timed = r["failed_checks"], r["timing_checks"]
+    found = [criterion("exact accounting of every slot", True, not failed,
+                       f"{len(failed)} exact slot checks failed" if failed else "every slot has one outcome, and no server saw a call or a connection too many")]
     if kind == "characterise":
         return found
-    lost = r.get("healthy_lost")
-    if lost is not None:
-        found.append(("no losses at healthy endpoints", lost == 0, f"{lost} probes lost at healthy endpoints"))
+    ended = r["status"] == 0
+    found.append(criterion("a call for every slot, and every handshake answered", False, not timed if ended else None,
+                           "the run did not end as it should" if not ended else f"{len(timed)} timing checks of the slots not held" if timed else "every reachable server saw one for each slot in time"))
+    lost, refused = r.get("healthy_lost"), r.get("healthy_refused")
+    known = ended and lost is not None and refused is not None
+    found.append(criterion("no losses at healthy endpoints", False, lost + refused == 0 if known else None,
+                           f"{lost} probes lost and {refused} refused at healthy endpoints" if known else "the losses at healthy endpoints are not known"))
     p99 = r.get("reactor", {}).get("behind_p99_us")
-    if p99 is not None:
-        found.append((f"99th percentile of the client's send lateness at most {TARGET_BEHIND_P99_MS} ms", p99 <= TARGET_BEHIND_P99_MS * 1000, f"{p99:.1f} us"))
+    found.append(criterion(f"99th percentile of the client's send lateness at most {TARGET_BEHIND_P99_MS} ms", False,
+                           None if p99 is None else p99 <= TARGET_BEHIND_P99_MS * 1000,
+                           "the program did not report it" if p99 is None else f"{p99:.1f} us"))
     return found
+
+
+def judge(criterion, uncontrolled):
+    """The word for a criterion and the status it comes to, given why the host of the run was
+    not controlled (an empty list if it was)."""
+    if criterion["held"] is None:
+        return "NOT MEASURED", FAILED
+    if criterion["exact"]:
+        return ("met", QUALIFIED) if criterion["held"] else ("FAILED", FAILED)
+    if uncontrolled:
+        return "PENDING", PENDING if criterion["mandatory"] else QUALIFIED
+    if criterion["held"]:
+        return "met", QUALIFIED
+    return "NOT MET", FAILED if criterion["mandatory"] else QUALIFIED
+
+
+def judge_run(kind, r):
+    """Every criterion of a run with its word and its status."""
+    found = []
+    for criterion in criteria(kind, r):
+        word, status = judge(criterion, r["uncontrolled"])
+        found.append(dict(criterion, verdict=word, status=status))
+    return found
+
+
+def shortened(names, seconds):
+    """Why a run of the suite, made of the settings `names`, is not the whole suite."""
+    reasons = [f"the setting {setting.name} was not run" for setting, _, _ in a2_settings() if setting.name not in names]
+    if seconds < QUALIFYING_SECONDS:
+        reasons.append(f"{seconds} s of probes for a run, where {QUALIFYING_SECONDS} are asked for")
+    if TIMEOUT_MS != SUITE_TIMEOUT_MS:
+        reasons.append(f"a timeout of {TIMEOUT_MS} ms, where the suite has {SUITE_TIMEOUT_MS}")
+    if SPLIT != 1:
+        reasons.append("the endpoints were shared out among several processes, which the product does not do")
+    return reasons
+
+
+def suite_status(verdicts, missing):
+    """What the whole suite comes to, from the verdicts of its runs and why it is not whole."""
+    return qualification.combine([verdict["status"] for verdict in verdicts] + [PENDING] * bool(missing))
+
+
+def self_test():
+    """Judges made-up runs. Returns 0 if each came to what it should."""
+    wrong = 0
+
+    def expect(name, got, wanted):
+        nonlocal wrong
+        if got != wanted:
+            wrong += 1
+        print(f"  {'ok   ' if got == wanted else 'WRONG'} {name}: {got}" + ("" if got == wanted else f", expected {wanted}"))
+
+    count = 50
+    setting = Setting("made-up", 100, healthy=3, silent=1, unreachable=1)
+
+    def run(change=None, uncontrolled=(), status=0, p99_ns=90_000, figures=True, notes=()):
+        """The outcome of a run in which everything went well, but for what `change` does to
+        the rows of the summary and to what the servers saw. `notes` is what the program said
+        on standard error."""
+        null = [[count, 0, 0, 0, "0.1"], [count, 0, 0, 0, "0.1"], [count, 0, 0, 0, "0.1"], [count, count, 0, 0, "n/a"], [count, count, 0, 0, "n/a"]]
+        shaken = [[5, 0, 0, 0, "0.1"] for _ in range(4)] + [[5, 0, 5, 0, "n/a"]]
+        servers = [{"at_us": [slot * 100_000 for slot in range(count)], "connections": 6} for _ in range(4)]
+        if change:
+            change(null, shaken, servers)
+        text = "".join(" ".join(str(word) for word in [name] + row[:4] + row[4:] * 6) + "\n"
+                       for pair in zip(null, shaken) for name, row in zip(("null", "handshake"), pair))
+        endpoint = {"sent": count, "behind_total_ns": 1000, "behind_most_ns": 1000, "most_in_flight": 1, "reads": 1, "stray_replies": 0, "connections": 1}
+        line = {"behind_p50_ns": 1000, "behind_p99_ns": p99_ns, "behind_p999_ns": 1000, "endpoints": [endpoint] * 5}
+        line.update({name: 1 for name in ("turns", "waits", "waits_without_sleep", "waits_with_events", "events", "stale_events", "waits_interrupted", "waits_early",
+                                          "most_idle_turns", "most_events", "heap_allocations", "heap_bytes", "statistics_bytes")})
+        if p99_ns is None:
+            del line["behind_p99_ns"]
+        said = "".join(note + "\n" for note in notes) + ("nfspulse-bench: " + json.dumps(line) + "\n" if figures else "")
+        r = outcome_of(setting, count, status, text, said, servers, True)
+        r["uncontrolled"] = list(uncontrolled)
+        return r
+
+    def comes_to(kind, *runs, missing=()):
+        return suite_status([verdict for r in runs for verdict in judge_run(kind, r)], missing)
+
+    def words_of(kind, r):
+        return [verdict["verdict"] for verdict in judge_run(kind, r)]
+
+    def loses_one(null, shaken, servers):
+        null[0][1] = 1
+
+    def answers_nothing(null, shaken, servers):
+        # A healthy endpoint without one answer: its latencies are n/a.
+        null[1][1], null[1][4] = count, "n/a"
+
+    def refuses(null, shaken, servers):
+        null[2][2] = 2
+
+    def a_probe_too_few(null, shaken, servers):
+        null[0][0] = count - 1
+
+    def a_call_too_many(null, shaken, servers):
+        servers[0]["at_us"].append(count * 100_000)
+
+    def a_slot_not_sent(null, shaken, servers):
+        null[0][1] = 1
+        servers[0]["at_us"].pop()
+
+    def a_handshake_lost(null, shaken, servers):
+        shaken[0][1] = 1
+
+    def a_connection_too_many(null, shaken, servers):
+        servers[0]["connections"] = 7
+
+    def two_connections_too_many(null, shaken, servers):
+        servers[0]["connections"] = 8
+
+    given_up = f"{address_of(0)}: the connection failed: Operation timed out; reconnecting in 250 ms"
+    given_up_while_sending = f"{address_of(0)}: cannot send a request: Operation timed out; reconnecting in 250 ms"
+    back = f"{address_of(0)}: connected"
+
+    def no_row(null, shaken, servers):
+        null.pop()
+        shaken.pop()
+
+    busy = ["other programs were busy"]
+    print("passing:")
+    expect("everything met on a controlled host", comes_to("target", run()), QUALIFIED)
+    expect("send lateness of exactly the limit", comes_to("target", run(p99_ns=1_000_000)), QUALIFIED)
+    expect("a stretch target missed is no failure", comes_to("stretch", run(p99_ns=1_000_001)), QUALIFIED)
+    expect("and is shown as missed", words_of("stretch", run(p99_ns=1_000_001))[3], "NOT MET")
+    expect("losses where a setting is only characterised", comes_to("characterise", run(loses_one)), QUALIFIED)
+    print("failing:")
+    expect("send lateness a nanosecond above the limit", comes_to("target", run(p99_ns=1_000_001)), FAILED)
+    expect("one probe lost at a healthy endpoint", comes_to("target", run(loses_one)), FAILED)
+    expect("a healthy endpoint that answered nothing", run(answers_nothing)["healthy_lost"], count)
+    expect("and what that comes to", comes_to("target", run(answers_nothing)), FAILED)
+    expect("probes refused by a healthy endpoint", comes_to("target", run(refuses)), FAILED)
+    expect("a slot without a call on a controlled host", comes_to("target", run(a_slot_not_sent)), FAILED)
+    expect("a handshake lost on a controlled host", comes_to("target", run(a_handshake_lost)), FAILED)
+    expect("a probe missing from the summary, on a busy host", comes_to("target", run(a_probe_too_few, busy)), FAILED)
+    expect("a call too many, on a busy host", comes_to("target", run(a_call_too_many, busy)), FAILED)
+    expect("a connection too many, on a busy host", comes_to("target", run(a_connection_too_many, busy)), FAILED)
+    expect("a connection too many after one that was reset, on a busy host",
+           comes_to("target", run(a_connection_too_many, busy, notes=[f"{address_of(0)}: the connection failed: Connection reset by peer; reconnecting in 250 ms", back])), FAILED)
+    expect("a connection too many while the system gave up that of another endpoint, on a busy host",
+           comes_to("target", run(a_connection_too_many, busy, notes=[given_up.replace(address_of(0), address_of(1))])), FAILED)
+    expect("two connections too many and one that the system gave up, on a busy host",
+           comes_to("target", run(two_connections_too_many, busy, notes=[given_up, back])), FAILED)
+    expect("a connection that the system gave up, on a controlled host", comes_to("target", run(a_connection_too_many, notes=[given_up, back])), FAILED)
+    expect("a call too many where a setting is only characterised", comes_to("characterise", run(a_call_too_many)), FAILED)
+    expect("a program that ended with a failure, on a busy host", comes_to("target", run(status=3, uncontrolled=busy)), FAILED)
+    expect("one bad run among good ones", comes_to("target", run(), run(loses_one), run()), FAILED)
+    print("pending:")
+    expect("everything met on a busy host", comes_to("target", run(uncontrolled=busy)), PENDING)
+    expect("send lateness missed on a busy host", comes_to("target", run(uncontrolled=busy, p99_ns=9_000_000)), PENDING)
+    expect("probes lost on a busy host", comes_to("target", run(loses_one, busy)), PENDING)
+    expect("a handshake lost on a busy host", comes_to("target", run(a_handshake_lost, busy)), PENDING)
+    expect("a connection that the system gave up, on a busy host", comes_to("target", run(a_connection_too_many, busy, notes=[given_up, back])), PENDING)
+    expect("two of them", comes_to("target", run(two_connections_too_many, busy, notes=[given_up, back, given_up_while_sending, back])), PENDING)
+    expect("one where a setting is only characterised", comes_to("characterise", run(a_connection_too_many, busy, notes=[given_up, back])), QUALIFIED)
+    expect("one run disturbed among quiet ones", comes_to("target", run(), run(uncontrolled=busy)), PENDING)
+    expect("a part of the suite", comes_to("target", run(), missing=["a setting was not run"]), PENDING)
+    expect("no run at all", suite_status([], []), PENDING)
+    expect("the whole suite is not shortened", shortened([entry[0].name for entry in a2_settings()], QUALIFYING_SECONDS), [])
+    expect("a suite without one setting and with short runs is", len(shortened([entry[0].name for entry in a2_settings()][1:], 5)), 2)
+    print("missing measurements:")
+    expect("no 99th percentile of the send lateness", comes_to("target", run(p99_ns=None)), FAILED)
+    expect("and its word", words_of("target", run(p99_ns=None))[3], "NOT MEASURED")
+    expect("the same on a busy host", comes_to("target", run(p99_ns=None, uncontrolled=busy)), FAILED)
+    expect("the same for a stretch target", comes_to("stretch", run(p99_ns=None)), FAILED)
+    expect("no figures from the program at all", words_of("target", run(figures=False))[3], "NOT MEASURED")
+    expect("an endpoint without a row", comes_to("target", run(no_row)), FAILED)
+    expect("every criterion is there whatever is missing", len(words_of("target", run(no_row, figures=False))), 4)
+    print("every made-up run came to what it should" if not wrong else f"{wrong} made-up runs were judged WRONGLY")
+    return 1 if wrong else 0
 
 
 def main():
     arguments = sys.argv[1:]
+    if arguments == ["--self-test"]:
+        return self_test()
     seconds = 5
     only = None
     json_path = None
@@ -674,14 +956,15 @@ def main():
             print(f"{program} is missing: run scripts/build-reference.sh and scripts/build.sh first", file=sys.stderr)
             return 2
 
-    print(f"{os.cpu_count()} processors; load average {os.getloadavg()[0]:.2f} {os.getloadavg()[1]:.2f} {os.getloadavg()[2]:.2f};"
+    host = qualification.Host.now()
+    print(f"{os.cpu_count()} processors, {host.processors():g} of them for this script; load average {os.getloadavg()[0]:.2f} {os.getloadavg()[1]:.2f} {os.getloadavg()[2]:.2f};"
           f" timeout {TIMEOUT_MS} ms; delayed servers answer after {DELAY_US / 1000} ms; about {seconds} s of probes for each run"
           + (f"; the client alone on processor {CLIENT_PROCESSOR}, the servers on the others" if PINNED else "")
           + (f"; each program as {SPLIT} processes that share out the endpoints" if SPLIT > 1 else ""))
     everything = []
-    blood_failed = 0
+    blood_failed = blood_timing = 0
     chosen = a2_settings() if suite == "a2" else [(setting, None, None) for setting in settings()]
-    pending = missed = 0
+    verdicts = []
     for setting, kind, purpose in chosen:
         if quick and setting.endpoints() > 8:
             continue
@@ -694,35 +977,34 @@ def main():
             result = one_run(program, setting, seconds)
             record[who] = result
             show(setting, who, result)
-            if who == "blood" and result["failed_checks"]:
-                blood_failed += 1
+            if who == "blood":
+                blood_failed += bool(result["failed_checks"])
+                blood_timing += bool(result["timing_checks"])
         if kind:
             result = record["blood"]
-            record["verdicts"] = []
-            for what, met, sentence in verdicts(kind, result):
-                if not result["controlled"]:
-                    word = "PENDING"
-                    pending += 1
-                elif met:
-                    word = "met"
-                else:
-                    word = "NOT MET"
-                    missed += 1
-                record["verdicts"].append({"what": what, "met": met, "verdict": word, "measured": sentence})
-                print(f"            {kind}: {what}: {sentence}: {word}" + ("" if result["controlled"] else f" (on this host the figure {'would meet' if met else 'would not meet'} it)"))
+            record["verdicts"] = judge_run(kind, result)
+            verdicts += record["verdicts"]
+            for reason in result["uncontrolled"]:
+                print(f"            not a controlled host: {reason}")
+            for verdict in record["verdicts"]:
+                would = f" (on this host the figure {'would meet' if verdict['held'] else 'would not meet'} it)" if verdict["verdict"] == "PENDING" else ""
+                print(f"            {kind}{'' if verdict['mandatory'] else ', not mandatory'}: {verdict['what']}: {verdict['measured']}: {verdict['verdict']}{would}")
         everything.append(record)
         sys.stdout.flush()
     if json_path:
         with open(json_path, "w") as out:
             json.dump(everything, out, indent=1)
-    print(f"{len(everything)} settings; the slot checks failed in {blood_failed} runs of the Blood build")
-    if suite:
-        if pending:
-            print(f"{pending} verdicts are PENDING: this is not a controlled host ({os.cpu_count()} processors, where {CONTROLLED_PROCESSORS} are asked for,"
-                  " or other programs were busy during a run). The figures above are of this machine and qualify nothing.")
-        else:
-            print(f"a controlled host: {missed} targets were not met")
-    return 1 if blood_failed else 0
+    print(f"{len(everything)} settings; exact slot checks failed in {blood_failed} runs of the Blood build, timing checks of the slots in {blood_timing}")
+    if not suite:
+        return FAILED if blood_failed else ONLY_TIMING if blood_timing else 0
+    missing = shortened([record["name"] for record in everything], seconds)
+    for reason in missing:
+        print(f"not the whole suite: {reason}")
+    counted = {word: sum(1 for verdict in verdicts if verdict["verdict"] == word) for word in ("met", "NOT MET", "FAILED", "NOT MEASURED", "PENDING")}
+    print("criteria: " + ", ".join(f"{many} {word}" for word, many in counted.items()))
+    status = suite_status(verdicts, missing)
+    print(f"the suite: {qualification.words(status)}" + (". The figures above are of this machine and qualify nothing." if status == PENDING else ""))
+    return status
 
 
 SCRATCH = os.environ.get("TMPDIR", "/tmp")

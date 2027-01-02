@@ -14,8 +14,10 @@
 /// operation here does a bounded amount of work, whatever the number of calls in flight:
 ///
 /// * The seats are kept in chunks of `CHUNK_SEATS`. A ledger that needs more room gets one
-///   more chunk, and nothing that it holds is moved. An array that doubles would copy every
-///   call in one step, and would hold both arrays while it does.
+///   more chunk, and no seat is moved. An array that doubles would copy every call in one
+///   step, and would hold both arrays while it does. The table that names the chunks does
+///   double, and for that moment there are two tables. It is small: 24 bytes for a chunk of
+///   3 KiB. `peak_bytes_for` counts both.
 /// * A seat whose call was answered is given back when every seat before it has been. After an
 ///   old call has kept thousands of answered ones behind it, giving them all back is work for
 ///   thousands of seats, so `land` and `settle` each give back at most a chunk's worth and
@@ -110,12 +112,32 @@ pub fn table_places_for(chunks: u64) -> u64 {
     places
 }
 
-/// The most bytes of memory that a ledger takes while it holds at most `calls` calls at once:
-/// its chunks and the table that names them. Nothing of it is allocated in a larger piece than
-/// a chunk or the table.
-pub fn bytes_for(calls: u64) -> u64 {
+/// Bytes of memory that a table with `places` places takes.
+priv fn table_bytes(places: u64) -> u64 {
+    places * std.mem.size_of<Vec<Seat>>()
+}
+
+/// The most bytes of memory that a ledger has between two of its operations while it holds at
+/// most `calls` calls at once: its chunks and the table that names them.
+pub fn retained_bytes_for(calls: u64) -> u64 {
     let chunks = chunks_for(calls)
-    chunks * chunk_bytes() + table_places_for(chunks) * std.mem.size_of<Vec<Seat>>()
+    chunks * chunk_bytes() + table_bytes(table_places_for(chunks))
+}
+
+/// The most bytes of memory that a ledger has at any moment, in the middle of an operation
+/// too, while it holds at most `calls` calls at once.
+///
+/// What an operation has beside the retained memory is a second table, while it replaces one:
+///
+/// * When the table doubles, the one of half the size is still there. This is an upper bound:
+///   it takes every chunk to be allocated at that moment, and at most half of them are.
+/// * When an empty ledger goes back to a table of the first size, it has two chunks at the
+///   most, one fewer than `chunks_for` counts for a single call, and a chunk is more than such
+///   a table.
+/// * When a ledger is let go of, nothing is allocated.
+pub fn peak_bytes_for(calls: u64) -> u64 {
+    let places = table_places_for(chunks_for(calls))
+    retained_bytes_for(calls) + (if places > FIRST_TABLE { table_bytes(places / 2) } else { 0 })
 }
 
 /// What one call of `settle` did.
@@ -154,6 +176,8 @@ pub struct Flights {
     priv peak: u64
     /// The most chunks that were ever allocated at once.
     priv peak_allocated: u64
+    /// The most bytes that the chunks and the tables ever took at once.
+    priv peak_bytes: u64
 }
 
 /// No calls in flight. The first call gets the XID `first_xid`.
@@ -169,6 +193,7 @@ pub fn Flights.starting_at(first_xid: u32) -> Flights {
         doomed: 0,
         peak: 0,
         peak_allocated: 0,
+        peak_bytes: table_bytes(FIRST_TABLE),
     }
 }
 
@@ -291,6 +316,23 @@ pub fn Flights.most_seats(f: Flights) -> u64 {
     f.peak_allocated * CHUNK_SEATS
 }
 
+/// Bytes of memory that the chunks and their table take at this moment.
+pub fn Flights.bytes(f: Flights) -> u64 {
+    f.allocated * chunk_bytes() + table_bytes(f.chunks.len())
+}
+
+/// The most bytes of memory that the chunks and their tables ever took at once, in the middle
+/// of an operation too.
+pub fn Flights.most_bytes(f: Flights) -> u64 {
+    f.peak_bytes
+}
+
+/// Notes what the ledger takes now, with `beside` bytes that are about to replace something.
+priv fn Flights.note_bytes(mut f: Flights, beside: u64) {
+    let bytes = f.bytes() + beside
+    if bytes > f.peak_bytes { f.peak_bytes = bytes }
+}
+
 /// The most seats that were ever in use at once: what the ledger had to hold at its fullest.
 pub fn Flights.most_in_use(f: Flights) -> u64 {
     f.peak
@@ -313,6 +355,7 @@ priv fn Flights.seat_next(mut f: Flights, seat: Seat) {
             f.chunks[place] = Vec.filled(CHUNK_SEATS, Seat { flight: NO_FLIGHT, open: false })
             f.allocated += 1
             if f.allocated > f.peak_allocated { f.peak_allocated = f.allocated }
+            f.note_bytes(0)
         } else {
             f.chunks[place] = std.mem.take(mut f.spare)
         }
@@ -323,10 +366,11 @@ priv fn Flights.seat_next(mut f: Flights, seat: Seat) {
 }
 
 /// Doubles the table. Each chunk moves to the place of its number in the new table, and no
-/// seat is touched.
+/// seat is touched. Until the last chunk has moved both tables are there.
 priv fn Flights.widen_table(mut f: Flights) {
     let old_places = f.chunks.len()
     let wider = empty_table(old_places * 2)
+    f.note_bytes(table_bytes(old_places * 2))
     let first = f.oldest_seq / CHUNK_SEATS
     for step in 0..old_places {
         let number = first + step
@@ -357,6 +401,7 @@ priv fn Flights.tidy(mut f: Flights, most: u64) {
     // size. With nothing in use at most one chunk is left, the one of the next seat.
     if f.count == 0 && f.chunks.len() > FIRST_TABLE {
         let small = empty_table(FIRST_TABLE)
+        f.note_bytes(table_bytes(FIRST_TABLE))
         let place = f.place_of(f.oldest_seq)
         small[(f.oldest_seq / CHUNK_SEATS) & (FIRST_TABLE - 1)] = std.mem.take(mut f.chunks[place])
         f.chunks = small

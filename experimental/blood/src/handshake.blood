@@ -18,12 +18,39 @@
 ///   after that. So a handshake is over before the next one is due, and an endpoint never has
 ///   two under way.
 /// * A connection that comes about is an answer, and its latency runs from just before the
-///   attempt is started to the moment the reactor is told that it has ended. A refusal is an
+///   attempt is started to the moment the reactor is told that it has ended. That is what
+///   the client sees of a connection coming about: a round trip on the network and the work of
+///   both kernels, and not the round trip alone. A refusal is an
 ///   answer of the server's, but not a handshake, so it has no latency. Anything else is a
 ///   loss, and so is a socket that could not be had.
 /// * A handshake that is further behind its slot than `--timeout` is not made: it is lost, and
 ///   a late send. One that starts more than a millisecond behind is a late send.
 /// * Every slot ends as exactly one sample.
+///
+/// # The end of the time allowed
+///
+/// Whatever the client learns of an attempt after the time allowed is a loss: a connection, a
+/// refusal or another failure, whether the system said it at once or the poller later. What
+/// takes exactly the time allowed still counts. So no handshake has a latency above the time
+/// allowed, and a client that was held up loses a handshake as it loses an RPC reply that it
+/// reads after the deadline. Three things differ here from the reference, all of them in the
+/// last moments of the time allowed and on purpose:
+///
+/// * The reference asks the clock before each of its waits and not after. An answer that its
+///   thread gets to see late, because the thread was held up, counts there with a latency above
+///   the limit, and so does a connection that `connect()` itself was slow to return.
+/// * It waits whole milliseconds, rounded down, so it gives up as much as a millisecond early.
+///   Here the limit is kept to the nanosecond.
+/// * Its time allowed begins after `connect()` has returned, and here with the latency, before
+///   it.
+///
+/// # One attempt in a turn
+///
+/// A client that was stopped may find a minute of handshakes due that are all still in time.
+/// Each is made, but not more than one in a turn of the reactor, however quickly it ends: an
+/// attempt is several calls to the kernel and a socket, and the other endpoints wait for it.
+/// Slots that are too old cost next to nothing, and have a limit of their own
+/// (`SLOTS_PER_TURN`).
 ///
 /// The socket of a handshake has nothing to do with the endpoint's RPC connection: it is
 /// opened for the one handshake, registered with the poller under a token that says so
@@ -43,7 +70,8 @@ pub const MAX_TIMEOUT_NS: u64 = 900_000_000
 
 /// Most slots one endpoint's handshake probe takes from its timetable in one turn. On time
 /// there is one. A client that was stopped for an hour has thousands that are too late to
-/// make, and reports them as lost a turn's worth at a time.
+/// make, and reports them as lost a turn's worth at a time. At most one of them is a slot whose
+/// handshake is made: that one ends the turn.
 pub const SLOTS_PER_TURN: u64 = 64
 
 /// What became of a handshake.
@@ -253,15 +281,18 @@ pub fn Shaker.step(mut s: Shaker, mut poller: std.sys.Poller, mut out: Vec<nfspu
             out.push(event(s.index, slot, true, .Lost))
             continue
         }
-        // One attempt at a time: the slots after this one wait until it is over.
+        // One attempt in a turn. If it is under way, the slots after this one wait until it is
+        // over. If it has ended already, the next one that is due has its turn after the other
+        // endpoints have had theirs.
         if s.start(slot, mut poller, mut out) { break }
         continue
     }
     taken > 0
 }
 
-/// Starts the handshake of `slot`. True if the attempt is under way when this returns, false
-/// if it has ended already and the slot has its outcome.
+/// Starts the handshake of `slot`. True if an attempt was made: it is under way when this
+/// returns, or it has ended and the slot has its outcome. False if none was made, and then the
+/// slot has its outcome too.
 priv fn Shaker.start(mut s: Shaker, slot: nfspulse.schedule.Slot, mut poller: std.sys.Poller, mut out: Vec<nfspulse.endpoint.Event>) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
@@ -284,18 +315,18 @@ priv fn Shaker.start(mut s: Shaker, slot: nfspulse.schedule.Slot, mut poller: st
     s.counters.started += 1
     s.counters.behind_total_ns = nfspulse.endpoint.add_lateness(s.counters.behind_total_ns, behind_ns)
     if behind_ns > s.counters.behind_most_ns { s.counters.behind_most_ns = behind_ns }
+    let allowed_ns = time_allowed(s.timeout_ns)
     match move started {
         .Err(cause) => {
             // A refusal can be known at once, as it is on the loopback interface.
-            out.push(event(s.index, slot, sent_late, outcome_of_failure(cause)))
-            false
+            let took_ns = std.sys.Clock.now() - started_ns
+            out.push(event(s.index, slot, sent_late, in_time(outcome_of_failure(cause), took_ns, allowed_ns)))
         },
         .Ok(start) => match move start {
             .Connected { fd } => {
-                let ended_ns = std.sys.Clock.now()
+                let took_ns = std.sys.Clock.now() - started_ns
                 std.sys.Net.close_quiet(move fd)
-                out.push(event(s.index, slot, sent_late, .Answered { latency_ns: ended_ns - started_ns }))
-                false
+                out.push(event(s.index, slot, sent_late, in_time(.Answered { latency_ns: took_ns }, took_ns, allowed_ns)))
             },
             .InProgress { fd } => {
                 // The end of the attempt, good or bad, makes the socket writable.
@@ -303,14 +334,13 @@ priv fn Shaker.start(mut s: Shaker, slot: nfspulse.schedule.Slot, mut poller: st
                 let registered = try std.sys.Poll.register_fd(mut poller, fd.borrow(), token, std.sys.Interest.of(.Writable))
                 match move registered {
                     .Ok(_) => {
-                        let pending = Attempt.Pending { fd: move fd, slot, started_ns, give_up_ns: started_ns + time_allowed(s.timeout_ns), sent_late }
+                        let pending = Attempt.Pending { fd: move fd, slot, started_ns, give_up_ns: started_ns + allowed_ns, sent_late }
                         // There is no attempt under way when one is started: `step` starts one
                         // only then. The socket of one that were is closed, not leaked.
                         match std.mem.replace(mut s.attempt, move pending) {
                             .Nothing => {},
                             .Pending { fd: old, .. } => std.sys.Net.close_quiet(move old),
                         }
-                        true
                     },
                     .Err(_) => {
                         // Without the poller's word the end of the attempt would never be
@@ -318,12 +348,17 @@ priv fn Shaker.start(mut s: Shaker, slot: nfspulse.schedule.Slot, mut poller: st
                         std.sys.Net.close_quiet(move fd)
                         s.counters.without_socket += 1
                         out.push(event(s.index, slot, sent_late, .Lost))
-                        false
                     },
                 }
             },
         },
     }
+    true
+}
+
+/// `outcome` if it was known within the time allowed, and otherwise a loss.
+priv fn in_time(outcome: Outcome, took_ns: u64, allowed_ns: u64) -> Outcome {
+    if took_ns > allowed_ns { .Lost } else { outcome }
 }
 
 /// The poller reported the socket of attempt number `generation` ready at `woke_ns`, which is
@@ -335,13 +370,14 @@ pub fn Shaker.ready(mut s: Shaker, mut poller: std.sys.Poller, generation: u32, 
     let outcome = match s.attempt {
         .Nothing => return .Stale,
         .Pending { fd, started_ns, give_up_ns, .. } => {
+            let took_ns = woke_ns.saturating_sub(started_ns)
             let finished = try std.sys.Net.connect_finish(fd)
-            match move finished {
-                // An answer after the time allowed is a loss, like a reply after its deadline:
-                // the wait may have returned late.
-                .Ok(_) => if woke_ns > give_up_ns { Outcome.Lost } else { Outcome.Answered { latency_ns: woke_ns.saturating_sub(started_ns) } },
+            let ended = match move finished {
+                .Ok(_) => Outcome.Answered { latency_ns: took_ns },
                 .Err(cause) => outcome_of_failure(cause),
             }
+            // The wait may have returned late.
+            in_time(ended, took_ns, give_up_ns - started_ns)
         },
     }
     s.end(mut poller, outcome, mut out)

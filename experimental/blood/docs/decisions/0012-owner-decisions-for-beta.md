@@ -2,7 +2,7 @@
 
 State: decided by the project owner on 2026-12-31, with the brief "Road to Beta". Decisions
 10 to 14 were added the same day with the brief "Phase A1 — Multi-Endpoint Reactor", which
-also repeats decisions 6 to 8.
+also repeats decisions 6 to 8. Decision 15 is of 2027-01-01.
 
 ## Problem
 
@@ -42,6 +42,7 @@ They are in the earlier records. This record adds none.
 | 12 | The finished beta is for demonstrations inside VAST and for showing to the Blood community. | Phase D5. It sets who the documents and the demonstration are written for. |
 | 13 | Publication needs a separate approval. | Confirms the rule of the first brief: no release, no merge into `main`, no submission to Bloodfolio without it. |
 | 14 | Phase A0 is accepted for progression to phase A1, with four follow-ups from the independent review: the accounting after a failed write, the ledger's size limit for the reactor, the life of XIDs across reconnection, and the rules for deadlines and receive times. | [0008](0008-concurrency-model.md), [0014](0014-resource-policy.md), [validation-a1.md](../validation-a1.md). |
+| 15 | Phase B1 and the phases after it follow without waiting for the independent review, so that there is a demonstration that works and does as much as possible. Each phase is still committed, pushed and reported. | Lifts the rule of the brief "Road to Beta" that every phase is reviewed before the next begins. It changes nothing about decisions 7, 11 and 13: real servers, and anything that is published, still need the owner's word. |
 
 ## Reasoning
 
@@ -55,13 +56,16 @@ and for real servers (7).
   this program's. The exit status and the meaning are the same.
 - 3: percentiles of a whole run are exact to the histogram's resolution and no further, as
   they are in the reference.
+- 15: a finding of the review can mean that later work has to be done again. The owner was told
+  so and chose it.
 - 8: the beta needs a glibc at least as new as the one it was built against.
 
 ## Evidence
 
 The brief "Road to Beta", section "Resolved architectural decisions", and the brief "Phase
 A1 — Multi-Endpoint Reactor", sections "Authorization" and "Updated owner decisions". The
-briefs are the owner's and are not in the repository.
+briefs are the owner's and are not in the repository. Decision 15 is the owner's answer to the
+question what to build next for a demonstration.
 
 ## Known limitations
 

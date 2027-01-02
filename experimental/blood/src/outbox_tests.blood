@@ -178,6 +178,20 @@ test "the limits of a stream are a few hundred lines and a few seconds" {
 // that take everything or refuse everything. What a stuck reader does to the program is
 // tested on the program itself, with real pipes: `scripts/output-and-signals.py`.
 
+/// Whether the writer of the closed `stream` ends within five seconds. `finish` would wait for
+/// one that does not.
+priv fn ends_by_itself(stream: Outbox) -> bool needs { std.sys.Clock } {
+    for _ in 0..5_000u64 {
+        if stream.is_done() { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// A trap and not an assertion: a test whose assertion fails still joins the writer on its way
+/// out, and would wait for it for ever.
+priv fn the_writer_has_ended(ended: bool) requires ended {}
+
 test "a system that starts no thread is a failure with its reason, and leaves nothing behind" {
     provide { std.sys.Threads.Denied, std.sys.Stdio.Null } {
         let opened = try Outbox.open(.Out)
@@ -196,7 +210,7 @@ test "a system that starts no thread is a failure with its reason, and leaves no
 }
 
 test "the writer thread takes everything that is queued, and ends when the stream does" {
-    provide { std.sys.Threads.Live, std.sys.Stdio.Null } {
+    provide { std.sys.Threads.Live, std.sys.Stdio.Null, std.sys.Clock.Live } {
         let opened = try Outbox.open(.Err)
         match move opened {
             .Err(_) => assert false,
@@ -207,7 +221,7 @@ test "the writer thread takes everything that is queued, and ends when the strea
                 for number in 0..2_000u64 { notes.note("note $number") }
                 let left_out = notes.notes_left_out()
                 notes.close()
-                // `finish` waits for the writer, which has a reader here.
+                the_writer_has_ended(ends_by_itself(notes))
                 let report = notes.finish()
                 assert report == Report { end: .Delivered, notes_left_out: left_out }
                 assert left_out < 2_000
@@ -217,13 +231,14 @@ test "the writer thread takes everything that is queued, and ends when the strea
 }
 
 test "a writer whose stream has gone says so after its first write, and takes the rest out of the queue" {
-    provide { std.sys.Threads.Live, std.sys.Stdio.BrokenPipe } {
+    provide { std.sys.Threads.Live, std.sys.Stdio.BrokenPipe, std.sys.Clock.Live } {
         let opened = try Outbox.open(.Out)
         match move opened {
             .Err(_) => assert false,
             .Ok(out) => {
                 for number in 0..50u64 { assert out.results("table $number\n") }
                 out.close()
+                the_writer_has_ended(ends_by_itself(out))
                 let report = out.finish()
                 assert failed_after(report) == .Some(0)
             },

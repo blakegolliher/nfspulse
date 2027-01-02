@@ -116,6 +116,47 @@ the XIDs with duplicate, late and foreign replies, and compares slot, XID and se
 
 **Tradeoff.** Two memory accesses to find a call where the ring had one.
 
+**Corrected in phase A2.1.** While the table doubles there are two tables. The figures of phase
+A2 left the smaller one out. The ledger now notes the most it ever had (`most_bytes`), the model
+has two figures (`retained_bytes_for`, `peak_bytes_for`), and the budget is held against the
+second. The review accepted the chunks, and nothing else in the ledger has changed.
+
+## All 2^32 identifiers used up (phase A2.1)
+
+Two things are easily taken for one.
+
+**Numerical wraparound** is an XID of 0 after one of `0xffffffff`. It happens once in every
+2^32 calls, and with a random first XID it can happen in the first minute. The ledger
+subtracts modulo 2^32, so it does not matter. This is tested on both sides of the wrap.
+
+**Reuse** is the same XID sent twice on one connection, which begins with call number 2^32
+after the connection was made. At one probe a millisecond that is after 49.7 days, at the
+default 100 ms after 13.6 years, and after half of that with two timetables. The ledger holds
+at most some 240,000 calls, so two calls of one number are never in flight together and no
+outcome is lost or doubled by it. What is left is this: a reply that the server held back for
+all of that time, or sent twice that far apart, would be taken for the answer to the new
+call. Within one turn of the 2^32 such a reply is recognised as old; a whole turn later it
+cannot be told from a new one. `flights_tests.blood` shows it in a test called a known limit.
+The reference has the same property.
+
+A lost connection ends the danger, since its replies go with it. So it takes one TCP
+connection that lasts for 2^32 calls, and a server that answers one of them a whole turn late.
+
+**Proposed mitigation, not built.** Count the calls of a connection. At a limit far below
+2^32 (proposed: 2^31, 24.8 days at 1 ms), and with no call in flight, close the connection
+and dial again, as after a lost one but without the note and without a loss. If no such
+moment comes in the 2^20 calls that follow, close it all the same: what is in flight then is
+lost as with any lost connection, and that is said. So no XID is ever sent twice on one
+connection. The ledger does not change.
+
+**How to test it without billions of calls.** The limit is a field of the endpoint, as the
+timeout is. A test sets it to 100, runs 1,000 slots on the simulated network, and expects ten
+connections, no XID twice on one of them, every slot with one outcome, and none lost. A second
+test uses what exists today: `after(first_xid, calls)` in `flights_tests.blood` gives a
+ledger the state it has after any number of calls, which a test shows to be the same state as
+after making them, and steps over the 2^32nd. When to build it is a question for the review;
+phase B1, which touches the same path for the second timetable, is the proposal.
+
 ## Known limitations
 
 One slow call holds its seat and every seat after it until it is answered or expires.

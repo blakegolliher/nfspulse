@@ -125,8 +125,19 @@ timeout:
 | 2 s | 22 | 353 KiB | 35 MiB | 88 MiB |
 | 60 s | 27 | 434 KiB | 42 MiB | 109 MiB |
 
-The reference allocates all of it at the start. Statistics over time (windows, history) come
-with phase B2 and get their own figures then.
+The reference allocates all of it at the start.
+
+## The seconds that wait for their line
+
+A run with `--json` keeps the latencies of the seconds whose line is not written yet: 8 bytes for
+each probe. A second waits for the timeout of its last probe, so an endpoint keeps at most about
+
+    (timeout + 2 s) / interval * 8 bytes
+
+for each kind of probe. At the default settings that is 320 bytes, and a megabyte at an interval of
+1 ms and a timeout of a minute. Lines that are made and not read wait in the queue of standard
+output, 256 MiB at the most ([decisions/0023](decisions/0023-json-lines.md)). Neither is part of
+the budget that a run is checked against.
 
 ## After a stall
 
@@ -218,4 +229,4 @@ One run of each.
   Whether the resident memory goes down again after a silent server answers was not measured.
 - **Fetching the file handle.** An endpoint keeps the export's path, the credential and a
   buffer for the reply until it has the handle: a few kilobytes that are then given back.
-- **Statistics over time** and what the display of phase C keeps.
+- **What the display of phase C keeps.**

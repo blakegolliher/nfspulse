@@ -113,7 +113,8 @@ The program never mounts a filesystem and never sends an NFS procedure that writ
   should fail. The runner does not stop a property test that does not end.
 - A test that runs the program on the simulated host provides the watchdog above it
   (`nfspulse.watch.WatchedPoll` and `WatchedClock`; see `World` in `prober_tests.blood`). A
-  loop that waits without the clock moving then fails its test in seconds.
+  loop that waits without the clock moving then fails its test in seconds. A whole run of the
+  program has `WatchedOutput` as well, which stops one that writes without end.
 - A test of several endpoints turns the reactor itself (`run` in `reactor_tests.blood`),
   which stops a reactor that makes three turns in a row without moving the clock, giving a
   probe its outcome or moving a byte. All three are measured outside the reactor, and what
@@ -161,6 +162,7 @@ scripts/compare-cli.py
 scripts/compare-probe.py           # it compares times; add --strict on an idle machine
 scripts/compare-probe.py --self-test
 scripts/ring-bound-search.py       # the ledger's size limit, over every placement of stalls
+scripts/compare-json.py           # the JSON lines of both programs at the same time, and how such a run ends
 scripts/output-and-signals.py      # the program with readers that stop, are slow or gone, and real signals
 scripts/privileged-ports.py        # a port mapper at port 111 and source ports below 1024, in a network of its own
 scripts/mutation-check.py [NAME]   # all planted defects, or those in files matching NAME

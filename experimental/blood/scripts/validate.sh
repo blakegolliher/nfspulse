@@ -53,6 +53,8 @@ step measure-self-test  scripts/measure-reactor.py --self-test
 step performance-self-test scripts/validate-performance.sh --self-test
 # The exact checks count; the timing checks are run as notes.
 step compare-probe      scripts/compare-probe.py --accounting --runs 3
+# The JSON lines of both programs at the same time, and how such a run ends.
+step compare-json       scripts/compare-json.py
 step output-and-signals scripts/output-and-signals.py
 # The port mapper at port 111 and source ports below 1024, in a network of the script's own.
 step privileged-ports   scripts/privileged-ports.py

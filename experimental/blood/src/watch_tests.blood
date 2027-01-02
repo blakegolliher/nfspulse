@@ -69,6 +69,28 @@ pub layer WatchedClock: std.sys.Clock needs { std.sys.Clock, std.sim.ClockCtrl }
     ..
 }
 
+/// Writes to standard output that a test's run may make before the test fails. The longest runs of
+/// the tests write some hundreds of times.
+pub const MOST_WRITES: u64 = 10_000
+
+/// Stops the test at the `MOST_WRITES`th write: the program under test writes line after line
+/// without ever waiting, which neither of the two layers above can see.
+priv fn the_output_ends(writes: u64) requires writes < MOST_WRITES {}
+
+/// Standard output, with a count of the writes.
+pub layer WatchedOutput: std.sys.Stdio needs { std.sys.Stdio } {
+    let writes: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        the_output_ends(std.sync.Shared.with_mutex<u64, u64>(writes, |mut n: u64| -> u64 {
+            n += 1
+            n
+        }))
+        std.sys.Stdio.write_out_no_sigpipe(bytes)?
+    }
+    ..
+}
+
 // ---------------------------------------------------------------------------------------------
 // The reactor's turns
 // ---------------------------------------------------------------------------------------------

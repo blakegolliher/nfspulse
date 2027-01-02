@@ -16,8 +16,8 @@ The phases cover what M2 to M7 covered.
 | A1 | A working multi-endpoint reactor | Done. Conditionally accepted by the independent review for progression to A2 |
 | A2 | The complete probe engine | Done. The architecture is accepted by the independent review; its corrections (A2.1) are in and wait for review. The performance qualification and the Ubuntu kernels are pending: see [validation-a2.md](validation-a2.md) |
 | B1 | NFS metadata: portmapper, MOUNT, AUTH_SYS, GETATTR, reserved ports | Done on loopback and on the simulated host, see [validation-b1.md](validation-b1.md). A server in the owner's lab has been probed as well, for some seconds at a time |
-| B2 | Statistics and aggregation in bounded memory | Not started |
-| B3 | JSON Lines and summaries | Not started |
+| B2 | Statistics and aggregation in bounded memory | Done, with B3: see [validation-b3.md](validation-b3.md) |
+| B3 | JSON Lines and summaries | Done, see [validation-b3.md](validation-b3.md) |
 | C | The terminal UI, with Blood's own terminal packages | Not started |
 | D1 | Correctness qualification | Not started |
 | D2 | Performance qualification, on an idle machine | Not started |

@@ -147,3 +147,55 @@ test "with more endpoints than the half interval has nanoseconds, all are due at
     // Nothing the command line allows comes near this: an interval is a millisecond at least.
     assert stagger(5, 10, 10) == 0
 }
+
+/// The slots of a timetable in the second with this number.
+priv fn in_second(t: Timetable, second: u64) -> u64 {
+    t.slots_between(second * 1_000 * MS, (second + 1) * 1_000 * MS)
+}
+
+test "a timetable counts the slots of a second" {
+    // Slots at 30, 130, 230, ... ms.
+    let t = Timetable { first_offset_ns: 30 * MS, interval_ns: 100 * MS, limit: .None }
+    assert in_second(t, 0) == 10
+    assert in_second(t, 7) == 10
+    assert t.slots_before(230 * MS) == 2
+    assert t.slots_before(230 * MS + 1) == 3
+    assert t.slots_before(30 * MS) == 0
+    assert t.slots_before(30 * MS + 1) == 1
+    assert t.slots_before(0) == 0
+}
+
+test "a slot on the boundary belongs to the second that begins there" {
+    let t = Timetable { first_offset_ns: 0, interval_ns: 250 * MS, limit: .None }
+    assert in_second(t, 0) == 4
+    assert in_second(t, 1) == 4
+}
+
+test "a limited timetable has no slots after its last, and an uneven one seconds of different counts" {
+    // 25 slots, 100 ms apart from 30 ms on: the last is due at 2430 ms.
+    let limited = Timetable { first_offset_ns: 30 * MS, interval_ns: 100 * MS, limit: .Some(25) }
+    assert in_second(limited, 0) == 10
+    assert in_second(limited, 1) == 10
+    assert in_second(limited, 2) == 5
+    assert in_second(limited, 3) == 0
+    // Slots at 0, 300, 600, 900, 1200, ... ms.
+    let uneven = Timetable { first_offset_ns: 0, interval_ns: 300 * MS, limit: .None }
+    assert in_second(uneven, 0) == 4
+    assert in_second(uneven, 1) == 3
+    assert in_second(uneven, 2) == 3
+}
+
+test "a timetable hands out the slots that it counts" (seed: u64, mut random: std.Tape) {
+    let t = Timetable { first_offset_ns: random.pick(2_000 * MS), interval_ns: 1 + random.pick(1_000 * MS), limit: if random.pick(2) == 0 { .None } else { .Some(random.pick(50)) } }
+    let until_ns = random.pick(3_000 * MS)
+    let counted = t.slots_before(until_ns)
+    // At the shortest intervals there are too many to take one by one.
+    if counted > 10_000 { return }
+    let s = Schedule.new(t, 0)
+    let taken = 0u64
+    while until_ns > 0 {
+        if s.take_due(until_ns - 1).is_none() { break }
+        taken += 1
+    }
+    assert taken == counted
+}

@@ -1,0 +1,258 @@
+/// The run as JSON lines: one object for each second.
+///
+/// A line, folded here and with one endpoint:
+///
+/// ```text
+/// {"second":12,"timestamp_ms":1798545612370,"endpoints":[
+///   {"target":"vip1","address":"192.0.2.1",
+///    "handshake":{"answered":1,"lost":0,"error_replies":0,"late_sends":0,
+///                 "min_ns":90412,"median_ns":90412,"max_ns":90412},
+///    "null":{...},
+///    "getattr":{...},
+///    "layers":{"network_ns":90412,"rpc_ns":51200,"metadata_ns":170000}}]}
+/// ```
+///
+/// The format is the reference's (`src/json_lines.rs`), byte for byte. A latency is a whole
+/// number of nanoseconds. What was not measured is `null`, and never zero. Without an export the
+/// keys `getattr` and `metadata_ns` are left out.
+///
+/// # When a line is ready
+///
+/// A line is final: once written it cannot be corrected. So it is ready when every probe that was
+/// scheduled in its second has its outcome, and not after a fixed delay. Every slot of a timetable
+/// ends as exactly one outcome, and the timetables say how many slots a second has, so the log
+/// knows when it has heard of them all. A lost probe holds its line back until its timeout has
+/// passed, and the lines after it wait too, so that they stay in order. A run that is interrupted
+/// ends with the last second that was complete.
+///
+/// # How the work is spread
+///
+/// The thread that probes also makes the lines, since everything they are made of is in its
+/// hands. A line for many endpoints is some work, and it may not delay a probe. So `step` does a
+/// part of it: it adds at most `ENDPOINTS_PER_STEP` endpoints to the line that is being made,
+/// each as soon as its second is complete, and says whether there is more to do. Writing the line
+/// is left to another thread (`nfspulse.outbox`).
+///
+/// # The wall clock
+///
+/// `timestamp_ms` is when the second began, in milliseconds since 1970 (UTC). It labels the line,
+/// so that it can be set beside other logs, and nothing is computed from it. The wall clock is
+/// read once, when the run starts, and the time of each line is that reading plus its number of
+/// seconds. A step of the wall clock during the run does not disturb the sequence.
+///
+/// Everything here is plain computation, without a clock or an output.
+namespace nfspulse.second_log
+
+/// The most endpoints that one step adds to a line. Each takes a few microseconds.
+pub const ENDPOINTS_PER_STEP: u64 = 16
+
+/// The probes of one kind that were scheduled in one second.
+@derive(std.Json, Eq, Show)
+priv struct ProbeFigures {
+    answered: u64
+    lost: u64
+    error_replies: u64
+    late_sends: u64
+    min_ns: Option<u64>
+    median_ns: Option<u64>
+    max_ns: Option<u64>
+}
+
+priv fn figures_of(second: nfspulse.history.ProbeSecond) -> ProbeFigures {
+    ProbeFigures {
+        answered: second.answered(),
+        lost: second.lost,
+        error_replies: second.error_replies,
+        late_sends: second.late_sends,
+        min_ns: second.fastest(),
+        median_ns: second.median(),
+        max_ns: second.slowest(),
+    }
+}
+
+/// The time each layer took in one second, estimated from the medians of its probes.
+@derive(std.Json, Eq, Show)
+priv struct LayerFigures {
+    network_ns: Option<u64>
+    rpc_ns: Option<u64>
+    /// Left out without an export, and `null` with one in a second where it is not known. Those
+    /// are two cases, so this is an option of an option.
+    @std.Json(omit_empty)
+    metadata_ns: Option<Option<u64>>
+}
+
+/// What one endpoint measured in one second.
+@derive(std.Json, Eq, Show)
+priv struct EndpointFigures {
+    target: str
+    address: str
+    handshake: ProbeFigures
+    null: ProbeFigures
+    /// Left out without an export.
+    @std.Json(omit_empty)
+    getattr: Option<ProbeFigures>
+    layers: LayerFigures
+}
+
+/// Who an endpoint is in the lines, and when its probes are due.
+pub struct Logged {
+    /// The target as it was given on the command line.
+    target: str
+    /// The address that is probed.
+    address: str
+    handshakes: nfspulse.schedule.Timetable
+    nulls: nfspulse.schedule.Timetable
+    /// Only in a run with an export.
+    getattrs: Option<nfspulse.schedule.Timetable>
+}
+
+priv struct EndpointLog {
+    who: Logged
+    /// The outcomes of the seconds that are not in a line yet.
+    history: nfspulse.history.History
+}
+
+/// What a step came to.
+@derive(Eq, Show)
+pub enum Step {
+    /// The line goes on when an outcome that is still missing has arrived. There is nothing to
+    /// do until then.
+    Waiting
+    /// There is more to do at once.
+    More
+    /// A line is complete. It ends with a newline. There may be more to do at once.
+    Line { text: str }
+}
+
+pub struct SecondLog {
+    priv endpoints: Vec<EndpointLog>
+    /// The second of the line that is being made.
+    priv second: u64
+    /// How many endpoints are in it.
+    priv done: u64
+    /// The line so far.
+    priv line: std.text.Builder
+    /// The wall clock at the start of the run, in nanoseconds since 1970.
+    priv began_ns: i64
+}
+
+/// The log of a run that began at `began` by the wall clock. Without endpoints it is off: it takes
+/// nothing in and makes no lines. That is the log of a run without `--json`.
+pub fn SecondLog.new(move endpoints: Vec<Logged>, began: std.time.Timestamp) -> SecondLog {
+    let logs: Vec<EndpointLog> = []
+    for who in move endpoints {
+        let with_export = who.getattrs.is_some()
+        logs.push(EndpointLog { who: move who, history: nfspulse.history.History.new(with_export) })
+    }
+    SecondLog { endpoints: logs, second: 0, done: 0, line: std.text.Builder.new(), began_ns: began.ns }
+}
+
+pub fn SecondLog.is_off(l: SecondLog) -> bool {
+    l.endpoints.len() == 0
+}
+
+/// Takes in the outcome of an RPC probe of the endpoint at `index`.
+pub fn SecondLog.record(mut l: SecondLog, index: u64, kind: nfspulse.prober.Kind, sample: nfspulse.prober.Sample) {
+    if l.is_off() { return }
+    l.endpoints[index].history.record(kind, sample)
+}
+
+/// Takes in the outcome of a handshake of the endpoint at `index`.
+pub fn SecondLog.record_handshake(mut l: SecondLog, index: u64, sample: nfspulse.handshake.Sample) {
+    if l.is_off() { return }
+    l.endpoints[index].history.record_handshake(sample)
+}
+
+/// How many probes of a kind the endpoint has scheduled in a second.
+priv fn EndpointLog.scheduled(e: EndpointLog, second: u64, probe: nfspulse.history.Probe) -> u64 {
+    let from_ns = second.saturating_mul(nfspulse.history.SECOND_NS)
+    let to_ns = second.saturating_add(1).saturating_mul(nfspulse.history.SECOND_NS)
+    match probe {
+        .Handshake => e.who.handshakes.slots_between(from_ns, to_ns),
+        .Null => e.who.nulls.slots_between(from_ns, to_ns),
+        .Getattr => match e.who.getattrs {
+            .Some(timetable) => timetable.slots_between(from_ns, to_ns),
+            .None => 0,
+        },
+    }
+}
+
+/// Whether every probe that the endpoint has scheduled in the second has its outcome.
+priv fn EndpointLog.is_complete(e: EndpointLog, second: u64) -> bool {
+    for probe in nfspulse.history.PROBES {
+        if e.history.known(second, probe) < e.scheduled(second, probe) { return false }
+    }
+    true
+}
+
+/// Whether any endpoint has a probe scheduled in the second. None has after the end of a run with
+/// a count, and that second has no line.
+priv fn SecondLog.has_probes(l: SecondLog, second: u64) -> bool {
+    for at in 0..l.endpoints.len() {
+        for probe in nfspulse.history.PROBES {
+            if l.endpoints[at].scheduled(second, probe) > 0 { return true }
+        }
+    }
+    false
+}
+
+/// The endpoint's object in the line of the second.
+priv fn EndpointLog.object(e: EndpointLog, number: u64) -> str {
+    let empty = nfspulse.history.Second.empty()
+    let second = e.history.second(number) ?? empty
+    let layers = second.layers()
+    let with_export = e.who.getattrs.is_some()
+    std.json.encode(EndpointFigures {
+        target: e.who.target.clone(),
+        address: e.who.address.clone(),
+        handshake: figures_of(second.handshake),
+        null: figures_of(second.null),
+        getattr: if with_export { .Some(figures_of(second.getattr)) } else { .None },
+        layers: LayerFigures {
+            network_ns: layers.network,
+            rpc_ns: layers.rpc,
+            metadata_ns: if with_export { .Some(layers.metadata) } else { .None },
+        },
+    })
+}
+
+/// When the second began by the wall clock, in milliseconds since 1970, as JSON. `null` if the
+/// clock was set to a time before that when the run started.
+priv fn SecondLog.timestamp(l: SecondLog, second: u64) -> str {
+    if l.began_ns < 0 { return "null" }
+    "${l.began_ns.to_u64().saturating_add(second.saturating_mul(nfspulse.history.SECOND_NS)) / 1_000_000}"
+}
+
+/// Goes on with the line.
+pub fn SecondLog.step(mut l: SecondLog) -> Step {
+    if l.done == 0 && !l.has_probes(l.second) { return .Waiting }
+    let added = 0
+    while l.done < l.endpoints.len() {
+        if added == ENDPOINTS_PER_STEP { return .More }
+        let at = l.done
+        if !l.endpoints[at].is_complete(l.second) { return .Waiting }
+        if at == 0 {
+            l.line.push_str("{\"second\":${l.second},\"timestamp_ms\":${l.timestamp(l.second)},\"endpoints\":[")
+        } else {
+            l.line.push_str(",")
+        }
+        l.line.push_str(l.endpoints[at].object(l.second))
+        // The line has what it needs of this second.
+        l.endpoints[at].history.discard_before(l.second + 1)
+        l.done += 1
+        added += 1
+    }
+    l.line.push_str("]}\n")
+    l.second += 1
+    l.done = 0
+    let line = std.mem.replace(mut l.line, std.text.Builder.new())
+    .Line { text: line.finish() }
+}
+
+/// Seconds that are on record and in no line yet, over all endpoints. For the tests, and for the
+/// measurements of memory.
+pub fn SecondLog.seconds_kept(l: SecondLog) -> u64 {
+    let kept = 0
+    for at in 0..l.endpoints.len() { kept += l.endpoints[at].history.len() }
+    kept
+}

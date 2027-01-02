@@ -867,6 +867,33 @@ test "a wait that comes back early with nothing and for no reason, turn after tu
     }
 }
 
+test "a turn that does not sleep because its caller has more to do is no wait that came back early, and no idle turn" {
+    provide { World } {
+        let farm = farm_of([.Prompt { latency_ns: 3 * MS }], 0)?
+        defer close_farm(move farm)
+        std.sim.Env.advance_ns(1_000 * MS)
+        let events: Vec<nfspulse.endpoint.Event> = []
+        let reactor = reactor_for(mut farm, setup(100, 2_000, 5), mut events)?
+        defer reactor.close()
+        let before = reactor.stats()
+        // The first probe is due in 50 ms, and nothing arrives until then.
+        for _ in 0..10 {
+            reactor.do_not_sleep()
+            reactor.turn(mut events)?
+        }
+        assert std.sys.Clock.now() == START - 50 * MS
+        let after = reactor.stats()
+        assert after.waits - before.waits == 10
+        assert after.waits_without_sleep - before.waits_without_sleep == 10
+        assert after.waits_early == before.waits_early
+        assert after.most_idle_turns == before.most_idle_turns
+        // The one after them sleeps until the probe is due.
+        reactor.turn(mut events)?
+        assert std.sys.Clock.now() == START
+        assert reactor.stats().waits_early == before.waits_early
+    }
+}
+
 test "turns that come back early are forgiven when the loop gets something done in between" {
     // The poller comes back at once, and the test moves the clock by a millisecond every
     // thousand turns: the probes become due, are sent and are answered, each after fewer than

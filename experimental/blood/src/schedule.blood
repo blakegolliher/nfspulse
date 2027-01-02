@@ -37,6 +37,29 @@ pub fn Timetable.half_an_interval_later(t: Timetable) -> Timetable {
     Timetable { first_offset_ns: t.first_offset_ns + t.interval_ns / 2, interval_ns: t.interval_ns, limit: t.limit }
 }
 
+/// How many slots are due earlier than `elapsed_ns` after the start of the run. A slot that is due
+/// exactly then is not counted.
+pub fn Timetable.slots_before(t: Timetable, elapsed_ns: u64) -> u64
+    requires t.interval_ns > 0
+{
+    if elapsed_ns <= t.first_offset_ns { return 0 }
+    // Slot `n` is due `n` intervals after the first, so the last of them is the whole number of
+    // intervals in the time up to the nanosecond before.
+    let slots = (elapsed_ns - t.first_offset_ns - 1) / t.interval_ns + 1
+    match t.limit {
+        .Some(limit) => std.num.min(slots, limit),
+        .None => slots,
+    }
+}
+
+/// How many slots are due from `from_ns` after the start of the run up to, but not including,
+/// `to_ns`.
+pub fn Timetable.slots_between(t: Timetable, from_ns: u64, to_ns: u64) -> u64
+    requires t.interval_ns > 0
+{
+    t.slots_before(to_ns).saturating_sub(t.slots_before(from_ns))
+}
+
 /// One slot of a timetable: a moment at which a probe is due.
 @derive(Copy, Eq, Show)
 pub struct Slot {

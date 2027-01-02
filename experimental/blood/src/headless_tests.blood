@@ -18,7 +18,7 @@ priv fn options(arguments: Vec<str>) -> nfspulse.options.Options fails { cli.Usa
 
 test "a run against any number of targets is what this build carries out, counted or not" {
     let one = request_of(options(["--count", "50", "--interval", "20", "--timeout", "500", "--port", "12049", "192.0.2.7"])?, false)?
-    assert one == Request { targets: ["192.0.2.7"], port: 12049, interval_ms: 20, timeout_ms: 500, count: .Some(50), export: .None, mount_port: .None, source_port: .Ephemeral }
+    assert one == Request { targets: ["192.0.2.7"], port: 12049, interval_ms: 20, timeout_ms: 500, count: .Some(50), export: .None, mount_port: .None, source_port: .Ephemeral, json: false }
     // A counted run prints a summary at its end, on a terminal as anywhere else.
     let three = request_of(options(["--count", "1", "nfs1", "nfs2", "192.0.2.9"])?, true)?
     assert three.targets == ["nfs1", "nfs2", "192.0.2.9"]
@@ -29,7 +29,7 @@ test "a run against any number of targets is what this build carries out, counte
 
 test "the defaults are the reference's" {
     let request = request_of(options(["--count", "1", "nfs1"])?, false)?
-    assert request == Request { targets: ["nfs1"], port: 2049, interval_ms: 100, timeout_ms: 2000, count: .Some(1), export: .None, mount_port: .None, source_port: .Ephemeral }
+    assert request == Request { targets: ["nfs1"], port: 2049, interval_ms: 100, timeout_ms: 2000, count: .Some(1), export: .None, mount_port: .None, source_port: .Ephemeral, json: false }
 }
 
 test "an export, the port of the MOUNT service and reserved ports are taken over from the command line" {
@@ -61,16 +61,17 @@ test "an export, the port of the MOUNT service and reserved ports are taken over
 }
 
 test "what this build does not do yet is refused, by name" {
-    assert (try request_of(options(["--count", "1", "--json", "nfs1"])?, false)) == .Err(NotYet.Json)
     // A run without --count shows the terminal UI when its output is a terminal, and this
     // build has none. Anywhere else it is carried out.
     assert (try request_of(options(["nfs1"])?, true)) == .Err(NotYet.TerminalUi)
     assert (try request_of(options(["nfs1"])?, false)) is .Ok(_)
+    // JSON lines have no use for a terminal and are written to one all the same.
+    assert request_of(options(["--json", "nfs1"])?, true)?.json
+    assert !request_of(options(["nfs1"])?, false)?.json
 }
 
 test "every refusal names this phase and the phase the feature comes with" {
-    assert NotYet.TerminalUi.message() == "this experimental Blood build is at phase B1 on its way to a beta: the terminal UI comes with phase C; give --count N to print a summary after N probes, or send the output to a file or a pipe to probe until Ctrl-C"
-    assert NotYet.Json.message().contains("phase B3")
+    assert NotYet.TerminalUi.message() == "this experimental Blood build is at phase B3 on its way to a beta: the terminal UI comes with phase C; give --count N to print a summary after N probes, or send the output to a file or a pipe to probe until Ctrl-C"
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -172,7 +173,7 @@ test "the first calls of the endpoints carry XIDs that are 2^24 apart, and the f
 // ---------------------------------------------------------------------------------------------
 
 priv fn request(interval_ms: u64, timeout_ms: u64, count: Option<u64>) -> Request {
-    Request { targets: [], port: 2049, interval_ms, timeout_ms, count, export: .None, mount_port: .None, source_port: .Ephemeral }
+    Request { targets: [], port: 2049, interval_ms, timeout_ms, count, export: .None, mount_port: .None, source_port: .Ephemeral, json: false }
 }
 
 /// The same run with an export.
@@ -285,7 +286,7 @@ test "a probe is told about only when the server refused it, and a handshake nev
 
 test "the exit status says what kind of end a run had" {
     assert STATUS_OK == 0
-    assert Failure.Unsupported { what: .Json }.status() == 1
+    assert Failure.Unsupported { what: .TerminalUi }.status() == 1
     assert Failure.NoAddress { target: "x" }.status() == 1
     assert Failure.TooFewDescriptors { endpoints: 1, each: 2, need: 18, limit: 17 }.status() == 1
     // A failure of the probing loop has a status of its own: the monitor failed, and that
@@ -313,6 +314,7 @@ priv layer World = {
     std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
     std.sys.Dns.Memory, std.sys.Process.Test, std.sys.Stdio.Capture, std.sys.Signals.Test,
     nfspulse.watch.WatchedPoll, nfspulse.watch.WatchedClock, nfspulse.watch.AnyUserTimeout,
+    nfspulse.watch.WatchedOutput,
 }
 
 priv struct Dials {
@@ -489,6 +491,14 @@ priv layer NoReader: std.sys.Stdio needs { std.sys.Stdio } {
     ..
 }
 
+/// Standard output is a file on a disk that is full.
+priv layer NoSpace: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOSPC, "")
+    }
+    ..
+}
+
 /// The words of the simulated host for an attempt to connect where nothing listens.
 priv fn refused_words() -> str needs { std.sys.Net } {
     let attempt = try std.sys.Net.connect_start(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("192.0.2.250") ?? std.sys.Ipv4Addr.UNSPECIFIED, 9))
@@ -534,7 +544,8 @@ priv fn run_here(arguments: Vec<str>) -> u8
     let out = nfspulse.outbox.Outbox.direct(.Out)
     let notes = nfspulse.outbox.Outbox.direct(.Err)
     let (status, shutdown) = probe_and_tell(prepared, signals, mut out, mut notes, nothing_more)
-    let ended = end_output(move out, move notes, signals, status, shutdown)
+    let results: Results = if prepared.request.json { .JsonLines } else { .Summary }
+    let ended = end_output(move out, move notes, signals, status, shutdown, results)
     std.sys.Signals.close(move signals)?
     ended
 }
@@ -1096,7 +1107,7 @@ priv fn end_of(status: u8, shutdown: Shutdown, out_stuck: bool, notes_stuck: boo
     let _ = out.results("the summary\n")
     if notes_stuck { notes.note("a note") }
     let began_ns = std.sys.Clock.now()
-    let ended = provide { SaysItsEnd, EndsSomeTime } { end_output(move out, move notes, signals, status, shutdown) }
+    let ended = provide { SaysItsEnd, EndsSomeTime } { end_output(move out, move notes, signals, status, shutdown, .Summary) }
     let took_ns = std.sys.Clock.now() - began_ns
     std.sys.Signals.close(move signals)?
     let said: Vec<str> = []
@@ -1422,6 +1433,28 @@ test "a run with an export has a row for GETATTR and a metadata layer, each prob
     assert ended.ports == []
 }
 
+test "the JSON lines of a run with an export put each GETATTR probe into the second it was due in" {
+    // A probe of each kind every 400 ms, GETATTR half of that behind NULL. NULL is due at 0, 400 and
+    // 800 ms, and then at 1,200 and 1,600; GETATTR at 200 and 600 ms, and then at 1,000, 1,400 and
+    // 1,800.
+    let host = nfspulse.host.healthy(2 * MS)
+    host.getattr = nfspulse.host.Service { way: .Proper, delay_ns: 5 * MS }
+    let ended = provide { World } { run_against([host], .Every, ["--json", "--count", "5", "--interval", "400", "--export", "/export", "192.0.2.1"])? }
+    assert ended.status == 0
+    assert ended.err == ""
+    let lines: Vec<str> = []
+    for line in ended.out.split("\n") { if line.len() > 0 { lines.push(line.clone()) } }
+    assert lines.len() == 2
+    let counts: Vec<(u64, u64)> = [(3, 2), (2, 3)]
+    for second in 0..2u64 {
+        let (nulls, getattrs) = counts[second]
+        assert lines[second].starts_with("{\"second\":$second,")
+        assert lines[second].contains("\"null\":{\"answered\":$nulls,\"lost\":0,\"error_replies\":0,\"late_sends\":0,\"min_ns\":2000000,\"median_ns\":2000000,\"max_ns\":2000000}")
+        assert lines[second].contains("\"getattr\":{\"answered\":$getattrs,\"lost\":0,\"error_replies\":0,\"late_sends\":0,\"min_ns\":5000000,\"median_ns\":5000000,\"max_ns\":5000000}")
+        assert lines[second].contains("\"metadata_ns\":3000000")
+    }
+}
+
 test "a run with --reserved-port leaves from such ports towards NFS and MOUNT" {
     let ended = provide { World } { run_against([nfspulse.host.healthy(MS)], .Every, ["--count", "3", "--interval", "10", "--export", "/export", "--reserved-port", "192.0.2.1"])? }
     assert ended.status == 0
@@ -1463,4 +1496,175 @@ test "a server that still lists the client after the handle was fetched is told 
     assert ended.err.starts_with("192.0.2.1: ")
     assert ended.err.contains("PROG_UNAVAIL")
     assert asked_of(ended.calls[0], nfspulse.nfs3.GETATTR) == 3
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON lines
+// ---------------------------------------------------------------------------------------------
+
+/// The object of an endpoint in which `answered` NULL probes were answered after 3 ms, and one
+/// handshake after 1 ms.
+priv fn object_at_3_ms(target: str, answered: u64) -> str {
+    "{\"target\":\"$target\",\"address\":\"192.0.2.3\",\"handshake\":{\"answered\":1,\"lost\":0,\"error_replies\":0,\"late_sends\":0,\"min_ns\":1000000,\"median_ns\":1000000,\"max_ns\":1000000},\"null\":{\"answered\":$answered,\"lost\":0,\"error_replies\":0,\"late_sends\":0,\"min_ns\":3000000,\"median_ns\":3000000,\"max_ns\":3000000},\"layers\":{\"network_ns\":1000000,\"rpc_ns\":2000000}}"
+}
+
+test "with --json a run prints a line for each second and no summary" {
+    // A probe every 10 ms for a second and a half.
+    provide { World } {
+        std.sys.DnsTable.set("nfs.example", ["192.0.2.3"])
+        std.sim.Env.advance_ns(1_000 * MS)
+        let began_ms = std.sim.ClockCtrl.wall_now().ns.to_u64() / MS + 50
+        let status = provide { Servers(1, 150, 10 * MS) } {
+            run_here(["--json", "--count", "150", "--interval", "10", "nfs.example"])?
+        }
+        assert status == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"second\":0,\"timestamp_ms\":$began_ms,\"endpoints\":[${object_at_3_ms("nfs.example", 100)}]}
+{\"second\":1,\"timestamp_ms\":${began_ms + 1_000},\"endpoints\":[${object_at_3_ms("nfs.example", 50)}]}
+"
+    }
+}
+
+test "a line is written when its second is complete, and not at the end of the run" {
+    // Standard output has room for two lines, and the third finds none, two seconds and some
+    // milliseconds into a run of four. So the first was not held back.
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let before = std.sys.Clock.now()
+        let prepared = asked(["--json", "--count", "400", "--interval", "10", "192.0.2.3"])?
+        let signals = watch_signals()?
+        let out = nfspulse.outbox.Outbox.held(.Out, 2)
+        let notes = nfspulse.outbox.Outbox.held(.Err, 8)
+        let (status, shutdown) = provide { Servers(1, 400, 10 * MS) } {
+            probe_and_tell(prepared, signals, mut out, mut notes, nothing_more)
+        }
+        let _ = try std.sys.Signals.close(move signals)
+
+        // The last probe of the third second is due at 2,990 ms and answered 3 ms later.
+        assert std.sys.Clock.now() - before == 50 * MS + 2_993 * MS
+        // No line may be left out, so the run is over. It failed, and its reader may still take
+        // what is there, for as long as it likes.
+        assert status == 1
+        assert shutdown == UNHURRIED
+        assert notes.take() == .Some("nfspulse: nobody has read standard output for so long that 256 MiB or 65536 lines are waiting, which is as much as is kept. No line may be left out, so the run ends here. Every line up to now is delivered as soon as it is read\n")
+        assert notes.take() == .None
+        assert (out.take() ?? "").starts_with("{\"second\":0,")
+        assert (out.take() ?? "").starts_with("{\"second\":1,")
+        assert out.take() == .None
+        notes.close()
+        out.close()
+        let _ = notes.finish()
+        let _ = out.finish()
+    }
+}
+
+/// `--json`, `options`, and twenty targets. The first answers after 80 ms and the others after 1 to
+/// 19 ms, so the first is the last to be done with a second. The endpoints go into a line in their
+/// order: none can before the first, and then there are more of them than one step takes in.
+priv fn twenty(options: Vec<str>) -> Vec<str> {
+    let arguments = ["--json"]
+    for option in options { arguments.push(option.clone()) }
+    arguments.push("192.0.2.80")
+    for last in 1..20u64 { arguments.push("192.0.2.$last") }
+    arguments
+}
+
+test "a line that takes more than one step is complete at the end of a run, and the last probe ends it" {
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let status = provide { Servers(20, 10, 100 * MS) } { run_here(twenty(["--count", "10", "--interval", "100"]))? }
+        assert status == 0
+        let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
+        assert lines.len() == 2
+        assert lines[0].split("\"null\":{\"answered\":10,").len() == 21
+        assert lines[1] == ""
+    }
+}
+
+test "a line that takes more than one step is written at the moment its second is complete" {
+    // Room for one line: the run ends at the moment the second line is offered.
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let before = std.sys.Clock.now()
+        let prepared = asked(twenty(["--count", "30", "--interval", "100"]))?
+        let signals = watch_signals()?
+        let out = nfspulse.outbox.Outbox.held(.Out, 1)
+        let notes = nfspulse.outbox.Outbox.held(.Err, 8)
+        let (status, _) = provide { Servers(20, 30, 100 * MS) } {
+            probe_and_tell(prepared, signals, mut out, mut notes, nothing_more)
+        }
+        let _ = try std.sys.Signals.close(move signals)
+        assert status == 1
+        // The first endpoint's last probe of this second is due at 1,900 ms and answered 80 ms later.
+        // The next probe of the run is due 20 ms after that, and the line does not wait for it.
+        assert std.sys.Clock.now() - before == 50 * MS + 1_980 * MS
+        notes.close()
+        out.close()
+        loop { if notes.take().is_none() { break } }
+        loop { if out.take().is_none() { break } }
+        let _ = notes.finish()
+        let _ = out.finish()
+    }
+}
+
+test "a disk that is full ends a run with JSON lines, and that is a failure" {
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let status = provide { Servers(1, 200, 10 * MS) } {
+            provide { NoSpace } { run_here(["--json", "--count", "200", "--interval", "10", "192.0.2.3"])? }
+        }
+        assert status == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == "nfspulse: cannot write to standard output: No space left on device\n"
+    }
+}
+
+test "a run with --json that is told to stop ends with the last second that was complete" {
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let at_ns = std.sys.Clock.now() + 50 * MS + 1_500 * MS + 500_000
+        let status = provide { Servers(1, 200, 10 * MS) } {
+            provide { WokenAt(at_ns) } {
+                provide { SignalAt(at_ns, .Int) } {
+                    run_here(["--json", "--interval", "10", "192.0.2.3"])?
+                }
+            }
+        }
+        assert status == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
+        // One line, and what follows its newline.
+        assert lines.len() == 2
+        assert lines[0].starts_with("{\"second\":0,")
+        assert lines[1] == ""
+    }
+}
+
+test "a lost probe holds its line back until its timeout, and the line says that it was lost" {
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let status = provide { Servers(1, 100, 10 * MS) } {
+            run_here(["--json", "--count", "100", "--interval", "10", "--timeout", "300", "192.0.2.100"])?
+        }
+        assert status == 0
+        let lines = std.sys.Stdio.Capture.stdout_text()?.split("\n")
+        assert lines.len() == 2
+        assert lines[0].contains("\"null\":{\"answered\":0,\"lost\":100,\"error_replies\":0,\"late_sends\":0,\"min_ns\":null,\"median_ns\":null,\"max_ns\":null}")
+        assert lines[0].contains("\"layers\":{\"network_ns\":1000000,\"rpc_ns\":null}")
+    }
+}
+
+test "a reader of the JSON lines that has gone ends the run, and that is no failure" {
+    provide { World } {
+        std.sim.Env.advance_ns(1_000 * MS)
+        let before = std.sys.Clock.now()
+        let status = provide { Servers(1, 400, 10 * MS) } {
+            provide { NoReader } { run_here(["--json", "--interval", "10", "192.0.2.3"])? }
+        }
+        assert status == 0
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        // The first line is the one that finds no reader, and the run ends within a turn of it.
+        let took_ns = std.sys.Clock.now() - before
+        assert took_ns >= 50 * MS + 993 * MS
+        assert took_ns <= 50 * MS + 1_003 * MS
+    }
 }

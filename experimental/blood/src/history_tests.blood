@@ -1,0 +1,353 @@
+/// Tests of `nfspulse.history`. The cases are those of the reference's `src/history.rs`, with the
+/// figures worked out by hand, and a comparison of the percentiles with a sorted list.
+namespace nfspulse.history
+
+priv const US: u64 = 1_000
+priv const MS: u64 = 1_000_000
+
+priv enum Came {
+    In { us: u64 }
+    Lost
+    Refused
+}
+
+priv fn rpc(scheduled_ms: u64, came: Came) -> nfspulse.prober.Sample {
+    nfspulse.prober.Sample {
+        slot: 0,
+        scheduled_ns: scheduled_ms * MS,
+        sent_late: false,
+        outcome: match came {
+            .In { us } => .Answered { latency_ns: us * US },
+            .Lost => .Lost,
+            .Refused => .ErrorReply { why: .Rejected { kind: .Null, why: .ProcedureUnavailable } },
+        },
+    }
+}
+
+priv fn null(mut h: History, scheduled_ms: u64, came: Came) {
+    h.record(.Null, rpc(scheduled_ms, came))
+}
+
+priv fn getattr(mut h: History, scheduled_ms: u64, came: Came) {
+    h.record(.Getattr, rpc(scheduled_ms, came))
+}
+
+priv fn handshake(mut h: History, scheduled_ms: u64, came: Came) {
+    h.record_handshake(nfspulse.handshake.Sample {
+        slot: 0,
+        scheduled_ns: scheduled_ms * MS,
+        sent_late: false,
+        outcome: match came {
+            .In { us } => .Answered { latency_ns: us * US },
+            .Lost => .Lost,
+            .Refused => .Refused,
+        },
+    })
+}
+
+priv fn band(band: Band, us: u64) -> Segment {
+    Segment { band, thickness_ns: us * US }
+}
+
+/// One second of all three probes: handshake 100, NULL 300 and GETATTR 700 microseconds.
+priv fn one_healthy_second() -> History {
+    let h = History.new(true)
+    handshake(mut h, 10, .In { us: 100 })
+    null(mut h, 20, .In { us: 300 })
+    getattr(mut h, 70, .In { us: 700 })
+    h
+}
+
+test "a percentile is the nearest rank, and always a latency that was observed" {
+    // Half of ten latencies is five, and 99 % of ten is 9.9, which only the tenth reaches.
+    assert rank_of(10, 50) == 5
+    assert rank_of(10, 99) == 10
+    assert rank_of(1, 50) == 1
+    // With two latencies the median is the lower one, and not their average.
+    assert rank_of(2, 50) == 1
+    assert rank_of(100, 99) == 99
+    assert rank_of(101, 99) == 100
+    assert rank_of(5, 0) == 1
+}
+
+test "a probe belongs to the second it was scheduled in" {
+    let h = History.new(false)
+    null(mut h, 999, .In { us: 100 })
+    null(mut h, 1000, .In { us: 500 })
+    null(mut h, 1999, .In { us: 700 })
+    assert h.column(0).height_ns() == 100 * US
+    // The median of 500 and 700 is the lower of the two.
+    assert h.column(1).height_ns() == 500 * US
+    assert h.column(2).is_blank()
+    assert second_of(0) == 0
+    assert second_of(999_999_999) == 0
+    assert second_of(1_000_000_000) == 1
+    assert second_of(61_500 * MS) == 61
+}
+
+test "a healthy second is three bands that add up to GETATTR" {
+    let column = one_healthy_second().column(0)
+    assert column.segments == [band(.Network, 100), band(.Rpc, 200), band(.Metadata, 400)]
+    assert column.height_ns() == 700 * US
+    assert !column.is_unanswered
+    assert !column.is_blank()
+}
+
+test "without an export a second has two bands" {
+    let h = History.new(false)
+    handshake(mut h, 0, .In { us: 100 })
+    null(mut h, 0, .In { us: 300 })
+    assert h.column(0) == Column { segments: [band(.Network, 100), band(.Rpc, 200)], is_unanswered: false }
+}
+
+test "the share of a layer is not guessed when the probe below or at its edge has no median" {
+    let h = History.new(true)
+    handshake(mut h, 0, .Lost)
+    null(mut h, 0, .In { us: 300 })
+    getattr(mut h, 50, .In { us: 700 })
+    // Network and RPC layer together took 300, in unknown shares.
+    assert h.column(0) == Column { segments: [band(.Unknown, 300), band(.Metadata, 400)], is_unanswered: false }
+
+    let h = History.new(true)
+    handshake(mut h, 0, .In { us: 100 })
+    null(mut h, 0, .Lost)
+    getattr(mut h, 50, .In { us: 700 })
+    // RPC layer and metadata path together took 600.
+    assert h.column(0) == Column { segments: [band(.Network, 100), band(.Unknown, 600)], is_unanswered: false }
+
+    // With neither, all of it is unknown, and the layer above is not given a name either.
+    let h = History.new(true)
+    handshake(mut h, 0, .Lost)
+    null(mut h, 0, .Lost)
+    getattr(mut h, 50, .In { us: 700 })
+    assert h.column(0).segments == [band(.Unknown, 700)]
+}
+
+test "a second with every probe lost has no bands and is not blank" {
+    let h = History.new(true)
+    handshake(mut h, 0, .Lost)
+    null(mut h, 0, .Lost)
+    getattr(mut h, 50, .Lost)
+    assert h.column(0) == Column { segments: [], is_unanswered: true }
+    assert !h.column(0).is_blank()
+    assert h.column(0).height_ns() == 0
+    // The next second has no outcomes at all, which is a different thing.
+    assert h.column(1).is_blank()
+    assert !h.column(1).is_unanswered
+}
+
+test "a dead NFS service behind a live kernel is marked, and so is one that refuses" {
+    // The kernel still completes handshakes. The second must not look like a fast one just
+    // because the handshake was quick.
+    let h = History.new(true)
+    handshake(mut h, 0, .In { us: 100 })
+    null(mut h, 0, .Lost)
+    getattr(mut h, 50, .Lost)
+    assert h.column(0) == Column { segments: [band(.Network, 100)], is_unanswered: true }
+
+    let h = History.new(true)
+    null(mut h, 0, .In { us: 300 })
+    getattr(mut h, 50, .Refused)
+    assert h.column(0) == Column { segments: [band(.Unknown, 300)], is_unanswered: true }
+
+    // In a run without an export NULL is the deepest probe.
+    let h = History.new(false)
+    handshake(mut h, 0, .In { us: 100 })
+    null(mut h, 0, .Lost)
+    assert h.column(0).is_unanswered
+}
+
+test "a second whose deepest probe has no outcome yet is not unanswered" {
+    let h = History.new(true)
+    handshake(mut h, 0, .In { us: 100 })
+    null(mut h, 0, .In { us: 300 })
+    assert !h.column(0).is_unanswered
+    assert h.column(0).height_ns() == 300 * US
+}
+
+test "medians out of order never make a negative band" {
+    let h = History.new(true)
+    handshake(mut h, 0, .In { us: 500 })
+    null(mut h, 0, .In { us: 300 })
+    getattr(mut h, 50, .In { us: 700 })
+    // The network band is held to NULL's median, and the RPC band has no thickness left.
+    assert h.column(0).segments == [band(.Network, 300), band(.Metadata, 400)]
+    assert h.column(0).height_ns() == 700 * US
+}
+
+test "the thickest band is the one that is most of the column, and the lower of two alike" {
+    let column = Column { segments: [band(.Network, 100), band(.Rpc, 400), band(.Metadata, 200)], is_unanswered: false }
+    assert column.thickest_band() == .Some(.Rpc)
+    let even = Column { segments: [band(.Network, 300), band(.Rpc, 300)], is_unanswered: false }
+    assert even.thickest_band() == .Some(.Network)
+    assert Column.blank().thickest_band() == .None
+}
+
+test "the layers of a second come from that second alone" {
+    let h = one_healthy_second()
+    handshake(mut h, 1_000, .In { us: 90 })
+    null(mut h, 1_000, .In { us: 920 })
+    getattr(mut h, 1_000, .In { us: 1_100 })
+    assert h.layers_of(1) == nfspulse.layers.Layers { network: .Some(90 * US), rpc: .Some(830 * US), metadata: .Some(180 * US) }
+    assert h.layers_of(7) == nfspulse.layers.Layers { network: .None, rpc: .None, metadata: .None }
+}
+
+test "a second keeps every latency, in ascending order, and counts what has none" {
+    let h = History.new(false)
+    null(mut h, 1_000, .In { us: 200 })
+    null(mut h, 1_100, .Lost)
+    null(mut h, 1_200, .In { us: 150 })
+    null(mut h, 1_300, .Refused)
+    null(mut h, 1_400, .Lost)
+    null(mut h, 1_500, .In { us: 900 })
+    null(mut h, 1_600, .In { us: 200 })
+    let .Some(second) = h.second(1) else { std.test.fail_msg("second 1 is not there"); return }
+    assert second.null.latencies().to_vec() == [150 * US, 200 * US, 200 * US, 900 * US]
+    assert second.null.answered() == 4
+    assert second.null.lost == 2
+    assert second.null.error_replies == 1
+    assert second.null.probes() == 7
+    assert second.null.fastest() == .Some(150 * US)
+    assert second.null.slowest() == .Some(900 * US)
+    assert second.handshake.probes() == 0
+    assert second.handshake.fastest() == .None
+    assert second.handshake.slowest() == .None
+    assert second.handshake.median() == .None
+    assert h.known(1, .Null) == 7
+    assert h.known(0, .Null) == 0
+    assert h.known(9, .Null) == 0
+}
+
+test "late sends are counted whatever became of the probe, and for handshakes too" {
+    let h = History.new(false)
+    for came in [Came.In { us: 200 }, .Lost] {
+        let sample = rpc(2_000, came)
+        sample.sent_late = true
+        h.record(.Null, sample)
+    }
+    null(mut h, 2_200, .In { us: 210 })
+    h.record_handshake(nfspulse.handshake.Sample { slot: 2, scheduled_ns: 2_300 * MS, sent_late: true, outcome: .Refused })
+    let .Some(second) = h.second(2) else { std.test.fail_msg("second 2 is not there"); return }
+    assert second.null.late_sends == 2
+    assert second.null.probes() == 3
+    assert second.handshake.late_sends == 1
+    assert second.handshake.error_replies == 1
+    assert second.handshake.lost == 0
+}
+
+test "the window has the percentiles of all its seconds together" {
+    let h = History.new(false)
+    // 100 NULL probes over ten seconds with latencies 1 to 100 ms, in no order.
+    for index in 0..100 { null(mut h, index * 100, .In { us: ((index * 37) % 100 + 1) * 1000 }) }
+    let window = h.window(0, 10)
+    assert window.median_ns == .Some(50 * MS)
+    assert window.p99_ns == .Some(99 * MS)
+    assert window.probes == 100
+    assert window.lost == 0
+    assert window.loss_percent() == .Some(0.0)
+}
+
+test "the window covers the seconds asked for and no others" {
+    let h = History.new(false)
+    null(mut h, 500, .In { us: 100 })
+    null(mut h, 1_500, .In { us: 900 })
+    null(mut h, 2_500, .Lost)
+    null(mut h, 3_500, .In { us: 5_000 })
+    assert h.window(0, 1).median_ns == .Some(100 * US)
+    assert h.window(0, 1).probes == 1
+    let three = h.window(0, 3)
+    assert three.probes == 3
+    assert three.lost == 1
+    assert three.p99_ns == .Some(900 * US)
+    let .Some(loss) = three.loss_percent() else { std.test.fail_msg("no loss"); return }
+    assert loss > 33.33 && loss < 33.34
+    // A stretch that ends before it begins, and one that lies beyond the record.
+    assert h.window(1, 0).probes == 0
+    assert h.window(1, 1).median_ns == .None
+    assert h.window(50, 110).probes == 0
+}
+
+test "the window's layers come from the medians of the window, and its counts from every kind" {
+    let window = one_healthy_second().window(0, 1)
+    assert window.median_ns == .Some(700 * US)
+    assert window.layers == nfspulse.layers.Layers { network: .Some(100 * US), rpc: .Some(200 * US), metadata: .Some(400 * US) }
+
+    let h = History.new(true)
+    handshake(mut h, 0, .Lost)
+    null(mut h, 0, .In { us: 300 })
+    getattr(mut h, 50, .Refused)
+    getattr(mut h, 150, .Lost)
+    let window = h.window(0, 1)
+    assert window.probes == 4
+    assert window.lost == 2
+    assert window.error_replies == 1
+    assert window.loss_percent() == .Some(50.0)
+    // GETATTR was never answered, so there is no latency to report.
+    assert window.median_ns == .None
+    assert window.p99_ns == .None
+
+    let empty = History.new(true).window(0, 60)
+    assert empty.median_ns == .None
+    assert empty.loss_percent() == .None
+}
+
+test "discarded seconds are gone and stay gone" {
+    let h = History.new(false)
+    null(mut h, 500, .In { us: 100 })
+    null(mut h, 1_500, .In { us: 200 })
+    h.discard_before(1)
+    // An outcome that comes late for the discarded second is not stored again.
+    null(mut h, 900, .Lost)
+    assert h.column(0).is_blank()
+    assert h.column(1).height_ns() == 200 * US
+    assert h.window(0, 2).probes == 1
+    assert h.len() == 1
+    // Discarding less than before changes nothing.
+    h.discard_before(0)
+    assert h.len() == 1
+    null(mut h, 900, .Lost)
+    assert h.len() == 1
+}
+
+test "the record can be emptied past its end and goes on from there" {
+    let h = History.new(false)
+    null(mut h, 500, .In { us: 100 })
+    h.discard_before(10)
+    assert h.len() == 0
+    null(mut h, 9_999, .In { us: 100 })
+    assert h.len() == 0
+    null(mut h, 12_000, .In { us: 300 })
+    // The seconds in between are there and empty.
+    assert h.len() == 3
+    assert h.column(10).is_blank()
+    assert h.column(12).height_ns() == 300 * US
+}
+
+test "outcomes may arrive in any order" {
+    // A lost probe is reported a timeout after it was sent, long after the answers to later ones.
+    let h = History.new(false)
+    null(mut h, 2_500, .In { us: 200 })
+    null(mut h, 500, .Lost)
+    assert h.column(0).is_unanswered
+    assert h.column(1).is_blank()
+    assert h.column(2).height_ns() == 200 * US
+}
+
+test "the percentile of a window is that of a sorted list, whatever the latencies" (seed: u64, mut random: std.Tape) {
+    let h = History.new(false)
+    let all: Vec<u64> = []
+    let seconds = 1 + random.pick(8)
+    let spread = [3u64, 1_000, 60_000_000_000][random.pick(3)]
+    for second in 0..seconds {
+        for _ in 0..random.pick(20) {
+            let latency_ns = random.pick(spread)
+            h.record(.Null, nfspulse.prober.Sample { slot: 0, scheduled_ns: second * SECOND_NS, sent_late: false, outcome: .Answered { latency_ns } })
+            all.push(latency_ns)
+        }
+    }
+    all.sort_u64()
+    for percent in [1u64, 50, 99, 100] {
+        let expected: Option<u64> = if all.len() == 0 { .None } else { .Some(all[rank_of(all.len(), percent) - 1]) }
+        assert h.percentile_of(.Null, 0, seconds, percent) == expected
+    }
+}

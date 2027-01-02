@@ -1,0 +1,120 @@
+/// Which layers of which endpoints to call slow.
+///
+/// The endpoints of a run usually belong to one cluster, so they should answer about equally
+/// fast. A layer of an endpoint is slow when it stands out from the same layer of the other
+/// endpoints, its peers:
+///
+/// * it is more than `SLOW_FACTOR` times the median of its peers, and
+/// * it is at least `SLOW_MARGIN_NS` above that median, and
+/// * both hold in each of `SLOW_SECONDS` seconds in a row.
+///
+/// The factor finds what is out of proportion. The margin keeps tiny numbers from counting: 0.04
+/// ms beside peers at 0.01 ms is four times as much and nothing to worry about. The row of seconds
+/// keeps one bad second from raising a label.
+///
+/// With fewer than `MIN_ENDPOINTS` endpoints nothing is called slow. Of two endpoints that differ,
+/// neither is the odd one out.
+///
+/// Which seconds count is up to the caller. The display gives the latest `SLOW_SECONDS` in which
+/// every probe has its outcome. The rule is the reference's (`src/slowness.rs`).
+namespace nfspulse.slowness
+
+/// A slow layer is more than this many times the median of its peers.
+pub const SLOW_FACTOR: u64 = 3
+
+/// A slow layer is at least this much above the median of its peers.
+pub const SLOW_MARGIN_NS: u64 = 100_000
+
+/// A layer is called slow once it has been slow for this many seconds in a row.
+pub const SLOW_SECONDS: u64 = 5
+
+/// The fewest endpoints a run must have for any of them to be called slow.
+pub const MIN_ENDPOINTS: u64 = 3
+
+/// The layers that stand out, in the order in which they are named.
+@derive(Copy, Eq, Show)
+pub struct Slow {
+    network: bool
+    rpc: bool
+    metadata: bool
+}
+
+pub const NOT_SLOW: Slow = Slow { network: false, rpc: false, metadata: false }
+
+pub fn Slow.any(s: Slow) -> bool {
+    s.network || s.rpc || s.metadata
+}
+
+/// For each endpoint, the layers that were slow in every one of the seconds given.
+///
+/// `recent[e][s]` has the layers of endpoint `e` in second `s`, with the same seconds for every
+/// endpoint. A layer without a value in a second is not slow in it, and is left out of the median
+/// of the peers.
+pub fn slow_layers(recent: [Vec<nfspulse.layers.Layers>]) -> Vec<Slow>
+    requires all_as_long(recent)
+{
+    let slow: Vec<Slow> = Vec.filled(recent.len(), NOT_SLOW)
+    // Without a second to judge by, "slow in every second" would hold for every layer.
+    if recent.len() < MIN_ENDPOINTS || recent[0].len() == 0 { return slow }
+    for endpoint in 0..recent.len() {
+        slow[endpoint] = Slow {
+            network: is_slow(recent, endpoint, .Network),
+            rpc: is_slow(recent, endpoint, .Rpc),
+            metadata: is_slow(recent, endpoint, .Metadata),
+        }
+    }
+    slow
+}
+
+/// Whether every endpoint has as many seconds as the first.
+pub fn all_as_long(recent: [Vec<nfspulse.layers.Layers>]) -> bool {
+    for one in recent { if one.len() != recent[0].len() { return false } }
+    true
+}
+
+/// Whether the layer stood out in every one of the seconds.
+priv fn is_slow(recent: [Vec<nfspulse.layers.Layers>], endpoint: u64, layer: nfspulse.history.Band) -> bool {
+    for second in 0..recent[endpoint].len() {
+        if !is_slow_in(recent, endpoint, second, layer) { return false }
+    }
+    true
+}
+
+priv fn is_slow_in(recent: [Vec<nfspulse.layers.Layers>], endpoint: u64, second: u64, layer: nfspulse.history.Band) -> bool {
+    let .Some(own_ns) = thickness_of(recent[endpoint][second], layer) else { return false }
+    let peers: Vec<u64> = []
+    for peer in 0..recent.len() {
+        if peer == endpoint { continue }
+        if thickness_of(recent[peer][second], layer) is .Some(ns) { peers.push(ns) }
+    }
+    // One endpoint is compared with a group. In a second in which only one peer has a value there
+    // is no group.
+    if peers.len() + 1 < MIN_ENDPOINTS { return false }
+    let median_ns = median_of_peers(move peers)
+    own_ns > median_ns * SLOW_FACTOR && own_ns >= median_ns + SLOW_MARGIN_NS
+}
+
+priv fn thickness_of(layers: nfspulse.layers.Layers, layer: nfspulse.history.Band) -> Option<u64> {
+    match layer {
+        .Network => layers.network,
+        .Rpc => layers.rpc,
+        .Metadata => layers.metadata,
+        // Latency that could not be given to a layer says nothing about any layer.
+        .Unknown => .None,
+    }
+}
+
+/// The median of what the peers measured: the middle one, or the mean of the two in the middle.
+///
+/// The median of a probe's latencies is never a mean, so that no figure shown is a latency that
+/// nobody measured. This one is not shown. It is the level an endpoint is compared with. Among
+/// three endpoints each has two peers, and the lower of the two would compare an endpoint with its
+/// fastest peer alone.
+priv fn median_of_peers(move values: Vec<u64>) -> u64
+    requires values.len() > 0
+{
+    let values = move values
+    values.sort_u64()
+    let middle = values.len() / 2
+    if values.len() % 2 == 1 { values[middle] } else { (values[middle - 1] + values[middle]) / 2 }
+}

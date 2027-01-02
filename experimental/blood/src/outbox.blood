@@ -15,8 +15,9 @@
 ///   last line has a place of its own in the queue, so the numbers a reader is told add up to
 ///   every note it was not shown.
 /// * Results are never left out. A result that finds no room is the caller's to keep or to
-///   fail for; see `Outbox.results`. In this phase the only result is the summary at the end
-///   of the run, which is offered to an empty queue.
+///   fail for; see `Outbox.results`. The summary at the end of a run is offered to an empty
+///   queue. JSON lines have a queue that is made for a reader who pauses (`FOR_LINES`), and a
+///   run whose reader lets even that fill up ends.
 ///
 /// At the end of a run the writers write what is queued. How long the program waits for them is
 /// not decided here but in `nfspulse.headless`: for as long as it takes when a run ended by
@@ -39,6 +40,24 @@ namespace nfspulse.outbox
 /// queue of a stream holds some tens of kilobytes at the most.
 pub const QUEUE_LENGTH: u64 = 256
 
+/// How much may wait for a stream.
+@derive(Copy, Eq, Show)
+pub struct Room {
+    texts: u64
+    /// The bytes of the texts together. A text that is longer than this is taken all the same when
+    /// nothing else waits.
+    bytes: u64
+}
+
+/// The room for notes and for a summary. Only the number of texts is limited.
+pub const FOR_NOTES: Room = Room { texts: QUEUE_LENGTH, bytes: 0xffff_ffff_ffff_ffff }
+
+/// The room for JSON lines: 256 MiB, in at most 65,536 lines. A line has some 400 bytes for each
+/// endpoint. So somebody who looks at the lines of one endpoint in a pager may leave it for 18
+/// hours, and with 256 endpoints for some 40 minutes. None of it is set aside before it is needed,
+/// but for two megabytes of places.
+pub const FOR_LINES: Room = Room { texts: 65_536, bytes: 0x1000_0000 }
+
 /// How long the end of the program may take once it was told to stop, or has failed: five
 /// seconds for everything that is left, both streams together.
 pub const GRACE_NS: u64 = 5_000_000_000
@@ -57,9 +76,10 @@ pub enum Stream {
 pub struct Written {
     /// Texts written in full.
     texts: u64
-    /// The first failure of a write, after which the writer wrote nothing more: it took the
-    /// remaining texts from the queue and dropped them, so that the queue never filled for a
-    /// stream that is gone.
+    /// The first failure of a write, after which the writer wrote nothing more. The writer of
+    /// standard error took the remaining texts from the queue and dropped them, so that the
+    /// queue never filled for a stream that is gone. The writer of standard output ended, which
+    /// `Outbox.is_over` shows: a run without a reader for its results has no purpose.
     failure: Option<std.sys.IoError>
     /// Texts dropped after that failure.
     dropped: u64
@@ -97,9 +117,16 @@ priv enum Carrier {
 pub struct Outbox {
     priv stream: Stream
     priv carrier: Carrier
-    /// Texts that the queue takes. It has one place more, for the line that `close` may have to
-    /// add about notes that were left out.
-    priv room: u64
+    /// What the queue takes. It has one place more, for the line that `close` may have to add
+    /// about notes that were left out.
+    priv room: Room
+    /// The lengths of the texts that were queued last, oldest first. Those that the writer has
+    /// taken since are only struck off when the next text is offered.
+    priv lengths: std.VecDeque<u64>
+    /// The sum of `lengths`.
+    priv waiting_bytes: u64
+    /// True once a text could not be queued although there was room: nobody takes any more.
+    priv gone: bool
     /// Notes left out since the last note that found room.
     priv owed: u64
     /// Notes left out in all.
@@ -127,8 +154,8 @@ pub fn CannotStart.message(c: CannotStart) -> str {
 ///
 /// A thread inherits the signals that its creator has blocked. Open the watcher for Ctrl-C
 /// before this, or the signal may be delivered to the writer, which does not watch for it.
-pub fn Outbox.open(stream: Stream) -> Outbox needs { std.sys.Threads, std.sys.Stdio } fails { CannotStart } {
-    let lines = std.sync.Channel.new<str>(QUEUE_LENGTH + 1)
+pub fn Outbox.open(stream: Stream, room: Room) -> Outbox needs { std.sys.Threads, std.sys.Stdio } fails { CannotStart } {
+    let lines = std.sync.Channel.new<str>(room.texts + 1)
     // The thread's entry can take nothing from here but its argument, so each stream has an
     // entry of its own.
     let spawned = match stream {
@@ -144,7 +171,7 @@ pub fn Outbox.open(stream: Stream) -> Outbox needs { std.sys.Threads, std.sys.St
         } } },
     }
     match move spawned {
-        .Ok(writer) => Outbox { stream, carrier: .Queued { lines: move lines, writer: move writer }, room: QUEUE_LENGTH, owed: 0, left_out: 0, failure: .None },
+        .Ok(writer) => outbox(stream, .Queued { lines: move lines, writer: move writer }, room),
         .Err(error) => {
             let std.sys.Thread.SpawnError { arg, error: cause } = move error
             std.sync.Receiver.release(move arg)
@@ -156,17 +183,34 @@ pub fn Outbox.open(stream: Stream) -> Outbox needs { std.sys.Threads, std.sys.St
 
 /// An outbox that writes in the calling thread. Only for tests that capture the output.
 pub fn Outbox.direct(stream: Stream) -> Outbox {
-    Outbox { stream, carrier: .Direct, room: 0, owed: 0, left_out: 0, failure: .None }
+    outbox(stream, .Direct, FOR_NOTES)
 }
 
-/// An outbox with a queue of `length` texts and no writer. What is queued stays there until
-/// the caller takes it out with `take`.
+priv fn outbox(stream: Stream, move carrier: Carrier, room: Room) -> Outbox {
+    Outbox { stream, carrier: move carrier, room, lengths: std.VecDeque.new<u64>(), waiting_bytes: 0, gone: false, owed: 0, left_out: 0, failure: .None }
+}
+
+/// An outbox with a queue that takes what `room` says and no writer. What is queued stays there
+/// until the caller takes it out with `take`.
 ///
 /// Only for tests. A thread cannot be simulated, so a test that wants to see what the probing
 /// thread does when the queue is full, and what it would have written, plays the writer
 /// itself.
+pub fn Outbox.held_with(stream: Stream, room: Room) -> Outbox {
+    outbox(stream, .Held { lines: std.sync.Channel.new<str>(room.texts + 1) }, room)
+}
+
+/// The same for `length` texts of any size.
 pub fn Outbox.held(stream: Stream, length: u64) -> Outbox {
-    Outbox { stream, carrier: .Held { lines: std.sync.Channel.new<str>(length + 1) }, room: length, owed: 0, left_out: 0, failure: .None }
+    Outbox.held_with(stream, Room { texts: length, bytes: FOR_NOTES.bytes })
+}
+
+/// Lets the reader of a `held` outbox go away: nothing is taken any more.
+pub fn Outbox.lose_reader(mut o: Outbox) {
+    match o.carrier {
+        .Held { lines } => lines.close(),
+        _ => {},
+    }
 }
 
 /// Takes the oldest text out of the queue of a `held` outbox, as its writer would. `None` if
@@ -192,7 +236,10 @@ priv fn write_all(queue: std.sync.Receiver<str>, stream: Stream) -> Written need
         }
         match try write(stream, text) {
             .Ok(_) => written.texts += 1,
-            .Err(cause) => written.failure = .Some(cause),
+            .Err(cause) => {
+                written.failure = .Some(cause)
+                if stream == .Out { break }
+            },
         }
         continue
     }
@@ -217,10 +264,22 @@ priv fn Outbox.offer(mut o: Outbox, text: str) -> bool needs { std.sys.Stdio } {
         .Queued { lines, .. } => .Some(lines.len()),
         .Held { lines } => .Some(lines.len()),
     }
-    if waiting is .Some(length) {
-        if length >= o.room { return false }
+    let .Some(length) = waiting else { return o.put(text) }
+    // What the writer has taken since does not wait any more.
+    while o.lengths.len() > length {
+        let .Some(bytes) = o.lengths.pop_front() else { break }
+        o.waiting_bytes -= bytes
     }
-    o.put(text)
+    if length >= o.room.texts { return false }
+    if length > 0 && o.waiting_bytes.saturating_add(text.len()) > o.room.bytes { return false }
+    if !o.put(text) {
+        // There was room, so the queue has no reader.
+        o.gone = true
+        return false
+    }
+    o.lengths.push_back(text.len())
+    o.waiting_bytes += text.len()
+    true
 }
 
 /// Puts one text into the queue, in the place that `offer` keeps free if there is no other.
@@ -267,6 +326,21 @@ priv fn left_out_sentence(count: u64) -> str {
 /// the text is still the caller's to deliver or to fail for. Results are never left out.
 pub fn Outbox.results(mut o: Outbox, text: str) -> bool needs { std.sys.Stdio } {
     o.offer(text)
+}
+
+/// Bytes that waited for the stream when the last text was offered, with that text.
+pub fn Outbox.waiting_bytes(o: Outbox) -> u64 {
+    o.waiting_bytes
+}
+
+/// True once nothing that is offered will be written any more: a write has failed, most often
+/// because the reader has gone. `finish` says why. Only for standard output, and before `close`.
+pub fn Outbox.is_over(o: Outbox) -> bool {
+    match o.carrier {
+        .Direct => o.failure.is_some(),
+        .Queued { writer, .. } => o.gone || writer.is_finished(),
+        .Held { .. } => o.gone,
+    }
 }
 
 /// Notes that were not shown so far, because the queue had no room.

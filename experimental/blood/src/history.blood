@@ -1,0 +1,470 @@
+/// The recent past of one endpoint, second by second.
+///
+/// The summary covers a whole run (`nfspulse.summary`). A JSON line and the live display are
+/// about single seconds, so they need the outcomes kept apart by the second they belong to. A
+/// `History` holds them for as long as its owner wants them.
+///
+/// Seconds are numbered from the start of the run: second `n` begins `n` seconds after it. A
+/// probe belongs to the second in which it was scheduled, and not to the one in which its
+/// outcome became known. A reply that takes three seconds is a fact about the moment the
+/// request was sent.
+///
+/// # What it holds, and what that costs
+///
+/// The latency of every answered probe is kept as it was measured, 8 bytes each, because a
+/// median is always a latency that was observed, to the nanosecond. Lost probes and error
+/// replies are only counted. The latencies of a second are kept in ascending order: each new
+/// one is put in its place, which moves at most the thousand latencies that one kind of probe
+/// can have in a second. So the extremes and the percentiles of a second are there without
+/// any further work, for a line, a graph and a frame ten times a second.
+///
+/// A percentile over many seconds is found by halving the range of values and counting how many
+/// latencies of each second lie at or below the middle (`percentile_of`). That takes the same few
+/// microseconds for sixty seconds of a thousand probes as for sixty seconds of ten. Sorting them
+/// all would take milliseconds.
+///
+/// Memory is bounded by the number of seconds the owner keeps (`discard_before`).
+///
+/// Everything here is plain computation, without a clock.
+namespace nfspulse.history
+
+/// The length of a second in the unit of every time here.
+pub const SECOND_NS: u64 = 1_000_000_000
+
+/// The seconds that the live display covers at most.
+pub const WINDOW_SECONDS: u64 = 60
+
+/// The three kinds of probe, by how far they reach into the server.
+@derive(Copy, Eq, Show)
+pub enum Probe {
+    /// A TCP handshake, which the server's kernel answers.
+    Handshake
+    /// NFS NULL, which the server's RPC layer answers.
+    Null
+    /// NFS GETATTR, which takes the metadata path. Only in a run with an export.
+    Getattr
+}
+
+pub const PROBES: [Probe; 3] = [.Handshake, .Null, .Getattr]
+
+/// The outcomes of the probes of one kind that were scheduled in one second.
+@derive(Eq, Show)
+pub struct ProbeSecond {
+    /// The latencies of the answered probes in nanoseconds, in ascending order.
+    priv latencies: Vec<u64>
+    /// Probes that were lost.
+    lost: u64
+    /// Probes that the server answered with a refusal or an error.
+    error_replies: u64
+    /// Probes, whatever became of them, that count as late sends.
+    late_sends: u64
+}
+
+priv fn ProbeSecond.new() -> ProbeSecond {
+    ProbeSecond { latencies: [], lost: 0, error_replies: 0, late_sends: 0 }
+}
+
+/// Puts a latency in its place.
+priv fn ProbeSecond.add(mut p: ProbeSecond, latency_ns: u64) {
+    let at = std.slice.partition_point(p.latencies, |one: u64| -> bool { one <= latency_ns })
+    if at == p.latencies.len() {
+        p.latencies.push(latency_ns)
+        return
+    }
+    // `at` is a position in the vector, so this does not fail.
+    let _ = try p.latencies.insert_copy(at, latency_ns)
+}
+
+/// The latencies of the answered probes, in ascending order.
+pub fn ProbeSecond.latencies(p: ProbeSecond) -> [u64] {
+    p.latencies
+}
+
+/// Probes that were answered.
+pub fn ProbeSecond.answered(p: ProbeSecond) -> u64 {
+    p.latencies.len()
+}
+
+/// Probes whose outcome is known.
+pub fn ProbeSecond.probes(p: ProbeSecond) -> u64 {
+    p.latencies.len() + p.lost + p.error_replies
+}
+
+/// The latency at `percent` percent of the answered probes, or `None` if none was answered.
+pub fn ProbeSecond.percentile(p: ProbeSecond, percent: u64) -> Option<u64> {
+    if p.latencies.len() == 0 { return .None }
+    .Some(p.latencies[rank_of(p.latencies.len(), percent) - 1])
+}
+
+pub fn ProbeSecond.median(p: ProbeSecond) -> Option<u64> {
+    p.percentile(50)
+}
+
+pub fn ProbeSecond.fastest(p: ProbeSecond) -> Option<u64> {
+    if p.latencies.len() == 0 { .None } else { .Some(p.latencies[0]) }
+}
+
+pub fn ProbeSecond.slowest(p: ProbeSecond) -> Option<u64> {
+    if p.latencies.len() == 0 { .None } else { .Some(p.latencies[p.latencies.len() - 1]) }
+}
+
+/// True if at least one probe has an outcome and none was answered.
+pub fn ProbeSecond.is_unanswered(p: ProbeSecond) -> bool {
+    p.latencies.len() == 0 && p.probes() > 0
+}
+
+/// The rank of the percentile among `count` latencies, counted from 1 at the smallest. This is
+/// the nearest-rank method, the one the summary uses: the smallest latency such that at least
+/// `percent` percent of them are no larger. Half of ten latencies is the fifth, and 99 % of ten is
+/// 9.9, which only the tenth reaches.
+priv fn rank_of(count: u64, percent: u64) -> u64
+    requires count > 0
+    requires percent <= 100
+{
+    std.num.max((count * percent + 99) / 100, 1)
+}
+
+/// Everything known about one second of one endpoint.
+@derive(Eq, Show)
+pub struct Second {
+    handshake: ProbeSecond
+    null: ProbeSecond
+    getattr: ProbeSecond
+}
+
+/// A second in which nothing has an outcome.
+pub fn Second.empty() -> Second {
+    Second { handshake: ProbeSecond.new(), null: ProbeSecond.new(), getattr: ProbeSecond.new() }
+}
+
+pub fn Second.probe(s: Second, probe: Probe) -> view ProbeSecond {
+    match probe {
+        .Handshake => s.handshake,
+        .Null => s.null,
+        .Getattr => s.getattr,
+    }
+}
+
+/// The edges between the layers in this second, from the median of each kind of probe.
+pub fn Second.boundaries(s: Second) -> nfspulse.layers.Boundaries {
+    nfspulse.layers.boundaries_of(s.handshake.median(), s.null.median(), s.getattr.median())
+}
+
+/// The layers of this second.
+pub fn Second.layers(s: Second) -> nfspulse.layers.Layers {
+    s.boundaries().layers()
+}
+
+/// What a stretch of a column stands for.
+@derive(Copy, Eq, Show)
+pub enum Band {
+    /// Time in the network.
+    Network
+    /// Time in the server's RPC layer.
+    Rpc
+    /// Time in the server's metadata path.
+    Metadata
+    /// Time that was measured and cannot be given to one layer, because the probe that would
+    /// mark the edge between two layers has no median in this second. A single lost handshake
+    /// is enough: the NULL probes still say how long network and RPC layer took together, and
+    /// not how much of it was network.
+    Unknown
+}
+
+/// The name of the band, as the legend of the display shows it.
+pub fn Band.name(b: Band) -> str {
+    match b {
+        .Network => "network",
+        .Rpc => "rpc",
+        .Metadata => "metadata",
+        .Unknown => "unknown",
+    }
+}
+
+/// The name in fewer letters, for the places that are short of room.
+pub fn Band.short_name(b: Band) -> str {
+    match b {
+        .Network => "net",
+        .Rpc => "rpc",
+        .Metadata => "meta",
+        .Unknown => "unknown",
+    }
+}
+
+/// One band of a column: what it stands for and how much latency it covers.
+@derive(Copy, Eq, Show)
+pub struct Segment {
+    band: Band
+    thickness_ns: u64
+}
+
+/// What the graph shows for one second of one endpoint.
+@derive(Eq, Show)
+pub struct Column {
+    /// The bands, from the bottom up. Empty if no probe was answered in this second.
+    segments: Vec<Segment>
+    /// True if the deepest probe of the run was sent in this second and not one of them was
+    /// answered. The height of a column is that probe's median, so the height of such a column is
+    /// not known. What the shallower probes measured is still in `segments`, and the column must
+    /// not pass for a fast second.
+    is_unanswered: bool
+}
+
+/// The column of a second about which nothing is known.
+pub fn Column.blank() -> Column {
+    Column { segments: [], is_unanswered: false }
+}
+
+/// The height of the column: the sum of its bands.
+pub fn Column.height_ns(c: Column) -> u64 {
+    let height_ns = 0
+    for segment in c.segments { height_ns += segment.thickness_ns }
+    height_ns
+}
+
+/// The band that makes up the most of the column, or `None` for a column without a latency. Of two
+/// that are equally thick it is the lower one. Where the graph has room for one band only, this
+/// is the one it shows.
+pub fn Column.thickest_band(c: Column) -> Option<Band> {
+    let thickest: Option<Segment> = .None
+    for segment in c.segments {
+        let thicker = match thickest {
+            .Some(most) => segment.thickness_ns > most.thickness_ns,
+            .None => true,
+        }
+        if thicker { thickest = .Some(segment) }
+    }
+    match thickest {
+        .Some(segment) => .Some(segment.band),
+        .None => .None,
+    }
+}
+
+/// True if nothing at all is known about the second.
+pub fn Column.is_blank(c: Column) -> bool {
+    c.segments.len() == 0 && !c.is_unanswered
+}
+
+/// The bands between the edges.
+///
+/// A band has its layer's name only if the edge below it is known too. Above an edge that is not
+/// known, the stretch up to the next known one covers two layers whose shares cannot be told
+/// apart, and becomes one `Band.Unknown`: giving it to either layer would draw a measurement that
+/// was not made. A band without thickness is left out.
+pub fn segments_between(boundaries: nfspulse.layers.Boundaries) -> Vec<Segment> {
+    let segments: Vec<Segment> = []
+    let edges: [(Band, Option<u64>); 3] = [(.Network, boundaries.network_top), (.Rpc, boundaries.rpc_top), (.Metadata, boundaries.metadata_top)]
+    // The highest edge so far, on which the next band stands. Zero is the lower edge of the
+    // network layer, and is always known.
+    let floor_ns = 0
+    let floor_is_lower_edge = true
+    for (layer, edge) in edges {
+        let .Some(top_ns) = edge else {
+            floor_is_lower_edge = false
+            continue
+        }
+        let thickness_ns = top_ns.saturating_sub(floor_ns)
+        if thickness_ns > 0 {
+            segments.push(Segment { band: if floor_is_lower_edge { layer } else { .Unknown }, thickness_ns })
+        }
+        floor_ns = top_ns
+        floor_is_lower_edge = true
+    }
+    segments
+}
+
+/// Figures about a stretch of several seconds of one endpoint.
+@derive(Copy, Eq, Show)
+pub struct Window {
+    /// Median latency of the deepest probe.
+    median_ns: Option<u64>
+    /// 99th percentile of the latency of the deepest probe.
+    p99_ns: Option<u64>
+    /// The layers, from the median of each kind of probe over the stretch.
+    layers: nfspulse.layers.Layers
+    /// Probes of any kind whose outcome is known.
+    probes: u64
+    /// Those of them that were lost.
+    lost: u64
+    /// Those of them that the server answered with an error.
+    error_replies: u64
+}
+
+/// The share of the probes that were lost, in percent, or `None` if none has an outcome yet.
+pub fn Window.loss_percent(w: Window) -> Option<f64> {
+    if w.probes == 0 { return .None }
+    .Some(w.lost.to_f64() * 100.0 / w.probes.to_f64())
+}
+
+/// The outcomes of one endpoint's probes, by the second in which they were scheduled.
+pub struct History {
+    /// Whether the run has an export. The deepest probe is then GETATTR, and NULL otherwise.
+    priv with_export: bool
+    /// The number of `seconds[0]`. What is older has been discarded, and an outcome that arrives
+    /// for it is not stored.
+    priv first: u64
+    /// The seconds from `first` on, without a gap.
+    priv seconds: Vec<Second>
+}
+
+pub fn History.new(with_export: bool) -> History {
+    History { with_export, first: 0, seconds: [] }
+}
+
+/// The probe that reaches furthest into the server in this run.
+pub fn History.deepest(h: History) -> Probe {
+    if h.with_export { .Getattr } else { .Null }
+}
+
+/// The number of the second that a moment of the run falls in.
+pub fn second_of(since_start_ns: u64) -> u64 {
+    since_start_ns / SECOND_NS
+}
+
+/// The place in `seconds` of the second with a probe scheduled at `scheduled_ns`, which is made if
+/// it is not there yet. `None` if the second has been discarded.
+priv fn History.place_for(mut h: History, scheduled_ns: u64) -> Option<u64> {
+    let number = second_of(scheduled_ns)
+    if number < h.first { return .None }
+    let at = number - h.first
+    while h.seconds.len() <= at { h.seconds.push(Second.empty()) }
+    .Some(at)
+}
+
+/// Takes in the outcome of an RPC probe.
+pub fn History.record(mut h: History, kind: nfspulse.prober.Kind, sample: nfspulse.prober.Sample) {
+    let .Some(at) = h.place_for(sample.scheduled_ns) else { return }
+    let latency: Option<u64> = match sample.outcome {
+        .Answered { latency_ns } => .Some(latency_ns),
+        _ => .None,
+    }
+    let refused = sample.outcome is .ErrorReply { .. }
+    match kind {
+        .Null => h.seconds[at].null.count(latency, refused, sample.sent_late),
+        .Getattr => h.seconds[at].getattr.count(latency, refused, sample.sent_late),
+    }
+}
+
+/// Takes in the outcome of a handshake. A refusal counts as an error reply, as in the summary.
+pub fn History.record_handshake(mut h: History, sample: nfspulse.handshake.Sample) {
+    let .Some(at) = h.place_for(sample.scheduled_ns) else { return }
+    let latency: Option<u64> = match sample.outcome {
+        .Answered { latency_ns } => .Some(latency_ns),
+        _ => .None,
+    }
+    h.seconds[at].handshake.count(latency, sample.outcome is .Refused, sample.sent_late)
+}
+
+/// Counts one outcome: a latency, a refusal, or a loss.
+priv fn ProbeSecond.count(mut p: ProbeSecond, latency: Option<u64>, refused: bool, sent_late: bool) {
+    match latency {
+        .Some(latency_ns) => p.add(latency_ns),
+        .None => if refused { p.error_replies += 1 } else { p.lost += 1 },
+    }
+    if sent_late { p.late_sends += 1 }
+}
+
+/// Everything known about a second, or `None` if it lies before or after the seconds on record.
+pub fn History.second(h: History, number: u64) -> Option<view Second> {
+    if number < h.first { return .None }
+    h.seconds.get_view(number - h.first)
+}
+
+/// How many probes of a kind have an outcome in a second.
+pub fn History.known(h: History, number: u64, probe: Probe) -> u64 {
+    match h.second(number) {
+        .Some(second) => second.probe(probe).probes(),
+        .None => 0,
+    }
+}
+
+/// Forgets every second before the one with this number.
+pub fn History.discard_before(mut h: History, number: u64) {
+    if number <= h.first { return }
+    h.seconds.drop_front(std.num.min(number - h.first, h.seconds.len()))
+    h.first = number
+}
+
+/// How many seconds are on record.
+pub fn History.len(h: History) -> u64 {
+    h.seconds.len()
+}
+
+/// The layers of a second, from the medians of that second alone. A second without outcomes has
+/// none.
+pub fn History.layers_of(h: History, number: u64) -> nfspulse.layers.Layers {
+    match h.second(number) {
+        .Some(second) => second.layers(),
+        .None => nfspulse.layers.layers_of(.None, .None, .None),
+    }
+}
+
+/// What the graph shows for a second.
+pub fn History.column(h: History, number: u64) -> Column {
+    match h.second(number) {
+        .Some(second) => Column { segments: segments_between(second.boundaries()), is_unanswered: second.probe(h.deepest()).is_unanswered() },
+        .None => Column.blank(),
+    }
+}
+
+/// The places in `seconds` of the seconds from number `from` up to, but not including, `to`.
+priv fn History.places(h: History, from: u64, to: u64) -> (u64, u64) {
+    let begin = std.num.min(from.saturating_sub(h.first), h.seconds.len())
+    let end = std.num.min(to.saturating_sub(h.first), h.seconds.len())
+    (begin, std.num.max(begin, end))
+}
+
+/// The latency at `percent` percent of the answered probes of one kind, over the seconds from
+/// number `from` up to, but not including, `to`. `None` if none was answered. It is exact: a
+/// latency that was observed.
+pub fn History.percentile_of(h: History, probe: Probe, from: u64, to: u64, percent: u64) -> Option<u64> {
+    let (begin, end) = h.places(from, to)
+    let count = 0
+    let lowest = std.u64.MAX
+    let highest = 0
+    for at in begin..end {
+        let one = h.seconds[at].probe(probe)
+        if one.fastest() is .Some(ns) { lowest = std.num.min(lowest, ns) }
+        if one.slowest() is .Some(ns) { highest = std.num.max(highest, ns) }
+        count += one.answered()
+    }
+    if count == 0 { return .None }
+    let rank = rank_of(count, percent)
+    // The result is the smallest value with at least `rank` latencies at or below it. It lies
+    // between the extremes, and each turn halves what is left of them.
+    while lowest < highest {
+        let middle = lowest + (highest - lowest) / 2
+        let below = 0
+        for at in begin..end {
+            below += std.slice.partition_point(h.seconds[at].probe(probe).latencies(), |one: u64| -> bool { one <= middle })
+        }
+        if below >= rank { highest = middle } else { lowest = middle + 1 }
+    }
+    .Some(lowest)
+}
+
+/// The figures of the seconds from number `from` up to, but not including, `to`.
+pub fn History.window(h: History, from: u64, to: u64) -> Window {
+    let (begin, end) = h.places(from, to)
+    let probes = 0
+    let lost = 0
+    let error_replies = 0
+    for at in begin..end {
+        for probe in PROBES {
+            let one = h.seconds[at].probe(probe)
+            probes += one.probes()
+            lost += one.lost
+            error_replies += one.error_replies
+        }
+    }
+    let null = h.percentile_of(.Null, from, to, 50)
+    let getattr = h.percentile_of(.Getattr, from, to, 50)
+    Window {
+        median_ns: if h.with_export { getattr } else { null },
+        p99_ns: h.percentile_of(h.deepest(), from, to, 99),
+        layers: nfspulse.layers.layers_of(h.percentile_of(.Handshake, from, to, 50), null, getattr),
+        probes,
+        lost,
+        error_replies,
+    }
+}

@@ -1,0 +1,108 @@
+/// Tests of `nfspulse.slowness`, after those of the reference's `src/slowness.rs`.
+namespace nfspulse.slowness
+
+priv const US: u64 = 1_000
+
+/// The layers of a healthy endpoint: network 90, RPC 50 and metadata 170 microseconds.
+priv const HEALTHY: nfspulse.layers.Layers = nfspulse.layers.Layers { network: .Some(90_000), rpc: .Some(50_000), metadata: .Some(170_000) }
+
+priv const RPC_SLOW: Slow = Slow { network: false, rpc: true, metadata: false }
+priv const METADATA_SLOW: Slow = Slow { network: false, rpc: false, metadata: true }
+
+priv fn with_rpc(us: u64) -> nfspulse.layers.Layers {
+    nfspulse.layers.Layers { network: HEALTHY.network, rpc: .Some(us * US), metadata: HEALTHY.metadata }
+}
+
+priv fn with_metadata(us: u64) -> nfspulse.layers.Layers {
+    nfspulse.layers.Layers { network: HEALTHY.network, rpc: HEALTHY.rpc, metadata: .Some(us * US) }
+}
+
+/// Every endpoint is healthy in every second, except that the last one is `odd` in `seconds`.
+priv fn recent(endpoints: u64, odd: nfspulse.layers.Layers, seconds: [u64]) -> Vec<Vec<nfspulse.layers.Layers>> {
+    let all: Vec<Vec<nfspulse.layers.Layers>> = []
+    for _ in 0..endpoints { all.push(Vec.filled(SLOW_SECONDS, HEALTHY)) }
+    for second in seconds { all[endpoints - 1][second] = odd }
+    all
+}
+
+priv const EVERY_SECOND: [u64; 5] = [0, 1, 2, 3, 4]
+
+test "the level of the peers is the middle value, or the mean of the middle two" {
+    assert median_of_peers([7]) == 7
+    assert median_of_peers([30, 10]) == 20
+    assert median_of_peers([30, 10, 500]) == 30
+    assert median_of_peers([40, 10, 500, 20]) == 30
+}
+
+test "a layer far above its peers for five seconds is slow, and no other" {
+    assert slow_layers(recent(3, with_rpc(830), EVERY_SECOND)) == [NOT_SLOW, NOT_SLOW, RPC_SLOW]
+    assert RPC_SLOW.any()
+    assert !NOT_SLOW.any()
+}
+
+test "with two peers an endpoint is compared with both of them" {
+    // RPC layers of 50, 300 and 830. Beside the faster of its peers alone, the endpoint at 300
+    // would be slow as well. Beside the mean of 50 and 830 it is not.
+    let seconds = recent(3, with_rpc(830), EVERY_SECOND)
+    for second in EVERY_SECOND { seconds[1][second] = with_rpc(300) }
+    assert slow_layers(seconds) == [NOT_SLOW, NOT_SLOW, RPC_SLOW]
+}
+
+test "four seconds are not enough, and a normal one in the middle breaks the row" {
+    assert slow_layers(recent(3, with_rpc(830), [1, 2, 3, 4])) == [NOT_SLOW, NOT_SLOW, NOT_SLOW]
+    assert slow_layers(recent(3, with_rpc(830), [0, 1, 2, 3])) == [NOT_SLOW, NOT_SLOW, NOT_SLOW]
+    assert slow_layers(recent(3, with_rpc(830), [0, 1, 3, 4])) == [NOT_SLOW, NOT_SLOW, NOT_SLOW]
+}
+
+test "exactly three times the peers is not more than three times" {
+    assert slow_layers(recent(3, with_metadata(510), EVERY_SECOND))[2] == NOT_SLOW
+    assert slow_layers(recent(3, with_metadata(511), EVERY_SECOND))[2] == METADATA_SLOW
+}
+
+test "a small layer must also be a tenth of a millisecond above its peers" {
+    // Peers at 0.02 ms. 0.11 ms is more than five times that, and only 0.09 ms above it.
+    for (us, expected) in [(110u64, NOT_SLOW), (119, NOT_SLOW), (120, RPC_SLOW)] {
+        let all: Vec<Vec<nfspulse.layers.Layers>> = []
+        for _ in 0..2 { all.push(Vec.filled(SLOW_SECONDS, with_rpc(20))) }
+        all.push(Vec.filled(SLOW_SECONDS, with_rpc(us)))
+        assert slow_layers(all)[2] == expected
+    }
+}
+
+test "two endpoints are too few to call either slow" {
+    assert slow_layers(recent(2, with_rpc(830), EVERY_SECOND)) == [NOT_SLOW, NOT_SLOW]
+}
+
+test "several layers of one endpoint can be slow at once" {
+    let both = nfspulse.layers.Layers { network: .Some(900 * US), rpc: .Some(830 * US), metadata: HEALTHY.metadata }
+    assert slow_layers(recent(4, both, EVERY_SECOND))[3] == Slow { network: true, rpc: true, metadata: false }
+}
+
+test "the level of the peers is not moved by one other slow endpoint" {
+    let seconds = recent(5, with_rpc(830), EVERY_SECOND)
+    for second in EVERY_SECOND { seconds[0][second] = with_rpc(700) }
+    assert slow_layers(seconds) == [RPC_SLOW, NOT_SLOW, NOT_SLOW, NOT_SLOW, RPC_SLOW]
+}
+
+test "a layer without a value is neither slow nor a peer" {
+    let unknown = nfspulse.layers.Layers { network: HEALTHY.network, rpc: .None, metadata: HEALTHY.metadata }
+    // The third endpoint's RPC layer is unknown in one second, so its row is broken.
+    let seconds = recent(3, with_rpc(830), EVERY_SECOND)
+    seconds[2][2] = unknown
+    assert slow_layers(seconds)[2] == NOT_SLOW
+    // One peer has no value in one second. That leaves a single peer, which is no group.
+    let seconds = recent(3, with_rpc(830), EVERY_SECOND)
+    seconds[0][2] = unknown
+    assert slow_layers(seconds)[2] == NOT_SLOW
+    // With four endpoints two peers are left.
+    let seconds = recent(4, with_rpc(830), EVERY_SECOND)
+    seconds[0][2] = unknown
+    assert slow_layers(seconds)[3] == RPC_SLOW
+}
+
+test "without seconds or endpoints nothing is slow" {
+    let nobody: Vec<Vec<nfspulse.layers.Layers>> = []
+    assert slow_layers(nobody).len() == 0
+    let no_seconds: Vec<Vec<nfspulse.layers.Layers>> = [[], [], []]
+    assert slow_layers(no_seconds) == [NOT_SLOW, NOT_SLOW, NOT_SLOW]
+}

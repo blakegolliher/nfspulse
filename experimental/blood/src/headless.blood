@@ -79,18 +79,15 @@ pub const OTHER_DESCRIPTORS: u64 = 16
 /// Something the reference does that this build does not do yet.
 @derive(Eq, Show)
 pub enum NotYet {
-    /// `--json`.
-    Json
     /// A run without `--count` whose output is a terminal, which shows the terminal UI.
     TerminalUi
 }
 
 pub fn NotYet.message(n: NotYet) -> str {
     let what = match n {
-        .Json => "--json comes with phase B3",
         .TerminalUi => "the terminal UI comes with phase C; give --count N to print a summary after N probes, or send the output to a file or a pipe to probe until Ctrl-C",
     }
-    "this experimental Blood build is at phase B1 on its way to a beta: $what"
+    "this experimental Blood build is at phase B3 on its way to a beta: $what"
 }
 
 /// Why a run ended without a summary.
@@ -205,6 +202,8 @@ pub struct Request {
     mount_port: Option<u16>
     /// The kind of local port that NFS and MOUNT requests leave from.
     source_port: nfspulse.connection.SourcePort
+    /// Whether standard output gets a JSON line for each second, in the place of a summary.
+    json: bool
 }
 
 /// How many timetables share an endpoint's RPC connection: NULL's, and GETATTR's with an export.
@@ -226,8 +225,7 @@ pub fn Request.export_as(r: Request, credential: nfspulse.rpc.Credential) -> Opt
 /// Picks out what this build can carry out, or says what it cannot. `to_terminal` says whether
 /// standard output is a terminal: a run without `--count` shows the terminal UI there.
 pub fn request_of(options: nfspulse.options.Options, to_terminal: bool) -> Request fails { NotYet } {
-    if options.json { fail NotYet.Json }
-    if options.count.is_none() && to_terminal { fail NotYet.TerminalUi }
+    if options.count.is_none() && to_terminal && !options.json { fail NotYet.TerminalUi }
     Request {
         targets: options.targets.clone(),
         port: options.port,
@@ -237,6 +235,7 @@ pub fn request_of(options: nfspulse.options.Options, to_terminal: bool) -> Reque
         export: options.export.clone(),
         mount_port: options.mount_port,
         source_port: if options.reserved_port { .Reserved } else { .Ephemeral },
+        json: options.json,
     }
 }
 
@@ -246,8 +245,18 @@ pub struct Endpoint {
     /// The target with its address, or the address alone, as it was typed, if the user typed an
     /// address.
     label: str
+    /// The target as it was given.
+    target: str
     /// Where the NFS service is.
     address: std.sys.SocketAddr
+}
+
+/// The address alone as text.
+pub fn Endpoint.ip_text(e: Endpoint) -> str {
+    match e.address {
+        .V4 { ip, .. } => ip.text(),
+        .V6 { ip, .. } => ip.text(),
+    }
 }
 
 /// The address and port as text: `192.0.2.7:2049`, or `[2001:db8::7]:2049`.
@@ -314,7 +323,7 @@ pub fn resolve(targets: [str], port: u16) -> Vec<Endpoint> needs { std.sys.Dns }
             }
             if known { continue }
             let label = if typed { target.clone() } else { "$target (${ip.text()})" }
-            endpoints.push(Endpoint { label, address })
+            endpoints.push(Endpoint { label, target: target.clone(), address })
         }
     }
     endpoints
@@ -398,12 +407,18 @@ priv fn Kept.record(mut k: Kept, kind: nfspulse.prober.Kind, sample: nfspulse.pr
 
 /// Takes in what the reactor reported: counts every sample under its endpoint and shows a
 /// sentence for what happened to a connection, on standard error under the endpoint's label.
-/// `events` is empty afterwards.
-priv fn take_in(mut kept: Vec<Kept>, mut events: Vec<nfspulse.endpoint.Event>, running: bool, mut notes: nfspulse.outbox.Outbox) needs { std.sys.Stdio } {
+/// The samples also go into `log`. `events` is empty afterwards.
+priv fn take_in(mut kept: Vec<Kept>, mut log: nfspulse.second_log.SecondLog, mut events: Vec<nfspulse.endpoint.Event>, running: bool, mut notes: nfspulse.outbox.Outbox) needs { std.sys.Stdio } {
     for event in events {
         match event.what {
-            .Probe { kind, sample, .. } => kept[event.endpoint].record(kind, sample),
-            .Handshake { sample } => kept[event.endpoint].handshake.record_handshake(sample),
+            .Probe { kind, sample, .. } => {
+                kept[event.endpoint].record(kind, sample)
+                log.record(event.endpoint, kind, sample)
+            },
+            .Handshake { sample } => {
+                kept[event.endpoint].handshake.record_handshake(sample)
+                log.record_handshake(event.endpoint, sample)
+            },
             _ => {},
         }
         let .Some(text) = sentence(event.what, kept[event.endpoint].address, running) else { continue }
@@ -485,6 +500,12 @@ pub enum Stop {
     /// The descriptor that signals arrive on could not be read. The run could no longer be
     /// told to stop, so it stops.
     Deaf { cause: std.sys.IoError }
+    /// Standard output cannot be written any more. For a run that writes JSON lines that is most
+    /// often an ordinary end: the reader has seen enough and is gone, as `head` is.
+    ReaderGone
+    /// Nobody read the JSON lines for so long that the room for them is full
+    /// (`nfspulse.outbox.FOR_LINES`). A line may not be left out, so there can be no more of them.
+    Unread
 }
 
 /// What a run came to, and what the reactor counted on the way. The counts are for the
@@ -592,8 +613,8 @@ priv fn check_mount_port(request: Request, endpoints: [Endpoint], events: [nfspu
 /// happen, each under the endpoint's label.
 ///
 /// `export` is what the request's export comes to with this process's identity
-/// (`Request.export_as`).
-pub fn carry_out(request: Request, export: Option<nfspulse.root_handle.Export>, endpoints: [Endpoint], signals: std.sys.SignalWatcher, mut notes: nfspulse.outbox.Outbox) -> Outcome
+/// (`Request.export_as`). With `request.json` the lines go to `out` as their seconds are complete.
+pub fn carry_out(request: Request, export: Option<nfspulse.root_handle.Export>, endpoints: [Endpoint], signals: std.sys.SignalWatcher, mut out: nfspulse.outbox.Outbox, mut notes: nfspulse.outbox.Outbox) -> Outcome
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals, nfspulse.sockopt.UserTimeout }
     fails { Failure }
     requires endpoints.len() > 0
@@ -601,8 +622,9 @@ pub fn carry_out(request: Request, export: Option<nfspulse.root_handle.Export>, 
     let interval_ns = request.interval_ms * 1_000_000
     let timeout_ns = request.timeout_ms * 1_000_000
 
-    // The wall clock and the process give the XIDs a start that differs from run to run. They
-    // are read here, once, and nowhere below.
+    // The wall clock and the process give the XIDs a start that differs from run to run. The
+    // wall clock is read once more, for the time on the JSON lines, and nothing is measured with
+    // it.
     let seed = nfspulse.rpc.seed_from(std.sys.Clock.wall(), std.sys.Process.pid())
     let reactor = nfspulse.reactor.Reactor.open() catch { failure => fail Failure.Engine { failure } }
     defer reactor.close()
@@ -647,30 +669,49 @@ pub fn carry_out(request: Request, export: Option<nfspulse.root_handle.Export>, 
     }
     if hopeless(endpoints, events) is .Some(failure) { fail failure }
     check_mount_port(request, endpoints, events)?
-    take_in(mut kept, mut events, false, mut notes)
-
+    let began = std.sys.Clock.wall()
     let start_ns = std.sys.Clock.now() + START_DELAY_NS
+    let logged: Vec<nfspulse.second_log.Logged> = []
     for position in 0..endpoints.len() {
-        reactor.begin(position, nfspulse.schedule.Timetable {
+        let nulls = nfspulse.schedule.Timetable {
             first_offset_ns: nfspulse.schedule.stagger(position, endpoints.len(), interval_ns),
             interval_ns,
             limit: request.count,
-        }, start_ns)
-        reactor.begin_handshakes(position, nfspulse.schedule.Timetable {
+        }
+        let handshakes = nfspulse.schedule.Timetable {
             first_offset_ns: nfspulse.schedule.stagger_handshake(position, endpoints.len(), interval_ns),
             interval_ns: nfspulse.handshake.INTERVAL_NS,
             limit: match request.count {
                 .Some(count) => .Some(nfspulse.handshake.count_for(interval_ns, count)),
                 .None => .None,
             },
-        }, start_ns)
+        }
+        reactor.begin(position, nulls, start_ns)
+        reactor.begin_handshakes(position, handshakes, start_ns)
+        if request.json {
+            logged.push(nfspulse.second_log.Logged {
+                target: endpoints[position].target.clone(),
+                address: endpoints[position].ip_text(),
+                handshakes,
+                nulls,
+                // The endpoint makes the same timetable of the one it was given.
+                getattrs: if export.is_some() { .Some(nulls.half_an_interval_later()) } else { .None },
+            })
+        }
     }
+    let log = nfspulse.second_log.SecondLog.new(move logged, std.time.Timestamp { ns: began.ns + START_DELAY_NS.to_i64() })
+    take_in(mut kept, mut log, mut events, false, mut notes)
     let stop = loop {
         if reactor.is_finished() { break Stop.Finished }
         let turned = try reactor.turn(mut events)
         // What the turn reported before it failed is counted all the same.
-        take_in(mut kept, mut events, true, mut notes)
+        take_in(mut kept, mut log, mut events, true, mut notes)
         if turned is .Err(failure) { break Stop.Engine { failure } }
+        match offer_lines(mut log, mut out, 1) {
+            .UpToDate => {},
+            .Behind => reactor.do_not_sleep(),
+            .Over { stop } => break stop,
+        }
         match try signal_waiting(mut reactor, signals, polled) {
             .Ok(waiting) => if waiting is .Some(signal) { break Stop.Signal { signal } },
             .Err(cause) => break Stop.Deaf { cause },
@@ -679,6 +720,16 @@ pub fn carry_out(request: Request, export: Option<nfspulse.root_handle.Export>, 
     }
 
     let ended_ns = std.sys.Clock.now()
+    // However the run ended, the seconds that are complete have their lines. There is no probe
+    // left that this could delay.
+    let stop = match stop {
+        .ReaderGone => stop,
+        .Unread => stop,
+        _ => match offer_lines(mut log, mut out, std.u64.MAX) {
+            .Over { stop: for_want_of_a_reader } => if stop == .Finished { for_want_of_a_reader } else { stop },
+            _ => stop,
+        },
+    }
 
     let outcome = Outcome { request: request.clone(), stop, ended_ns, parts: [], stats: reactor.stats(), lateness: reactor.lateness(), counters: [], handshakes: [], most_in_flight: [], most_seats: [], statistics_bytes: reactor.lateness_bytes() }
     for position in 0..endpoints.len() {
@@ -694,6 +745,36 @@ pub fn carry_out(request: Request, export: Option<nfspulse.root_handle.Export>, 
         outcome.parts.push(nfspulse.summary.Part { label, handshake, null, getattr })
     }
     outcome
+}
+
+/// How far the JSON lines have come.
+@derive(Eq, Show)
+priv enum Lines {
+    /// Every second that is complete has its line.
+    UpToDate
+    /// There is more to do for them at once.
+    Behind
+    /// There can be no more of them.
+    Over { stop: Stop }
+}
+
+/// Goes on with the JSON lines, by at most `steps` steps, and offers those that are ready to
+/// `out`. A run without JSON lines has an empty log, which has nothing to do.
+priv fn offer_lines(mut log: nfspulse.second_log.SecondLog, mut out: nfspulse.outbox.Outbox, steps: u64) -> Lines
+    needs { std.sys.Stdio }
+{
+    if log.is_off() { return .UpToDate }
+    if out.is_over() { return .Over { stop: .ReaderGone } }
+    for _ in 0..steps {
+        match log.step() {
+            .Waiting => return .UpToDate,
+            .More => {},
+            .Line { text } => if !out.results(text) {
+                return .Over { stop: if out.is_over() { .ReaderGone } else { .Unread } }
+            },
+        }
+    }
+    .Behind
 }
 
 /// What to probe, and how.
@@ -810,7 +891,7 @@ priv fn probe_and_tell(prepared: Prepared, signals: std.sys.SignalWatcher, mut o
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Signals, nfspulse.sockopt.UserTimeout }
 {
     let shutdown = UNHURRIED
-    let carried = try carry_out(prepared.request, prepared.export, prepared.endpoints, signals, mut notes)
+    let carried = try carry_out(prepared.request, prepared.export, prepared.endpoints, signals, mut out, mut notes)
     let outcome = match move carried {
         .Ok(outcome) => outcome,
         .Err(failure) => {
@@ -833,7 +914,11 @@ priv fn probe_and_tell(prepared: Prepared, signals: std.sys.SignalWatcher, mut o
         .Engine { failure } => {
             shutdown.hurry(outcome.ended_ns)
             notes.note("nfspulse: ${failure.message()}")
-            notes.note("nfspulse: the run ended early. The summary covers the probes that had an outcome until then; the others were not measured and are not counted as lost")
+            notes.note(if prepared.request.json {
+                "nfspulse: the run ended early. The JSON lines end with the last second in which every probe had its outcome"
+            } else {
+                "nfspulse: the run ended early. The summary covers the probes that had an outcome until then; the others were not measured and are not counted as lost"
+            })
             STATUS_ENGINE_FAILED
         },
         .Deaf { cause } => {
@@ -842,6 +927,16 @@ priv fn probe_and_tell(prepared: Prepared, signals: std.sys.SignalWatcher, mut o
             notes.note("nfspulse: cannot read the signals that would stop the run: ${cause.kind.message()}; the run ends here")
             STATUS_ENGINE_FAILED
         },
+        // Whether that is an ordinary end depends on the reason, which `end_output` learns.
+        .ReaderGone => STATUS_OK,
+        .Unread => {
+            notes.note("nfspulse: nobody has read standard output for so long that ${nfspulse.outbox.FOR_LINES.bytes / 0x10_0000} MiB or ${nfspulse.outbox.FOR_LINES.texts} lines are waiting, which is as much as is kept. No line may be left out, so the run ends here. Every line up to now is delivered as soon as it is read")
+            STATUS_FAILED
+        },
+    }
+    if prepared.request.json {
+        if epilogue(outcome) is .Some(line) { notes.note(line) }
+        return (status, shutdown)
     }
     let text = nfspulse.summary.render(outcome.request.interval_ms, outcome.request.timeout_ms, outcome.parts)
     if epilogue(outcome) is .Some(line) { notes.note(line) }
@@ -859,11 +954,18 @@ priv fn unless_failed(status: u8, other: u8) -> u8 {
     if status == STATUS_OK { other } else { status }
 }
 
+/// What standard output gets.
+@derive(Copy, Eq, Show)
+priv enum Results {
+    Summary
+    JsonLines
+}
+
 /// Ends the two output streams as `shutdown` says, and returns the exit status: `status`,
 /// unless the summary did not get out, the signals could not be read, or a second signal
 /// arrived. A writer that is stuck in a write when its time is up is left there, and the
 /// process ends without it.
-priv fn end_output(move out: nfspulse.outbox.Outbox, move notes: nfspulse.outbox.Outbox, signals: std.sys.SignalWatcher, status: u8, shutdown: Shutdown) -> u8
+priv fn end_output(move out: nfspulse.outbox.Outbox, move notes: nfspulse.outbox.Outbox, signals: std.sys.SignalWatcher, status: u8, shutdown: Shutdown, results: Results) -> u8
     needs { std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Process }
 {
     let final = status
@@ -873,7 +975,11 @@ priv fn end_output(move out: nfspulse.outbox.Outbox, move notes: nfspulse.outbox
         match wait_for(out, signals, mut shutdown, TELL_NS) {
             .Done => break true,
             .TimeUp => {
-                notes.note("nfspulse: standard output did not take the whole summary within the ${nfspulse.outbox.GRACE_NS / 1_000_000_000} s that the end of the program may take, so it was not delivered in full")
+                let seconds = nfspulse.outbox.GRACE_NS / 1_000_000_000
+                notes.note(match results {
+                    .Summary => "nfspulse: standard output did not take the whole summary within the $seconds s that the end of the program may take, so it was not delivered in full",
+                    .JsonLines => "nfspulse: standard output did not take every line within the $seconds s that the end of the program may take, so the last ones were not delivered",
+                })
                 final = unless_failed(final, STATUS_FAILED)
                 break false
             },
@@ -898,8 +1004,18 @@ priv fn end_output(move out: nfspulse.outbox.Outbox, move notes: nfspulse.outbox
     }
     let told = out.finish()
     if told.end is .Failed { cause, .. } {
-        notes.note("nfspulse: cannot write the summary: ${cause.kind.message()}")
-        final = unless_failed(final, STATUS_FAILED)
+        match results {
+            .Summary => {
+                notes.note("nfspulse: cannot write the summary: ${cause.kind.message()}")
+                final = unless_failed(final, STATUS_FAILED)
+            },
+            // The reader of the lines has gone away, as `head` does when it has seen enough. That
+            // is an ordinary way for such a run to end.
+            .JsonLines => if cause.kind != .BrokenPipe {
+                notes.note("nfspulse: cannot write to standard output: ${cause.kind.message()}")
+                final = unless_failed(final, STATUS_FAILED)
+            },
+        }
     }
     notes.close()
     end_notes(move notes, signals, final, shutdown)
@@ -968,12 +1084,17 @@ pub fn run_and(options: nfspulse.options.Options, epilogue: Outcome -> Option<st
             return STATUS_FAILED
         },
     }
-    let status = match try nfspulse.outbox.Outbox.open(.Err) {
+    let results: Results = if prepared.request.json { .JsonLines } else { .Summary }
+    let room = match results {
+        .Summary => nfspulse.outbox.FOR_NOTES,
+        .JsonLines => nfspulse.outbox.FOR_LINES,
+    }
+    let status = match try nfspulse.outbox.Outbox.open(.Err, nfspulse.outbox.FOR_NOTES) {
         .Err(why) => {
             std.sys.Stdio.eprintln("nfspulse: ${why.message()}")
             STATUS_FAILED
         },
-        .Ok(notes) => match try nfspulse.outbox.Outbox.open(.Out) {
+        .Ok(notes) => match try nfspulse.outbox.Outbox.open(.Out, room) {
             .Err(why) => {
                 notes.note("nfspulse: ${why.message()}")
                 notes.close()
@@ -981,7 +1102,7 @@ pub fn run_and(options: nfspulse.options.Options, epilogue: Outcome -> Option<st
             },
             .Ok(out) => {
                 let (status, shutdown) = probe_and_tell(prepared, signals, mut out, mut notes, epilogue)
-                end_output(move out, move notes, signals, status, shutdown)
+                end_output(move out, move notes, signals, status, shutdown, results)
             },
         },
     }

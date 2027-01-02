@@ -58,7 +58,7 @@ Every major choice of the reference falls into one of five classes:
 | Reconnecting after 250 ms, doubling to 5 s | Contract | Kept (`endpoint.blood`) |
 | Handshake probe: once a second, a new connection, `connect()` timed, capped at 900 ms | Contract | Kept (`handshake.blood`); see [decisions/0017](decisions/0017-handshake-probe.md) |
 | Layers as differences of medians, clamped at zero, never invented | Contract | Kept (`layers.blood`) |
-| Summary layout, JSON schema, completeness rule of a JSON second | Contract | Layout of the summary: kept. JSON: phase B3 |
+| Summary layout, JSON schema, completeness rule of a JSON second | Contract | Kept (`summary.blood`, `second_log.blood`) |
 | Percentiles of the summary from a histogram with 3 significant digits | Contract (the numbers), History (the means) | Kept, to the nanosecond (`histogram.blood`); see [decisions/0018](decisions/0018-continuous-runs.md) |
 | Without `--count` and without a terminal: probe until SIGINT, SIGTERM or SIGHUP, then the summary | Contract | Kept (`headless.blood`) |
 | Terminal UI: panels, keys, colours | Contract | Phase C |
@@ -349,21 +349,25 @@ The texts are the reference's, compared by the generated vectors
 | The tests themselves | Planted defects, each of which a test must catch by failing | `scripts/mutation-check.py` |
 | The comparison's timing checks | 13 made-up series of arrival times with known defects, each of which must be judged as it should be | `scripts/compare-probe.py --self-test` |
 
+### Statistics over time, and JSON lines
+
+`history.blood` keeps what was measured second by second: for each kind of probe the latencies of
+a second in order, so that its median is there without sorting, and how many were lost or refused.
+A second is thrown away when nobody needs it any more.
+
+`second_log.blood` makes the lines of `--json` from it, in the probing thread. After every turn of
+the reactor it adds at most 16 endpoints to the line that is being made, each as soon as its own
+second is complete, and the reactor does not sleep while there is more to add. The object is
+written by the derive of `std.json`. The lines go through the queue of standard output to its
+writer thread, which has room for 256 MiB of them; a run whose lines nobody reads for longer than
+that ends and says so ([decisions/0023](decisions/0023-json-lines.md)).
+
+`slowness.blood` compares the layers of the endpoints with each other. Only the display uses it.
+
 ## 3. Proposed for the phases ahead
 
 None of this is built. Each item is a question that its phase answers with a decision record
 and an experiment. The phases are in [milestones.md](milestones.md).
-
-### Phases B2 and B3: statistics and output
-
-`std.json`'s derive writes the reference's line byte for byte, including the key that is
-absent without an export and `null` with one (shown in `experiments/json_tests.blood`). The
-histogram is here since phase A2. What is missing is statistics over time: the windows and the
-history of the display, and the second-by-second figures of JSON.
-
-A JSON line is a result and may not be left out. The output queue refuses a result it has no
-room for, and phase B3 has to decide what a run does then
-([decisions/0015](decisions/0015-output-isolation.md)).
 
 ### Phase C: the terminal UI
 

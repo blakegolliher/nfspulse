@@ -30,6 +30,8 @@ pub fn stop_word(stop: nfspulse.headless.Stop) -> str {
         .Signal { .. } => "signal",
         .Engine { .. } => "engine",
         .Deaf { .. } => "deaf",
+        .ReaderGone => "reader-gone",
+        .Unread => "unread",
     }
 }
 

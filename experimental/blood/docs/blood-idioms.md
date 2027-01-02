@@ -607,6 +607,13 @@ Each of these cost a failed build or a failed test.
 - There are no type aliases, and `u64` has no methods `min`, `max` and `clamp`: `std.num` has them as
   functions. `f64` has the methods.
 
+**Written for the JSON lines (phases B2 and B3)**
+
+- `std.sys.Stdio.BrokenPipe`, the layer for a reader that has gone, breaks standard output only.
+  Standard error goes on.
+- A property test says the most where two ways to one result exist: the percentile of a window is
+  compared with that of a sorted list, whatever the latencies.
+
 ## Part 3: what we chose not to use
 
 - **A service of our own for events or samples.** One caller and one consumer do not need an

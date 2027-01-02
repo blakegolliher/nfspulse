@@ -194,7 +194,7 @@ priv fn the_writer_has_ended(ended: bool) requires ended {}
 
 test "a system that starts no thread is a failure with its reason, and leaves nothing behind" {
     provide { std.sys.Threads.Denied, std.sys.Stdio.Null } {
-        let opened = try Outbox.open(.Out)
+        let opened = try Outbox.open(.Out, FOR_NOTES)
         match move opened {
             .Ok(out) => {
                 out.close()
@@ -211,7 +211,7 @@ test "a system that starts no thread is a failure with its reason, and leaves no
 
 test "the writer thread takes everything that is queued, and ends when the stream does" {
     provide { std.sys.Threads.Live, std.sys.Stdio.Null, std.sys.Clock.Live } {
-        let opened = try Outbox.open(.Err)
+        let opened = try Outbox.open(.Err, FOR_NOTES)
         match move opened {
             .Err(_) => assert false,
             .Ok(notes) => {
@@ -230,15 +230,90 @@ test "the writer thread takes everything that is queued, and ends when the strea
     }
 }
 
-test "a writer whose stream has gone says so after its first write, and takes the rest out of the queue" {
-    provide { std.sys.Threads.Live, std.sys.Stdio.BrokenPipe, std.sys.Clock.Live } {
-        let opened = try Outbox.open(.Out)
+/// A standard error that fails every write. The library's `Stdio.BrokenPipe` does that for standard
+/// output only.
+priv layer BrokenNotes: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io_of(std.os.EPIPE, "<stderr>") }
+    ..
+}
+
+test "the writer of notes whose stream has gone says so after its first write, and takes the rest out of the queue" {
+    provide { std.sys.Threads.Live, std.sys.Stdio.Null, BrokenNotes, std.sys.Clock.Live } {
+        let opened = try Outbox.open(.Err, FOR_NOTES)
         match move opened {
             .Err(_) => assert false,
             .Ok(out) => {
-                for number in 0..50u64 { assert out.results("table $number\n") }
+                for number in 0..50u64 { out.note("note $number") }
+                assert out.notes_left_out() == 0
                 out.close()
                 the_writer_has_ended(ends_by_itself(out))
+                let report = out.finish()
+                assert failed_after(report) == .Some(0)
+            },
+        }
+    }
+}
+
+test "a queue is full when its bytes are, and has room again when the reader has taken some" {
+    provide { std.sys.Stdio.Null } {
+        let out = Outbox.held_with(.Out, Room { texts: 100, bytes: 10 })
+        assert out.results("1234")
+        assert out.results("567890")
+        assert out.waiting_bytes() == 10
+        assert !out.results("x")
+        assert out.take() == .Some("1234")
+        assert !out.results("12345")
+        assert out.results("abcd")
+        assert out.waiting_bytes() == 10
+        assert all_of(mut out) == ["567890", "abcd"]
+        // A text that is longer than all the room is taken when nothing else waits.
+        assert out.results("longer than ten bytes")
+        assert !out.results("x")
+        assert all_of(mut out) == ["longer than ten bytes"]
+        assert out.results("x")
+        out.close()
+        let _ = out.finish()
+    }
+}
+
+test "a queue without a reader says that it is over, and a full one does not" {
+    provide { std.sys.Stdio.Null } {
+        let out = Outbox.held(.Out, 1)
+        assert out.results("a line\n")
+        assert !out.results("another\n")
+        assert !out.is_over()
+        assert out.take() == .Some("a line\n")
+        out.lose_reader()
+        // The next text is the one that finds out.
+        assert !out.is_over()
+        assert !out.results("another\n")
+        assert out.is_over()
+        out.close()
+        let _ = out.finish()
+    }
+}
+
+/// True once the stream is over, or false after five seconds of waiting for it.
+priv fn is_over_by_itself(o: Outbox) -> bool needs { std.sys.Clock } {
+    for _ in 0..5_000u64 {
+        if o.is_over() { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "the writer of standard output ends at its first failure, and standard output is over then" {
+    provide { std.sys.Threads.Live, std.sys.Stdio.BrokenPipe, std.sys.Clock.Live } {
+        let opened = try Outbox.open(.Out, FOR_LINES)
+        match move opened {
+            .Err(_) => assert false,
+            .Ok(out) => {
+                assert !out.is_over()
+                assert out.results("a line\n")
+                the_writer_has_ended(is_over_by_itself(out))
+                // What is offered now is refused or dropped, and nobody is told that it was written.
+                let _ = out.results("another\n")
+                out.close()
                 let report = out.finish()
                 assert failed_after(report) == .Some(0)
             },

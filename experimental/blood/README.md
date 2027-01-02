@@ -11,10 +11,11 @@ it, and nothing here is built into it.
 
 ## Status
 
-**Phase B1 of the road to a beta is done: the metadata path.** The complete probe engine (phase A2,
-with the corrections of its review, A2.1) came before it, and before that milestones 0 and 1,
-phase A0 and phase A1. It has been tried for some seconds at a time on one real NFS server, in a
-lab. This is not a complete nfspulse, and nothing here is released.
+**Phases B1 to B3 of the road to a beta are done: the metadata path, statistics over time, and JSON
+lines.** The complete probe engine (phase A2, with the corrections of its review, A2.1) came before
+them, and before that milestones 0 and 1, phase A0 and phase A1. They have been tried for some
+seconds at a time on one real NFS server, in a lab. This is not a complete nfspulse, and nothing
+here is released.
 
 What the program built here does today:
 
@@ -38,6 +39,8 @@ What the program built here does today:
 - runs **without an end** when `--count` is not given and its output is not a terminal, in
   memory that does not grow with the run, until SIGINT, SIGTERM or SIGHUP;
 - prints a summary in the reference's layout, a table for each endpoint, when a run ends;
+- with `--json`, writes a line for each second, with every endpoint in it, instead of the summary, as soon as
+  every probe of that second has an outcome;
 - goes on probing whatever the readers of its output do: a pipe that nobody reads holds up no
   probe. After a counted run it waits for the reader of its summary for as long as that takes,
   so a pager is fine. Ctrl-C gives the reader five seconds more, and a second one ends the
@@ -56,8 +59,8 @@ with what it can and cannot say. The decision for one reactor stays provisional 
 ([docs/decisions/0008](docs/decisions/0008-concurrency-model.md)). No claim about performance
 is made.
 
-What it refuses, in words that name the phase the feature comes with: `--json`, and a run
-without `--count` on a terminal (the terminal UI). [docs/milestones.md](docs/milestones.md) has the plan and what each
+What it refuses, in words that name the phase the feature comes with: a run without `--count`
+on a terminal (the terminal UI). [docs/milestones.md](docs/milestones.md) has the plan and what each
 step has shown; [docs/compatibility.md](docs/compatibility.md) has the full list, feature
 by feature.
 
@@ -95,6 +98,7 @@ scripts/compare-probe.py             # both programs against the reference's fak
 scripts/compare-probe.py --strict    # the same with the sharper timing checks, for an idle machine
 scripts/compare-probe.py --self-test # the comparison's timing checks, tried on made-up defects
 scripts/ring-bound-search.py         # the ledger's size limit, searched over every placement of stalls
+scripts/compare-json.py             # the JSON lines of both programs at the same time, and how such a run ends
 scripts/output-and-signals.py        # the program with readers that stop, are slow or gone, and real signals
 scripts/privileged-ports.py          # a port mapper at port 111 and source ports below 1024, in a network of its own
 scripts/mutation-check.py            # every planted defect is caught by a failing test (over an hour)
@@ -157,6 +161,9 @@ build/           build output (ignored by git)
 | `histogram.blood` | latencies counted in bounded memory, with the reference's percentiles |
 | `layers.blood` | how much of a latency is the network's, the RPC layer's and the metadata path's |
 | `summary.blood` | the counts and the text of the summary |
+| `history.blood` | what was measured, second by second |
+| `second_log.blood` | the lines of `--json` |
+| `slowness.blood` | which endpoint is slow compared with the others |
 | `outbox.blood` | a bounded queue and a writer thread for each output stream |
 | `headless.blood` | a run without the terminal UI: resolve, check the limits, connect, turn the reactor, print; every way it ends |
 | `main.blood` | the entry point and the exit status |
@@ -187,6 +194,8 @@ build/           build output (ignored by git)
 - [docs/validation-a2.md](docs/validation-a2.md): phase A2: the same, with the soak, the
   platforms, and every step that failed, was skipped or is pending.
 - [docs/validation-b1.md](docs/validation-b1.md): phase B1: the same for the metadata path.
+- [docs/validation-b3.md](docs/validation-b3.md): phases B2 and B3: statistics over time and JSON
+  lines.
 - [docs/capacity.md](docs/capacity.md): what a run needs in memory and open files, by
   endpoints, interval and timeout, calculated and measured.
 - [docs/decisions/](docs/decisions/): one record for each architectural decision.

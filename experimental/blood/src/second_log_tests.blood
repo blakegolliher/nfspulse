@@ -1,0 +1,243 @@
+/// Tests of `nfspulse.second_log`. The cases are those of the reference's `src/json_lines.rs`, and
+/// the expected lines are its own.
+namespace nfspulse.second_log
+
+priv const MS: u64 = 1_000_000
+
+/// The wall clock at the start of every run here: 1,798,545,600,370 ms after 1970, and a bit that
+/// a line does not show.
+priv const BEGAN: std.time.Timestamp = std.time.Timestamp { ns: 1_798_545_600_370_999_999 }
+
+priv fn every(first_ms: u64, interval_ms: u64, limit: Option<u64>) -> nfspulse.schedule.Timetable {
+    nfspulse.schedule.Timetable { first_offset_ns: first_ms * MS, interval_ns: interval_ms * MS, limit }
+}
+
+/// The timetables of a run with `--interval 250`: a handshake at 100 ms of each second, NULL at 0,
+/// 250, 500 and 750 ms, and GETATTR half an interval after each NULL.
+priv fn logged(last: u64, with_export: bool, rpc: Option<u64>, handshakes: Option<u64>) -> Logged {
+    Logged {
+        target: "192.0.2.$last",
+        address: "192.0.2.$last",
+        handshakes: every(100, 1000, handshakes),
+        nulls: every(0, 250, rpc),
+        getattrs: if with_export { .Some(every(125, 250, rpc)) } else { .None },
+    }
+}
+
+priv fn log_of(endpoints: u64, with_export: bool) -> SecondLog {
+    let all: Vec<Logged> = []
+    for at in 0..endpoints { all.push(logged(at + 1, with_export, .None, .None)) }
+    SecondLog.new(move all, BEGAN)
+}
+
+priv enum Came {
+    In { us: u64 }
+    Lost
+    Refused
+}
+
+priv fn rpc(mut l: SecondLog, index: u64, kind: nfspulse.prober.Kind, at_ms: u64, came: Came) {
+    l.record(index, kind, nfspulse.prober.Sample {
+        slot: 0,
+        scheduled_ns: at_ms * MS,
+        sent_late: false,
+        outcome: match came {
+            .In { us } => .Answered { latency_ns: us * 1000 },
+            .Lost => .Lost,
+            .Refused => .ErrorReply { why: .Rejected { kind, why: .ProcedureUnavailable } },
+        },
+    })
+}
+
+priv fn handshake(mut l: SecondLog, index: u64, at_ms: u64, came: Came) {
+    l.record_handshake(index, nfspulse.handshake.Sample {
+        slot: 0,
+        scheduled_ns: at_ms * MS,
+        sent_late: false,
+        outcome: match came {
+            .In { us } => .Answered { latency_ns: us * 1000 },
+            .Lost => .Lost,
+            .Refused => .Refused,
+        },
+    })
+}
+
+/// Every probe of a second answered: the handshake in 90 us, each NULL in 140 and each GETATTR in
+/// 310.
+priv fn healthy(mut l: SecondLog, index: u64, second: u64, with_export: bool) {
+    let begin = second * 1000
+    handshake(mut l, index, begin + 100, .In { us: 90 })
+    for quarter in 0..4 {
+        rpc(mut l, index, .Null, begin + quarter * 250, .In { us: 140 })
+        if with_export { rpc(mut l, index, .Getattr, begin + quarter * 250 + 125, .In { us: 310 }) }
+    }
+}
+
+/// The lines that are ready, as the run takes them.
+priv fn ready(mut l: SecondLog) -> Vec<str> {
+    let lines: Vec<str> = []
+    for _ in 0..10_000 {
+        match l.step() {
+            .Waiting => break,
+            .More => {},
+            .Line { text } => lines.push(text),
+        }
+    }
+    lines
+}
+
+priv const HEALTHY_OBJECT: str = "\"handshake\":{\"answered\":1,\"lost\":0,\"error_replies\":0,\"late_sends\":0,\"min_ns\":90000,\"median_ns\":90000,\"max_ns\":90000},\"null\":{\"answered\":4,\"lost\":0,\"error_replies\":0,\"late_sends\":0,\"min_ns\":140000,\"median_ns\":140000,\"max_ns\":140000},\"layers\":{\"network_ns\":90000,\"rpc_ns\":50000}}"
+
+test "a line is one JSON object with nanoseconds and nulls, and ends with a newline" {
+    let l = log_of(1, true)
+    // The handshake was lost, so the network layer is not known, and neither is how much of NULL
+    // is the RPC layer.
+    handshake(mut l, 0, 100, .Lost)
+    for quarter in 0..4 {
+        rpc(mut l, 0, .Null, quarter * 250, .In { us: 140 })
+        rpc(mut l, 0, .Getattr, quarter * 250 + 125, .In { us: 310 })
+    }
+    assert ready(mut l) == ["{\"second\":0,\"timestamp_ms\":1798545600370,\"endpoints\":[{\"target\":\"192.0.2.1\",\"address\":\"192.0.2.1\",\"handshake\":{\"answered\":0,\"lost\":1,\"error_replies\":0,\"late_sends\":0,\"min_ns\":null,\"median_ns\":null,\"max_ns\":null},\"null\":{\"answered\":4,\"lost\":0,\"error_replies\":0,\"late_sends\":0,\"min_ns\":140000,\"median_ns\":140000,\"max_ns\":140000},\"getattr\":{\"answered\":4,\"lost\":0,\"error_replies\":0,\"late_sends\":0,\"min_ns\":310000,\"median_ns\":310000,\"max_ns\":310000},\"layers\":{\"network_ns\":null,\"rpc_ns\":null,\"metadata_ns\":170000}}]}\n"]
+    // The line is handed out once.
+    assert l.step() == .Waiting
+}
+
+test "without an export a line has no getattr and no metadata layer, and waits for none" {
+    let l = log_of(1, false)
+    healthy(mut l, 0, 0, false)
+    assert ready(mut l) == ["{\"second\":0,\"timestamp_ms\":1798545600370,\"endpoints\":[{\"target\":\"192.0.2.1\",\"address\":\"192.0.2.1\",${HEALTHY_OBJECT}]}\n"]
+}
+
+test "a line has the counts, latencies and layers of its second" {
+    let l = log_of(1, true)
+    handshake(mut l, 0, 100, .In { us: 90 })
+    rpc(mut l, 0, .Null, 0, .In { us: 150 })
+    rpc(mut l, 0, .Null, 250, .In { us: 130 })
+    rpc(mut l, 0, .Null, 500, .Lost)
+    rpc(mut l, 0, .Null, 750, .In { us: 170 })
+    rpc(mut l, 0, .Getattr, 125, .In { us: 310 })
+    rpc(mut l, 0, .Getattr, 375, .Refused)
+    l.record(0, .Getattr, nfspulse.prober.Sample { slot: 0, scheduled_ns: 625 * MS, sent_late: true, outcome: .Answered { latency_ns: 2_000_000 } })
+    rpc(mut l, 0, .Getattr, 875, .In { us: 300 })
+    let lines = ready(mut l)
+    assert lines.len() == 1
+    assert lines[0].contains("\"null\":{\"answered\":3,\"lost\":1,\"error_replies\":0,\"late_sends\":0,\"min_ns\":130000,\"median_ns\":150000,\"max_ns\":170000}")
+    assert lines[0].contains("\"getattr\":{\"answered\":3,\"lost\":0,\"error_replies\":1,\"late_sends\":1,\"min_ns\":300000,\"median_ns\":310000,\"max_ns\":2000000}")
+    // 90, then 150 - 90, then 310 - 150.
+    assert lines[0].ends_with("\"layers\":{\"network_ns\":90000,\"rpc_ns\":60000,\"metadata_ns\":160000}}]}\n")
+}
+
+test "a second is ready when its last probe has an outcome, of whatever kind it is" {
+    for missing in nfspulse.history.PROBES {
+        let l = log_of(1, true)
+        if missing != .Handshake { handshake(mut l, 0, 100, .In { us: 90 }) }
+        for quarter in 0..4 {
+            if missing != .Null || quarter != 2 { rpc(mut l, 0, .Null, quarter * 250, .In { us: 140 }) }
+            if missing != .Getattr || quarter != 2 { rpc(mut l, 0, .Getattr, quarter * 250 + 125, .In { us: 310 }) }
+        }
+        assert l.step() == .Waiting
+        match missing {
+            .Handshake => handshake(mut l, 0, 100, .Lost),
+            .Null => rpc(mut l, 0, .Null, 500, .Lost),
+            .Getattr => rpc(mut l, 0, .Getattr, 625, .Refused),
+        }
+        assert ready(mut l).len() == 1
+        assert l.step() == .Waiting
+    }
+}
+
+test "a probe without an outcome holds back its second and those after it, and they come in order" {
+    let l = log_of(1, false)
+    healthy(mut l, 0, 1, false)
+    healthy(mut l, 0, 2, false)
+    handshake(mut l, 0, 100, .In { us: 90 })
+    for quarter in [3u64, 1, 0] { rpc(mut l, 0, .Null, quarter * 250, .In { us: 140 }) }
+    assert ready(mut l).len() == 0
+    assert l.seconds_kept() == 3
+    rpc(mut l, 0, .Null, 500, .Lost)
+    let lines = ready(mut l)
+    assert lines.len() == 3
+    assert lines[0].starts_with("{\"second\":0,\"timestamp_ms\":1798545600370,")
+    assert lines[0].contains("\"null\":{\"answered\":3,\"lost\":1,")
+    assert lines[1].starts_with("{\"second\":1,\"timestamp_ms\":1798545601370,")
+    assert lines[2].starts_with("{\"second\":2,\"timestamp_ms\":1798545602370,")
+    // What is in a line is not kept.
+    assert l.seconds_kept() == 0
+}
+
+test "a second waits for every endpoint, and the endpoints keep their order" {
+    let l = log_of(3, false)
+    healthy(mut l, 2, 0, false)
+    healthy(mut l, 0, 0, false)
+    assert ready(mut l).len() == 0
+    healthy(mut l, 1, 0, false)
+    let expected = "{\"second\":0,\"timestamp_ms\":1798545600370,\"endpoints\":[{\"target\":\"192.0.2.1\",\"address\":\"192.0.2.1\",${HEALTHY_OBJECT},{\"target\":\"192.0.2.2\",\"address\":\"192.0.2.2\",${HEALTHY_OBJECT},{\"target\":\"192.0.2.3\",\"address\":\"192.0.2.3\",${HEALTHY_OBJECT}]}\n"
+    assert ready(mut l) == [expected]
+}
+
+test "a step adds a bounded number of endpoints and says that there is more" {
+    let l = log_of(2 * ENDPOINTS_PER_STEP + 1, false)
+    for at in 0..2 * ENDPOINTS_PER_STEP + 1 { healthy(mut l, at, 0, false) }
+    assert l.step() == .More
+    assert l.step() == .More
+    assert l.step() is .Line { .. }
+    assert l.step() == .Waiting
+
+    // A line that ends with the last endpoint of a step needs no step more.
+    let l = log_of(ENDPOINTS_PER_STEP, false)
+    for at in 0..ENDPOINTS_PER_STEP { healthy(mut l, at, 0, false) }
+    assert l.step() is .Line { .. }
+}
+
+test "a run with a count ends with its last second, and nothing is waited for after it" {
+    // Six probes of each RPC kind, 250 ms apart: four in second 0 and two in second 1. Two
+    // handshakes cover that stretch.
+    let l = SecondLog.new([logged(1, true, .Some(6), .Some(2))], BEGAN)
+    healthy(mut l, 0, 0, true)
+    handshake(mut l, 0, 1_100, .In { us: 90 })
+    for quarter in 0..2 {
+        rpc(mut l, 0, .Null, 1_000 + quarter * 250, .In { us: 140 })
+        rpc(mut l, 0, .Getattr, 1_125 + quarter * 250, .In { us: 310 })
+    }
+    let lines = ready(mut l)
+    assert lines.len() == 2
+    assert lines[1].contains("\"null\":{\"answered\":2,")
+    assert l.step() == .Waiting
+}
+
+test "an endpoint without a probe in a second that another has one in is written with zeros and nulls" {
+    // The second endpoint has one probe fewer, and the last of the first is alone in second 1.
+    let first = Logged { target: "a.example", address: "192.0.2.1", handshakes: every(0, 1000, .Some(1)), nulls: every(0, 1000, .Some(2)), getattrs: .None }
+    let second = Logged { target: "b.example", address: "192.0.2.2", handshakes: every(0, 1000, .Some(1)), nulls: every(0, 1000, .Some(1)), getattrs: .None }
+    let l = SecondLog.new([first, second], BEGAN)
+    for index in 0..2 {
+        handshake(mut l, index, 0, .In { us: 90 })
+        rpc(mut l, index, .Null, 0, .In { us: 140 })
+    }
+    rpc(mut l, 0, .Null, 1000, .In { us: 140 })
+    let lines = ready(mut l)
+    assert lines.len() == 2
+    assert lines[1].ends_with("{\"target\":\"b.example\",\"address\":\"192.0.2.2\",\"handshake\":{\"answered\":0,\"lost\":0,\"error_replies\":0,\"late_sends\":0,\"min_ns\":null,\"median_ns\":null,\"max_ns\":null},\"null\":{\"answered\":0,\"lost\":0,\"error_replies\":0,\"late_sends\":0,\"min_ns\":null,\"median_ns\":null,\"max_ns\":null},\"layers\":{\"network_ns\":null,\"rpc_ns\":null}}]}\n")
+}
+
+test "a wall clock before 1970 gives a line without a time" {
+    let l = SecondLog.new([logged(1, false, .None, .None)], std.time.Timestamp { ns: -10_000_000_000 })
+    healthy(mut l, 0, 0, false)
+    assert ready(mut l)[0].starts_with("{\"second\":0,\"timestamp_ms\":null,\"endpoints\":[")
+}
+
+test "a target is written as JSON text, whatever is in it" {
+    let l = SecondLog.new([Logged { target: "a\"b\\c", address: "192.0.2.1", handshakes: every(0, 1000, .None), nulls: every(0, 1000, .None), getattrs: .None }], BEGAN)
+    handshake(mut l, 0, 0, .In { us: 90 })
+    rpc(mut l, 0, .Null, 0, .In { us: 140 })
+    assert ready(mut l)[0].contains("\"target\":\"a\\\"b\\\\c\"")
+}
+
+test "a long run keeps no more seconds than are waiting for an outcome" {
+    let l = log_of(2, false)
+    for second in 0..1_000 {
+        for index in 0..2 { healthy(mut l, index, second, false) }
+        assert ready(mut l).len() == 1
+        assert l.seconds_kept() == 0
+    }
+}

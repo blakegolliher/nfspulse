@@ -31,6 +31,7 @@ begun, and the project owner has not approved it.
 | [0020](0020-export-handle.md) | The file handle is fetched beside the probes, by a state machine of the endpoint | Accepted (phase B1) |
 | [0021](0021-source-ports.md) | One search for reserved source ports, shared by all endpoints | Accepted (phase B1) |
 | [0022](0022-planned-reconnection.md) | A connection is replaced before its transaction identifiers repeat | Accepted (phase B1) |
+| [0023](0023-json-lines.md) | JSON lines are made in parts by the probing thread, and a run whose reader never reads ends | Accepted (phase B3) |
 
 "Accepted" means: chosen by the implementer and open to the independent review. The review
 accepted phase A0 for progression, with four follow-up requirements that phase A1 took up

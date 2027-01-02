@@ -131,6 +131,8 @@ pub struct Reactor {
     priv idle_turns: u64
     /// True when the caller's descriptor was reported ready and the caller has not asked yet.
     priv nudged: bool
+    /// True when the caller has work of its own to go on with after the next turn.
+    priv awaited: bool
     priv stats: Stats
     /// How far behind its slot each request of every endpoint was written. One histogram for
     /// all, because it is about this loop and not about a server.
@@ -151,6 +153,7 @@ pub fn Reactor.open() -> Reactor needs { std.sys.Poll } fails { Failure } {
         reported_from: 0,
         idle_turns: 0,
         nudged: false,
+        awaited: false,
         stats: Stats { turns: 0, waits: 0, waits_without_sleep: 0, waits_with_events: 0, waits_interrupted: 0, waits_early: 0, events: 0, stale_events: 0, most_events: 0, most_idle_turns: 0, most_reported: 0 },
         lateness: nfspulse.histogram.Histogram.up_to(MOST_LATENESS_NS),
     }
@@ -264,6 +267,13 @@ pub fn Reactor.take_nudge(mut r: Reactor) -> bool {
     let nudged = r.nudged
     r.nudged = false
     nudged
+}
+
+/// Has the wait of the next turn return at once, because the caller has work of its own to go on
+/// with after it. A caller that does its work in parts, one after every turn, calls this for as
+/// long as there is more of it. Such a turn counts as one that did something.
+pub fn Reactor.do_not_sleep(mut r: Reactor) {
+    r.awaited = true
 }
 
 /// Tries to connect every endpoint that has an address, all at the same time, and returns when
@@ -396,7 +406,9 @@ pub fn Reactor.attend(mut r: Reactor, mut out: Vec<nfspulse.endpoint.Event>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, nfspulse.sockopt.UserTimeout }
     fails { Failure }
 {
-    let worked = r.worked
+    let awaited = r.awaited
+    r.awaited = false
+    let worked = r.worked || awaited
     r.worked = false
     // Nothing may use up a slot between `work` and the wait below: the wait counts on something
     // still being due.
@@ -406,7 +418,7 @@ pub fn Reactor.attend(mut r: Reactor, mut out: Vec<nfspulse.endpoint.Event>)
         return
     }
     r.wake_ns = .None
-    let remaining_ns = wake_ns.saturating_sub(std.sys.Clock.now())
+    let remaining_ns = if awaited { 0 } else { wake_ns.saturating_sub(std.sys.Clock.now()) }
     r.stats.waits += 1
     if remaining_ns == 0 { r.stats.waits_without_sleep += 1 }
     // A signal can cut the wait short. It then reports nothing ready, and the next turn checks
@@ -415,10 +427,11 @@ pub fn Reactor.attend(mut r: Reactor, mut out: Vec<nfspulse.endpoint.Event>)
     if reported == 0 {
         // With time to wait, a wait that lasted until its moment has done what it is for, and
         // so has one that a signal cut short: the signal is the reason. A wait that comes back
-        // early for no reason has done nothing, and a loop of such waits is spinning.
+        // early for no reason has done nothing, and a loop of such waits is spinning. One that was
+        // not to sleep has not come back early.
         let interrupted = r.poller.was_interrupted()
         let in_time = std.sys.Clock.now() >= wake_ns
-        if interrupted { r.stats.waits_interrupted += 1 } else if !in_time { r.stats.waits_early += 1 }
+        if interrupted { r.stats.waits_interrupted += 1 } else if !in_time && !awaited { r.stats.waits_early += 1 }
         r.count_turn(worked || (remaining_ns > 0 && (interrupted || in_time)))?
         return
     }

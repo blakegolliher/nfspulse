@@ -14,7 +14,7 @@ State of each feature:
 - **B1**, **B2**, **B3**, **C**: not implemented; comes with that phase of the plan
   ([milestones.md](milestones.md)).
 
-This is the state at the end of phase B1.
+This is the state at the end of phase B3.
 
 ## Command line
 
@@ -33,7 +33,9 @@ Parsing is complete: every option, bound, default and error text of the referenc
 | `--mount-port <PORT>`: 1 to 65535, requires `--export` | Same except one wording | `compare-probe.py`; below |
 | `--reserved-port` | Same in effect: every RPC connection to MOUNT and NFS leaves from a port between 512 and 1023, never twice in a row from the same one. **Differs** in which: one search for all endpoints ([decisions/0021](decisions/0021-source-ports.md)) | `connection_tests`; `export_tests` |
 | An export that a server refuses, or a `--mount-port` on which no endpoint hands out the handle: no probe, a sentence, status 1 | Same | `headless_tests`; `compare-probe.py` |
-| `--json` | Refused (B3) | `headless_tests` |
+| `--json`: a line for each second, with every endpoint in it, instead of the summary | Same | `compare-json.py`; `second_log_tests`; `headless_tests` |
+| A `--json` run whose reader stops reading | **Differs**: the lines wait, up to 256 MiB or 65,536 lines, and then the run ends with status 1 and a sentence. The reference keeps them until memory runs out ([decisions/0023](decisions/0023-json-lines.md)) | `headless_tests` |
+| A `--json` run whose reader has gone (`head`) | Same: the run ends with status 0 | `compare-json.py`; `headless_tests` |
 | A run without `--count`, standard output not a terminal: probes until SIGINT, SIGTERM or SIGHUP, then the summary | Same | `headless_tests`; `output-and-signals.py` |
 | A reader of standard output that stops reading, after a run that ended by itself | Same: the program waits without a limit and delivers the whole summary when the reader goes on. Its sockets are closed by then | `output-and-signals.py` |
 | A signal while the summary is being read | **Differs**: the first SIGINT, SIGTERM or SIGHUP gives the reader five seconds more, the second ends the program at once with 128 and the signal's number. The reference goes on waiting without a limit and takes no signal then. Decided by the owner ([decisions/0015](decisions/0015-output-isolation.md)) | `output-and-signals.py`; `headless_tests` |
@@ -123,7 +125,7 @@ errors are acceptable when the meaning, the validation and the exit status are t
 | Percentiles from a histogram with three significant digits up to the timeout | Same, to the nanosecond | `statistics_vectors_tests` (from the reference's own histogram) |
 | GETATTR probe: a timetable of its own, half an interval behind NULL, on the same connection | Same | `export_tests`; `compare-probe.py` |
 | Layers network, rpc and metadata | Same: differences of medians, clamped at zero, `n/a` when a median is missing | `layers_tests`; `statistics_vectors_tests` |
-| Slowness against peers | C (display only) | |
+| Slowness against peers: a layer that is above three times the median of its peers, and 0.1 ms above it, for five seconds in a row | Same rule, nothing shows it before phase C | `slowness_tests` |
 
 ## Output
 
@@ -132,7 +134,7 @@ errors are acceptable when the meaning, the validation and the exit status are t
 | Summary at the end of a run | Same, see below |
 | Summary on SIGINT, SIGTERM or SIGHUP, status 0, also when started with the signal ignored (`nohup`) | Same (`output-and-signals.py`) |
 | A signal before the first probe: no summary, the program ends by the signal | Same for a shell, which sees 128 and the signal's number. This build exits with that status where the reference dies of the signal |
-| JSON Lines (`--json`) | Refused (B3). The derive writes the reference's line byte for byte in an experiment |
+| JSON Lines (`--json`): a line once every probe of its second has an outcome, in order; a run that is interrupted ends with the last second that was complete | Same: the lines of both programs differ in nothing but the measured numbers (`compare-json.py`) |
 | Terminal UI | Refused (C) |
 | Output whose reader does not read | **Differs**: the reference waits for its reader as long as it takes. This build leaves out notes and says how many, and ends five seconds after the run with status 1 if the summary was not taken ([decisions/0015](decisions/0015-output-isolation.md)) |
 | A failure of the program's own probing loop | **Differs**: status 3 and a sentence, after the summary of what was measured. The reference has one thread a socket and no such loop ([decisions/0016](decisions/0016-engine-failure.md)) |
@@ -175,6 +177,6 @@ last one printed for its endpoint.
 
 ## Not in this build, and easy to miss
 
-- **No JSON and no terminal UI.** Phases B3 and C.
+- **No terminal UI.** Phase C.
 - **The binary is linked dynamically** against glibc 2.34 or newer. The reference's release is
   a static musl binary. See [feasibility.md](feasibility.md).
